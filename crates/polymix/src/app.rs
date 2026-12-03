@@ -11,6 +11,7 @@ use crate::commands::{self, CmdCx};
 use crate::jobs::Job;
 use crate::navigation::{BrushScroll, NavAction, NavBindings, NavMode};
 use crate::renderer::{self, ColorVertex, GpuMesh, ObjectStyle, SceneRenderer};
+use crate::side_scroll::{self, SideAction, SideScroll};
 use crate::spacemouse::{self, SpaceMouse};
 use crate::scene::{History, ObjectId, Scene};
 use crate::tools::{self, DragPhase, Overlay, PointerInput, Tool, ToolCx, ToolOutcome, Viewport};
@@ -600,6 +601,8 @@ const TEXTURE: &str = "mesh.texture";
 const OBJECTS_WIDTH: (f32, f32) = (170.0, 520.0);
 /// The Preferences window's 3D mouse tab (also `prefs:4` in scripts).
 const PREFS_TAB_3D_MOUSE: usize = 4;
+/// The Preferences window's side scroll wheel tab (`prefs:5`).
+const PREFS_TAB_SIDE_SCROLL: usize = 5;
 /// The circle in the middle of the view the 3D mouse's centre of rotation is looked for in:
 /// its diameter as a share of the view's smaller side (half the field of view).
 const CENTRE_CIRCLE: f64 = 0.5;
@@ -919,6 +922,14 @@ pub struct MeshWorkspace {
     /// The brush size every brush tool shares (see [`tools::BrushSize`]), kept with the
     /// preferences.
     brush: tools::BrushSize,
+    /// What the side scroll wheel does (Preferences → Side scroll).
+    side: SideScroll,
+    /// The last wheel event seen while the side scroll settings are up, described.
+    side_seen: Option<String>,
+    /// Finding how Shift changes the side wheel (the settings' Detect).
+    side_detect: Option<side_scroll::Detect>,
+    /// Undo / redo steps of the side wheel not yet whole.
+    side_history: f32,
     /// What the 3D mouse's move going on turns about (chosen as it started, and again each time
     /// it leaves the view; see [`Self::space_motion`]).
     space_centre: Option<DVec3>,
@@ -1038,6 +1049,10 @@ impl MeshWorkspace {
             space_last_button: None,
             space_key_capture: None,
             brush: tools::BrushSize::default(),
+            side: SideScroll::default(),
+            side_seen: None,
+            side_detect: None,
+            side_history: 0.0,
             space_centre: None,
             space_centre_seen: false,
             space_full_view: None,
@@ -1103,6 +1118,9 @@ impl MeshWorkspace {
             app.view.brush_scroll = st.get_string("brush_scroll").and_then(|k| BrushScroll::from_key(&k)).unwrap_or(BrushScroll::Shift);
             if let Some(pct) = st.get_string("brush_size").and_then(|v| v.parse::<f32>().ok()) {
                 app.brush.set(pct);
+            }
+            if let Some(side) = st.get_string("side_scroll").and_then(|v| SideScroll::from_pref(&v)) {
+                app.side = side;
             }
             app.view.zoom_speed = st.get_string("zoom_speed").and_then(|v| v.parse().ok()).filter(|x: &f32| x.is_finite() && *x > 0.0).unwrap_or(1.0);
             app.view.zoom_near = flag("zoom_near", true);
@@ -2371,6 +2389,11 @@ impl MeshWorkspace {
                     self.show_prefs = true;
                     self.prefs_tab = PREFS_TAB_3D_MOUSE;
                 }
+                if ui.button("Side scroll…").on_hover_text("What the side scroll wheel (an MX Master's thumb wheel) does, with each key held (Preferences → Side scroll)").clicked() {
+                    ui.close();
+                    self.show_prefs = true;
+                    self.prefs_tab = PREFS_TAB_SIDE_SCROLL;
+                }
                 ui.separator();
                 ui.label("Up axis");
                 ui.horizontal(|ui| {
@@ -3593,19 +3616,24 @@ impl MeshWorkspace {
     }
 
     fn preferences_window(&mut self, ctx: &egui::Context) {
+        // Detecting the side wheel stops when its settings are put away.
+        if !(self.show_prefs && self.prefs_tab == PREFS_TAB_SIDE_SCROLL) {
+            self.side_detect = None;
+        }
         if !self.show_prefs {
             return;
         }
         let mut open = true;
         egui::Window::new("Preferences").open(&mut open).resizable(false).collapsible(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                for (i, t) in ["General", "View", "File", "Dialogs", "3D mouse"].iter().enumerate() {
+                for (i, t) in ["General", "View", "File", "Dialogs", "3D mouse", "Side scroll"].iter().enumerate() {
                     ui.selectable_value(&mut self.prefs_tab, i, *t);
                 }
             });
             ui.separator();
             match self.prefs_tab {
                 PREFS_TAB_3D_MOUSE => self.space_settings_ui(ui),
+                PREFS_TAB_SIDE_SCROLL => self.side_scroll_ui(ui),
                 0 => {
                     egui::Grid::new("prefs_general").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                         ui.label("Navigation mode");
@@ -3631,7 +3659,7 @@ impl MeshWorkspace {
                                 .on_hover_text("Each wheel step covers a fraction of the distance to the surface you zoom toward: steps shrink as you get close, and you never zoom through the model. Off: steps are a fraction of the distance to the view's centre depth.");
                         });
                         ui.end_row();
-                        ui.label("Brush size scroll").on_hover_text("Hold this key and scroll to resize Select and Sculpt brushes; the plain wheel always zooms. Control+scroll can be taken by macOS screen zoom (System Settings → Accessibility → Zoom).");
+                        ui.label("Brush size scroll").on_hover_text("Hold this key and scroll to resize Select and Sculpt brushes; the plain wheel always zooms. Control+scroll can be taken by macOS screen zoom (System Settings → Accessibility → Zoom). The side scroll wheel has its own tab.");
                         ui.horizontal(|ui| {
                             for m in BrushScroll::ALL {
                                 ui.selectable_value(&mut self.view.brush_scroll, m, m.label());
@@ -3726,7 +3754,10 @@ impl MeshWorkspace {
                 ui.end_row();
                 let brush_size = format!("Select / Sculpt: [ ], {} or Cmd/Ctrl+middle-drag", self.view.brush_scroll.scroll_label());
                 let nav_rows = self.view.nav_mode.bindings(self.view.nav_custom).help_rows();
-                for (k, v) in nav_rows.into_iter().chain([(brush_size, "Brush size")]).chain([
+                let side_rows: Vec<(String, &str)> = side_scroll::KEYS.iter().zip(self.side.actions).enumerate().filter(|(_, (_, a))| *a != SideAction::Nothing)
+                    .map(|(i, (k, a))| (if i == 0 { "Side scroll wheel".to_string() } else { format!("{k}+side scroll wheel") }, a.label()))
+                    .collect();
+                for (k, v) in nav_rows.into_iter().chain([(brush_size, "Brush size")]).chain(side_rows).chain([
                     ("F", "Focus on scene"),
                     ("Space", "Hotbox (view settings)"),
                     ("W", "Toggle wireframe"),
@@ -3839,6 +3870,128 @@ impl MeshWorkspace {
             let mut cx = self.tool_cx(ctx, vp);
             t.secondary_drag(phase, pos, total, &mut cx);
             self.tools.push(t);
+        }
+    }
+
+    /// Do what the side scroll wheel does for `steps` of it (forward positive); its zoom is the
+    /// main wheel's (see [`Self::viewport`]).
+    fn side_turn(&mut self, ctx: &egui::Context, vp: Viewport, action: SideAction, steps: f32, now: f64) {
+        /// 3° a step, at the tumble's 0.008 radians a point.
+        const ORBIT_STEP: f64 = 3.0 * std::f64::consts::PI / 180.0 / 0.008;
+        match action {
+            SideAction::Nothing | SideAction::Zoom => {}
+            // A notch of the brush-size scroll each (about 10%).
+            SideAction::BrushSize => {
+                self.tool_wheel(ctx, vp, steps * 25.0);
+            }
+            SideAction::BrushStrength => {
+                let strength = self.tools.last_mut().and_then(|t| t.brush_strength()).map(|s| {
+                    *s = (*s + steps as f64 * 0.02).clamp(0.01, 1.0);
+                    *s
+                });
+                if let Some(s) = strength {
+                    self.status = format!("Brush strength {:.0}%", s * 100.0);
+                }
+            }
+            SideAction::Orbit | SideAction::Pan => {
+                if now - self.last_wheel > 0.6 {
+                    self.remember_view();
+                }
+                self.last_wheel = now;
+                if action == SideAction::Orbit {
+                    self.camera.tumble(steps as f64 * ORBIT_STEP, 0.0);
+                } else {
+                    // Forward shows more to the right: the view moves left.
+                    let h = vp.rect.height() as f64;
+                    self.camera.pan(-steps as f64 * 0.02 * h, 0.0, h);
+                }
+            }
+            SideAction::History => {
+                self.side_history += steps;
+                while self.side_history >= 1.0 {
+                    self.side_history -= 1.0;
+                    self.redo(ctx);
+                }
+                while self.side_history <= -1.0 {
+                    self.side_history += 1.0;
+                    self.undo(ctx);
+                }
+            }
+        }
+    }
+
+    /// Preferences → Side scroll.
+    fn side_scroll_ui(&mut self, ui: &mut egui::Ui) {
+        // Every wheel event while this is up, wherever the pointer is: the readout, and Detect.
+        let turns: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::Modifiers)> = ui.input(|i| {
+            i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } => Some((*unit, *delta, *modifiers)),
+                _ => None,
+            }).collect()
+        });
+        for (unit, delta, m) in turns {
+            self.side_seen = Some(format!("Last scroll: {}", self.side.describe(unit, delta, m)));
+            if let Some(d) = self.side_detect {
+                self.side_detect = d.feed(&mut self.side, delta, m);
+                if self.side_detect.is_none() {
+                    let how = if self.side.shift_swaps { "up/down" } else { "sideways" };
+                    let way = if self.side.shift_flips { "turned the other way" } else { "turned the same way" };
+                    self.side_seen = Some(format!("Detected: with Shift held the side wheel comes in {how}, {way}."));
+                }
+            }
+        }
+        ui.label("What turning the side scroll wheel over the view does (an MX Master's thumb wheel, or a sideways trackpad swipe), for each key held. The main wheel still zooms.");
+        ui.add_space(4.0);
+        egui::Grid::new("side_scroll").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            for (i, key) in side_scroll::KEYS.iter().enumerate() {
+                ui.label(*key);
+                let a = &mut self.side.actions[i];
+                let r = egui::ComboBox::from_id_salt(("side_scroll", i)).width(150.0).selected_text(a.label()).show_ui(ui, |ui| {
+                    for x in SideAction::ALL {
+                        ui.selectable_value(a, x, x.label()).on_hover_text(x.hint());
+                    }
+                });
+                r.response.on_hover_text(self.side.actions[i].hint());
+                ui.end_row();
+            }
+            ui.label("Speed");
+            ui.add(egui::Slider::new(&mut self.side.speed, side_scroll::SPEED_RANGE).logarithmic(true).suffix("×")).on_hover_text("How much each step changes, for every action");
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.side.reverse, "Reverse direction").on_hover_text("Forward and back trade places, with every key");
+            ui.end_row();
+        });
+        ui.separator();
+        ui.strong("With Shift");
+        ui.label("macOS turns the main wheel sideways while Shift is held, and can then send the side wheel up/down. Detect finds out how it comes in on this Mac.");
+        ui.horizontal(|ui| {
+            ui.label("The side wheel comes in");
+            ui.selectable_value(&mut self.side.shift_swaps, true, "up/down");
+            ui.selectable_value(&mut self.side.shift_swaps, false, "sideways");
+            ui.checkbox(&mut self.side.shift_flips, "turned the other way");
+        });
+        ui.horizontal(|ui| match self.side_detect {
+            Some(d) => {
+                ui.label(RichText::new(d.prompt()).strong());
+                if ui.button("Cancel").clicked() {
+                    self.side_detect = None;
+                }
+            }
+            None => {
+                if ui.button("Detect…").on_hover_text("Turn the side wheel forward once with no key held and once with Shift: the two settings above are set from how they come in").clicked() {
+                    self.side_detect = Some(side_scroll::Detect::Plain);
+                    self.side_seen = None;
+                }
+            }
+        });
+        if !self.side.shift_swaps && self.side.actions[1] != SideAction::Nothing && self.view.brush_scroll == BrushScroll::Shift {
+            ui.weak("If Shift with the main wheel comes in sideways too (turn it and see below), the two can't be told apart: it does the Shift action here instead of sizing the brush.");
+        }
+        ui.separator();
+        ui.label(self.side_seen.as_deref().unwrap_or("Turn a wheel to see how it comes in."));
+        ui.add_space(4.0);
+        if ui.button("Reset to defaults").clicked() {
+            self.side = SideScroll::default();
         }
     }
 
@@ -4195,9 +4348,10 @@ impl MeshWorkspace {
 
         // --- navigation -------------------------------------------------
         let line_points = ctx.options(|o| o.input_options.line_scroll_speed);
-        let (mods, (wheel, pinch), pointer_delta, hover) = ctx.input(|i| {
-            (i.modifiers, crate::navigation::wheel_zoom(&i.raw.events, line_points), i.pointer.delta(), i.pointer.hover_pos())
-        });
+        // The side wheel's turns are taken out first (see `side_scroll`); the rest is the main
+        // wheel's, as before.
+        let (mods, wheels, pointer_delta, hover) = ctx.input(|i| (i.modifiers, self.side.split(&i.raw.events), i.pointer.delta(), i.pointer.hover_pos()));
+        let (wheel, pinch) = crate::navigation::wheel_zoom(&wheels.main, line_points);
         // `hovered` respects layering, so popups over the viewport don't leak input into it.
         let in_rect = hover.map(|p| rect.contains(p)).unwrap_or(false) && (response.hovered() || response.dragged());
         let nav = self.view.nav_mode.bindings(self.view.nav_custom);
@@ -4284,9 +4438,16 @@ impl MeshWorkspace {
             // notch the brush took does not zoom.
             let mut wheel_y = wheel;
             if self.view.brush_scroll.held(mods) {
-                let d = ctx.input(|i| crate::navigation::brush_wheel_delta(&i.raw.events));
+                let d = crate::navigation::brush_wheel_delta(&wheels.main);
                 if d != 0.0 && self.tool_wheel(&ctx, vp, d) {
                     wheel_y = 0.0;
+                }
+            }
+            // The side wheel (Preferences → Side scroll); its zoom goes with the main wheel's.
+            for &(action, steps) in &wheels.side {
+                match action {
+                    SideAction::Zoom => wheel_y += steps * line_points,
+                    _ => self.side_turn(&ctx, vp, action, steps, now),
                 }
             }
             let mut factor = 1.0f64;
@@ -5169,6 +5330,7 @@ impl polymix_workspace::Workspace for MeshWorkspace {
         st.set_string("nav_custom", self.view.nav_custom.to_pref());
         st.set_string("brush_scroll", self.view.brush_scroll.key().to_string());
         st.set_string("brush_size", self.brush.get().to_string());
+        st.set_string("side_scroll", self.side.to_pref());
         st.set_string("zoom_speed", self.view.zoom_speed.to_string());
         st.set_string("zoom_near", b(self.view.zoom_near));
         st.set_string("zoom_to_cursor", b(self.view.zoom_to_cursor));
@@ -6452,5 +6614,98 @@ mod space_mouse_tests {
         assert!(eye.truncate().length() < 5.0 && eye.z < 400.0, "still inside the vessel at {eye}");
         assert!(eye.z > 150.0, "flew on down it ({})", eye.z);
         assert!(fastest < 150.0, "never faster than the vessel's length in a few seconds ({fastest:.0} a second)");
+    }
+}
+
+#[cfg(test)]
+mod side_scroll_tests {
+    use super::*;
+    use crate::app::command::MeshCommand;
+    use egui::Modifiers;
+
+    /// One whole frame of the workspace (no GPU) with these input events, the keys their wheel
+    /// turns were made with held.
+    fn frame(ws: &mut MeshWorkspace, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let held = events.iter().find_map(|e| if let egui::Event::MouseWheel { modifiers, .. } = e { Some(*modifiers) } else { None }).unwrap_or_default();
+        let events = std::iter::once(egui::Event::ModifiersChanged(held)).chain(events).collect();
+        let input = egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        let _ = ctx.run_ui(input, |ui| polymix_workspace::Workspace::ui(ws, ui, &mut frame));
+    }
+
+    fn notch(x: f32, y: f32, modifiers: Modifiers) -> egui::Event {
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(x, y), modifiers, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }
+    }
+
+    fn strength(ws: &mut MeshWorkspace) -> f64 {
+        *ws.tools.last_mut().and_then(|t| t.brush_strength()).expect("a brush with a strength")
+    }
+
+    /// Sculpting with the default side wheel over the view: on its own it sizes the brush, with
+    /// Shift (macOS handing it in up/down) it sets the strength; the main wheel still zooms, and
+    /// with Shift (handed in sideways) still sizes the brush.
+    #[test]
+    fn the_side_wheel_sizes_the_brush_and_with_shift_sets_its_strength() {
+        let (mut ws, ctx, vp) = super::command::tests::workspace();
+        ws.scene.add("ball", mm_core::primitives::icosphere(10.0, 3));
+        ws.side = SideScroll { shift_swaps: true, shift_flips: false, ..Default::default() };
+        assert_eq!(ws.view.brush_scroll, BrushScroll::Shift);
+        ws.execute(MeshCommand::OpenTool("sculpt".into()), &ctx, vp).expect("sculpt opens");
+        for _ in 0..3 {
+            frame(&mut ws, &ctx, Vec::new());
+        }
+        let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::NULL.with("vp_rect"))).expect("the view was drawn");
+        let at = rect.center() + egui::vec2(rect.width() * 0.25, 0.0);
+        frame(&mut ws, &ctx, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut ws, &ctx, Vec::new());
+        let (size, power, distance) = (ws.brush.get(), strength(&mut ws), ws.camera.distance);
+        let notch_growth = (25.0f32 * 0.004).exp();
+
+        // Side wheel forward (content to the left): a notch bigger.
+        frame(&mut ws, &ctx, vec![notch(-1.0, 0.0, Modifiers::NONE)]);
+        assert!((ws.brush.get() / size - notch_growth).abs() < 1e-4, "{} → {}", size, ws.brush.get());
+        assert_eq!(ws.camera.distance, distance, "no zoom");
+        // And back.
+        frame(&mut ws, &ctx, vec![notch(1.0, 0.0, Modifiers::NONE)]);
+        assert!((ws.brush.get() - size).abs() < 1e-4);
+
+        // Shift + side wheel forward, handed in up/down: 2% stronger, no zoom, same size.
+        frame(&mut ws, &ctx, vec![notch(0.0, -1.0, Modifiers::SHIFT), notch(0.0, -1.0, Modifiers::SHIFT)]);
+        assert!((strength(&mut ws) - (power + 0.04)).abs() < 1e-9, "{power} → {}", strength(&mut ws));
+        assert!((ws.brush.get() - size).abs() < 1e-4);
+        assert_eq!(ws.camera.distance, distance, "no zoom");
+        assert_eq!(ws.status, "Brush strength 54%");
+
+        // Shift + main wheel, handed in sideways: the brush-size scroll, as before.
+        frame(&mut ws, &ctx, vec![notch(1.0, 0.0, Modifiers::SHIFT)]);
+        assert!((ws.brush.get() / size - notch_growth).abs() < 1e-4);
+        assert!((strength(&mut ws) - (power + 0.04)).abs() < 1e-9);
+
+        // The plain main wheel zooms and leaves the brush alone.
+        let size = ws.brush.get();
+        frame(&mut ws, &ctx, vec![notch(0.0, 1.0, Modifiers::NONE)]);
+        assert!(ws.camera.distance < distance, "zoomed in");
+        assert_eq!(ws.brush.get(), size);
+    }
+
+    /// Side wheel bound to Undo / redo with Option: back undoes a change, forward redoes it.
+    #[test]
+    fn the_side_wheel_can_step_through_the_history() {
+        let (mut ws, ctx, _) = super::command::tests::workspace();
+        ws.side.actions[3] = SideAction::History;
+        ws.history.push("Add", &ws.scene);
+        ws.scene.add("ball", mm_core::primitives::icosphere(10.0, 2));
+        for _ in 0..3 {
+            frame(&mut ws, &ctx, Vec::new());
+        }
+        let rect = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::NULL.with("vp_rect"))).expect("the view was drawn");
+        let at = rect.center() + egui::vec2(rect.width() * 0.25, 0.0);
+        frame(&mut ws, &ctx, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut ws, &ctx, Vec::new());
+        frame(&mut ws, &ctx, vec![notch(1.0, 0.0, Modifiers::ALT)]);
+        assert!(ws.scene.objects.is_empty(), "undone");
+        frame(&mut ws, &ctx, vec![notch(-1.0, 0.0, Modifiers::ALT)]);
+        assert_eq!(ws.scene.objects.len(), 1, "redone");
     }
 }
