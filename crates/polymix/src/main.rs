@@ -113,7 +113,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 /// record up to six gestures (cap motions separated by letting go) and report the dominant
 /// raw axis of each, to check the axis mapping on a given device.
 fn probe_3d_mouse() {
-    let mut sm = spacemouse::SpaceMouse::start_with(&egui::Context::default(), true);
+    let mut sm = spacemouse::SpaceMouse::start_with(&egui::Context::default(), spacemouse::Claim::Always);
     println!("3D mouse: {:?}", sm.status);
     println!("Within 40 s, make these six moves, letting go between them:");
     println!("  1 push right   2 pull up   3 pull toward you");

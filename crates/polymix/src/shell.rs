@@ -780,6 +780,9 @@ impl eframe::App for PolymixApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // The 3D mouse goes to Polymix while its window has the focus, and back to the app
+        // in use when it loses it. eframe runs this hook even while the window is covered.
+        crate::spacemouse::set_focused(raw_input.focused);
         // 3D mouse buttons held as modifier keys (Preferences → 3D mouse → Buttons), in every
         // tab. Out of focus none counts as held: the driver would not report one let go.
         if !raw_input.focused {
