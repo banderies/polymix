@@ -1,5 +1,6 @@
 use super::*;
 use crate::stent::*;
+use crate::stent_struts::{StentTexture, StrutPattern};
 use crate::{mesh_boolean, BooleanOp, EndContinuity};
 
 /// A vessel along `axis(s)` for s in 0..`len` with radius `radius(s)`: the open tube and its
@@ -451,4 +452,205 @@ fn wall_passing_near_the_stent_is_not_carried() {
     assert!(back.len() > 1000);
     let changed = back.iter().filter(|&&v| !unchanged(&m0, &m, v)).count();
     assert_eq!(changed, 0, "{changed} of {} vertices of the returning leg changed", back.len());
+}
+
+#[test]
+fn deformed_wall_follows_the_stent_past_its_ends() {
+    // A 5 mm stent in a 4 mm vessel (straight, z 10..30), its wall deformed: along the stent
+    // the lumen is round at the stent's radius; past each end the push eases out over the end
+    // blend, as the joined tube does; past the end blend nothing changes. No remesh: the wall
+    // keeps its vertices.
+    let (m0, path) = vessel(straight, |_| 2.0, 40.0, 48);
+    let sections = sections_at(&path, 12.0, 28.0);
+    let radius = |p: DVec3| p.truncate().length();
+    let params = StentParams { wall: StentWall::Deform, spread: 1.5, end_blend: [8.0; 2], ..bare(5.0, 20.0) };
+    let pl = place_stent(&path, sections, &params).unwrap();
+    let mut m = m0.clone();
+    let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+    assert_valid(&m);
+    assert!(rep.deformed && rep.deform_fallback.is_none(), "{:?}", rep.deform_fallback);
+    assert_eq!((m.vertex_count(), m.triangle_count()), (m0.vertex_count(), m0.triangle_count()));
+    assert_eq!(crossings(&m), 0);
+    assert!((rep.narrowest[1] - 2.5).abs() < 0.03, "{:?}", rep.narrowest);
+    let ring = |z0: f64| m.vertex_ids().filter(|&v| (m0.vertex(v).z - z0).abs() < 0.13).map(|v| radius(m.vertex(v))).fold(0.0, f64::max);
+    for z in [11.0, 20.0, 29.0] {
+        assert!((ring(z) - 2.5).abs() < 0.03, "radius {} at z = {z}", ring(z));
+    }
+    // Past each end: eased out over the end blend (2 + 0.5 (1 - smoother(d / 8)) at d past
+    // it), nothing past the blend.
+    let eased = |d: f64| {
+        let x = (d / 8.0).clamp(0.0, 1.0);
+        2.0 + 0.5 * (1.0 - x * x * x * (x * (6.0 * x - 15.0) + 10.0))
+    };
+    for d in [0.5, 2.0, 4.0, 6.0] {
+        for z in [10.0 - d, 30.0 + d] {
+            assert!((ring(z) - eased(d)).abs() < 0.04, "radius {} at z = {z}, eased {}", ring(z), eased(d));
+        }
+    }
+    for v in m0.vertex_ids().filter(|&v| !(1.5..38.5).contains(&m0.vertex(v).z)) {
+        assert!(m.vertex(v).distance(m0.vertex(v)) < 1e-12, "changed at z = {}", m0.vertex(v).z);
+    }
+    // A shorter end blend returns sooner.
+    let short = StentParams { end_blend: [2.0; 2], ..params };
+    let mut m2 = m0.clone();
+    apply_stent(&mut m2, &pl, &short, None).unwrap();
+    let ring2 = |z0: f64| m2.vertex_ids().filter(|&v| (m0.vertex(v).z - z0).abs() < 0.13).map(|v| radius(m2.vertex(v))).fold(0.0, f64::max);
+    for z in [8.5, 31.5] {
+        assert!(ring2(z) < 2.1 && ring(z) > 2.4, "radius {} (end blend 2) and {} (8) at z = {z}", ring2(z), ring(z));
+    }
+    for v in m0.vertex_ids().filter(|&v| !(7.9..32.1).contains(&m0.vertex(v).z)) {
+        assert!(m2.vertex(v).distance(m0.vertex(v)) < 1e-12, "changed at z = {}", m0.vertex(v).z);
+    }
+    // No end blend and spread 0: only the wall the stent touches moves.
+    let tight = StentParams { spread: 0.0, end_blend: [0.0; 2], ..params };
+    let mut m = m0.clone();
+    apply_stent(&mut m, &pl, &tight, None).unwrap();
+    for v in m0.vertex_ids().filter(|&v| !(9.9..30.1).contains(&m0.vertex(v).z)) {
+        assert!(m.vertex(v).distance(m0.vertex(v)) < 1e-12, "changed at z = {}", m0.vertex(v).z);
+    }
+    // Remeshed where stretched: still open and valid.
+    let remeshed = StentParams { remesh: true, ..params };
+    let mut m = m0.clone();
+    let rep = apply_stent(&mut m, &pl, &remeshed, None).unwrap();
+    assert_valid(&m);
+    assert!(rep.deformed && !rep.remesh_undone);
+    assert_eq!(crossings(&m), 0);
+    let narrowest = m.vertex_ids().map(|v| m.vertex(v)).filter(|p| (11.0..29.0).contains(&p.z)).map(radius).fold(f64::INFINITY, f64::min);
+    assert!(narrowest > 2.45, "remeshed lumen {narrowest}");
+}
+
+#[test]
+fn spread_rounds_the_edge_of_contact() {
+    // A 4 mm vessel bulging to 6 mm at z = 20, a 5 mm stent along it (z 10..30): the stent
+    // does not touch the bulge. Without a spread the pushed wall meets it in a crease; with one
+    // the wall bends smoothly from the stent into it (no edge sharper than the tube's own 7.5°
+    // facets), dipping a little inside its old place beside the contact as a shell does.
+    let (m0, path) = vessel(straight, |z| 2.0 + (-((z - 20.0) / 2.5).powi(2)).exp(), 40.0, 48);
+    let sections = sections_at(&path, 12.0, 28.0);
+    let radius = |p: DVec3| p.truncate().length();
+    let bulge: Vec<u32> = m0.vertex_ids().filter(|&v| radius(m0.vertex(v)) > 2.6 && (15.0..25.0).contains(&m0.vertex(v).z)).collect();
+    assert!(bulge.len() > 100);
+    let deform = |spread: f64| {
+        let params = StentParams { wall: StentWall::Deform, spread, end_blend: [4.0; 2], ..bare(5.0, 20.0) };
+        let pl = place_stent(&path, sections, &params).unwrap();
+        let mut m = m0.clone();
+        let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+        assert!(rep.deformed, "{:?}", rep.deform_fallback);
+        assert_eq!(crossings(&m), 0);
+        let d: Vec<f64> = bulge.iter().map(|&v| radius(m.vertex(v)) - radius(m0.vertex(v))).collect();
+        let crease = m
+            .edge_ids()
+            .filter_map(|e| {
+                let ([a, b], [x, y]) = (m.edge_triangles(e), m.edge_vertices(e));
+                let z = 0.5 * (m0.vertex(x).z + m0.vertex(y).z);
+                (b != mm_core::INVALID && (14.0..26.0).contains(&z)).then(|| m.tri_normal(a).angle_between(m.tri_normal(b)).to_degrees())
+            })
+            .fold(0.0, f64::max);
+        (d.iter().copied().fold(f64::INFINITY, f64::min), d.iter().copied().fold(f64::NEG_INFINITY, f64::max), crease)
+    };
+    let (lo, hi, crease) = deform(0.0);
+    assert!(lo.abs() < 1e-12 && hi.abs() < 1e-12 && crease > 12.0, "{lo} {hi} {crease}");
+    let (lo, hi, crease) = deform(1.5);
+    assert!(crease < 8.0 && lo > -0.15 && hi < 0.01, "{lo} {hi} {crease}");
+}
+
+#[test]
+fn deformed_wall_opens_a_narrowing() {
+    let (m0, path) = stenosed();
+    let sections = sections_at(&path, 20.0, 40.0);
+    let radius = |p: DVec3| p.truncate().length();
+    let params = StentParams { wall: StentWall::Deform, ..bare(4.0, 30.0) };
+    let pl = place_stent(&path, sections, &params).unwrap();
+    let mut m = m0.clone();
+    let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+    assert_valid(&m);
+    assert!(rep.deformed, "{:?}", rep.deform_fallback);
+    assert_eq!(crossings(&m), 0);
+    assert!((rep.narrowest[1] - 2.0).abs() < 0.05, "{:?}", rep.narrowest);
+    for q in m.vertex_ids().map(|v| m.vertex(v)).filter(|q| (15.5..44.5).contains(&q.z)) {
+        assert!(radius(q) > 1.98 && radius(q) < 2.05, "radius {} at z = {}", radius(q), q.z);
+    }
+    // Half the stiffness: half way.
+    let mut m = m0.clone();
+    let half = StentParams { stiffness: 0.5, ..params };
+    let rep = apply_stent(&mut m, &pl, &half, None).unwrap();
+    assert!((rep.narrowest[1] - 1.5).abs() < 0.05, "{:?}", rep.narrowest);
+}
+
+#[test]
+fn struts_stand_off_the_wall() {
+    // A 4 mm stent in a 3.8 mm vessel: the wall is pushed onto the stent, then each strut
+    // stands half its 0.2 mm thickness off it (half pressed into the wall).
+    let (m0, path) = vessel(straight, |_| 1.9, 30.0, 40);
+    let sections = sections_at(&path, 10.0, 20.0);
+    let radius = |p: DVec3| p.truncate().length();
+    let tex = StentTexture { strut_width: 0.2, strut_thickness: 0.2, embedding: 0.5, crowns: 6, ring_length: 2.0, ring_gap: 0.5, ..Default::default() };
+    for wall in [StentWall::Deform, StentWall::Join] {
+        let params = StentParams { wall, texture: Some(tex), end_blend: [3.0; 2], ..bare(4.0, 10.0) };
+        let pl = place_stent(&path, sections, &params).unwrap();
+        let mut m = m0.clone();
+        let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+        assert_valid(&m);
+        assert_eq!(crossings(&m), 0, "{wall:?}");
+        let struts = rep.struts.clone().unwrap();
+        assert!(struts.apposed > 0.98 && struts.raised > 100 && struts.added_triangles > 1000, "{wall:?}: {struts:?}");
+        let inside: Vec<f64> = m.vertex_ids().map(|v| m.vertex(v)).filter(|q| (11.0..19.0).contains(&q.z)).map(radius).collect();
+        let lowest = inside.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((lowest - 1.9).abs() < 0.03, "{wall:?}: the struts' tops lie at {lowest}");
+        let on_struts = inside.iter().filter(|&&x| x < 1.95).count() as f64 / inside.len() as f64;
+        assert!((0.05..0.7).contains(&on_struts), "{wall:?}: {on_struts} of the wall on struts");
+        // Nothing past the stent's ends is raised (the struts stop there).
+        let past = m.vertex_ids().map(|v| m.vertex(v)).filter(|q| q.z < 4.5 || q.z > 25.5).map(radius).fold(f64::INFINITY, f64::min);
+        assert!(past > 1.89, "{wall:?}: {past}");
+    }
+    // Braided: where wires cross, twice as high.
+    let braid = StentTexture { pattern: StrutPattern::Braided, wires: 8, braid_angle: 50.0, strut_width: 0.15, strut_thickness: 0.15, embedding: 0.0, ..Default::default() };
+    let params = StentParams { wall: StentWall::Deform, texture: Some(braid), end_blend: [3.0; 2], ..bare(4.0, 10.0) };
+    let pl = place_stent(&path, sections, &params).unwrap();
+    let mut m = m0.clone();
+    apply_stent(&mut m, &pl, &params, None).unwrap();
+    assert_valid(&m);
+    assert_eq!(crossings(&m), 0);
+    let lowest = m.vertex_ids().map(|v| m.vertex(v)).filter(|q| (11.0..19.0).contains(&q.z)).map(radius).fold(f64::INFINITY, f64::min);
+    assert!((lowest - (2.0 - 0.3)).abs() < 0.04, "braided crossings at {lowest}");
+}
+
+#[test]
+fn covered_stent_with_struts_outside_its_fabric() {
+    let (m0, path) = vessel(straight, |_| 1.9, 30.0, 40);
+    let sections = sections_at(&path, 10.0, 20.0);
+    let tex = StentTexture { strut_width: 0.2, strut_thickness: 0.15, crowns: 6, outside_fabric: true, ..Default::default() };
+    let params = StentParams { covered: true, texture: Some(tex), end_blend: [3.0; 2], remesh: true, ..bare(4.0, 10.0) };
+    let pl = place_stent(&path, sections, &params).unwrap();
+    let mut m = m0.clone();
+    let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+    assert_valid(&m);
+    assert_eq!(crossings(&m), 0);
+    let struts = rep.struts.unwrap();
+    assert!(struts.apposed > 0.98 && struts.raised > 100, "{struts:?}");
+    let lowest = m.vertex_ids().map(|v| m.vertex(v)).filter(|q| (11.0..19.0).contains(&q.z)).map(|p| p.truncate().length()).fold(f64::INFINITY, f64::min);
+    assert!((lowest - 1.85).abs() < 0.04, "the fabric's ridges at {lowest}");
+}
+
+/// Timing and size of a strut texture on a venous-sinus-sized vessel (8 mm stent, 40 mm long,
+/// 0.35 mm edges): `cargo test --release -p mm-edit struts_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn struts_timing() {
+    let (m0, path) = vessel(straight, |z| 3.8 - 1.5 * (-((z - 40.0) / 5.0).powi(2)).exp(), 80.0, 72);
+    let sections = sections_at(&path, 22.0, 58.0);
+    for (label, tex) in [("rings", StentTexture::default()), ("braided", StentTexture { pattern: StrutPattern::Braided, strut_width: 0.15, strut_thickness: 0.15, ..Default::default() })] {
+        for wall in [StentWall::Deform, StentWall::Join] {
+            let params = StentParams { wall, texture: Some(tex), end_blend: [4.0; 2], remesh: true, ..bare(8.0, 40.0) };
+            let pl = place_stent(&path, sections, &params).unwrap();
+            let mut m = m0.clone();
+            let t = std::time::Instant::now();
+            let rep = apply_stent(&mut m, &pl, &params, None).unwrap();
+            eprintln!("{label} {wall:?}: {:.2} s, {} → {} triangles, struts {:?}", t.elapsed().as_secs_f64(), m0.triangle_count(), m.triangle_count(), rep.struts.map(|s| (s.apposed, s.length.round(), s.raised)));
+            let mut m = m0.clone();
+            let t = std::time::Instant::now();
+            apply_stent(&mut m, &pl, &StentParams { texture: None, ..params }, None).unwrap();
+            eprintln!("   without struts: {:.2} s", t.elapsed().as_secs_f64());
+        }
+    }
 }

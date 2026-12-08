@@ -325,8 +325,21 @@ venous sinus stenosis with bare self-expanding stents.
 - [x] **M16.4 Tool**: live preview with the stent as a wireframe, readouts (lengths,
       overhangs, narrowest lumen before → after) and warnings (axis outside the vessel, new
       crossings, sharp return, moved open ends); edit in place or as a copy.
-- [ ] **M16.5** Covered-stent refinements, braided foreshortening, struts, mechanics, device
-      catalogue, several stents: see [virtual_stenting.md § Future work](virtual_stenting.md#future-work).
+- [x] **M16.6 Deformed wall** (branch `stent-deform-texture`, first pass): instead of joining
+      the stent's tube, the wall the stent touches is pushed onto it (past each end, easing
+      out over the end blend) and the wall next to it bends with it as a thin elastic plate on
+      an elastic foundation (bending + `4 / spread⁴` × the displacement²,
+      `FairSolver::with_foundation`), rounding off the edge of contact over *Wall spread*;
+      pushes that would crush or fold the wall are held back and the tube is joined there
+      instead.
+- [x] **M16.7 Strut texture** (same branch): laser-cut rings (crowns, ring length, gap,
+      bridges for closed / open cells) or a braid (wires, braid angle, crossings twice as
+      high), raised on the lumen as a heightfield after refining the wall along the struts
+      (edges a third of a strut's width): bare struts stand off the wall by their unembedded
+      thickness, covered ones on or under the fabric; the share of strut length on the wall
+      is reported (malapposed struts left out).
+- [ ] **M16.5** Covered-stent refinements, braided foreshortening, malapposed struts, mechanics,
+      device catalogue, several stents: see [virtual_stenting.md § Future work](virtual_stenting.md#future-work).
 
 ## M18 — Printed models
 

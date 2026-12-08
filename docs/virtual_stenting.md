@@ -5,8 +5,8 @@ the vessel around it. The result is a treated-anatomy variant for flow studies (
 first use is dural venous sinus stenosis, treated with bare (uncovered) self-expanding stents.
 Covered stents (stent grafts) are modelled as well.
 
-The geometry is in `mm_edit::stent` ([`place_stent`], [`apply_stent`]); the tool is
-`crates/polymix/src/tools/stent.rs`.
+The geometry is in `mm_edit::stent` ([`place_stent`], [`apply_stent`]) and, for the struts,
+`mm_edit::stent_struts`; the tool is `crates/polymix/src/tools/stent.rs`.
 
 ## Using it
 
@@ -40,6 +40,9 @@ The geometry is in `mm_edit::stent` ([`place_stent`], [`apply_stent`]); the tool
   | Stiffness | Radial force. Along the stent, in each direction across it, the lumen lies this share of the way from the vessel's own wall to the stent's radius: a 2 mm vessel, a 6 mm stent and 50 % give 4 mm. So the vessel's shape eases into the round stent: 100 %, a perfect tube of the stent's diameter; 0 %, the vessel as it is. Wall wider than the stent is never pulled in (unless covered). |
   | End blend (end 1, end 2) | How far past each end of the stent the wall eases back to its own shape and course (0–40 mm), set for each end on its own. **Nothing beyond it changes.** A stent straightened across a bend needs one long enough for the vessel to turn back onto its course (the tool warns when it is too short). |
   | Covered (stent graft) | The lumen along the stent becomes the stent's tube; see below. |
+  | Wall: Deform / Join the tube | Bare stent. **Deform** (default): the wall the stent touches is pushed onto it, the push easing out over the *End blend* past each end, and the wall next to it bends with it as an elastic shell (*Wall spread*). **Join the tube**: the stent's tube is joined to the lumen (a mesh union); wall it opens takes the tube's surface, and the wall around it stays exactly as it was. |
+  | Wall spread | Deform: how far the wall beside what the stent pushes bends with it (0–10 mm, default 1.5): where the stent stops touching the wall (a flat sinus's wings, a bulge, a branch's mouth) the wall rounds off instead of creasing, dipping slightly inside its old place just beyond. About √(radius × wall thickness): 1–2 mm for a stiff dural sinus, more for a compliant vein. 0: only wall the stent pushes moves. |
+  | Strut texture | Raise the stent's struts on the lumen (see *Strut texture* below): pattern (laser-cut rings or braided), strut width and thickness, crowns, ring length, gap and bridges (rings), wires and braid angle (braided), *Embedded* (bare: the share of a strut's thickness pressed into the wall), *Struts outside the fabric* (covered). |
   | Remesh the reshaped wall | Even triangles where the wall was stretched or squeezed (recommended for CFD). |
   | Edit in place | Reshape the object itself. Otherwise the result is a new object named after the stent, and the original is hidden. |
 
@@ -51,13 +54,18 @@ The geometry is in `mm_edit::stent` ([`place_stent`], [`apply_stent`]); the tool
     narrowest (the standard measure of a stenosis);
   - how far the stent reaches past (or stops short of) each end;
   - the narrowest lumen diameter before → after;
-  - for a covered stent, the side-branch ends it sealed off.
+  - for a covered stent, the side-branch ends it sealed off;
+  - with struts: their total length, the share of it lying on the wall, and the triangles the
+    refinement added.
 - **Warnings:**
   - the stent's axis leaves the vessel;
   - the reshaped wall runs into itself (new crossings only);
   - the vessel must bend back sharply within the end blend past an end (lengthen that end's
     blend or lower the straightness);
-  - the reshaping moves an open end (inlet or outlet) of the mesh.
+  - the reshaping moves an open end (inlet or outlet) of the mesh;
+  - the wall could not be deformed (it would run into itself), so the tube was joined instead;
+  - struts float in a lumen wider than the stent (malapposed): how much of their length is
+    left out.
 
 ## How it works
 
@@ -181,6 +189,86 @@ The geometry is in `mm_edit::stent` ([`place_stent`], [`apply_stent`]); the tool
    rather than all landing on the radius, where a wall doubling back in a slice would land
    on itself. The covered stent pushes the same way before it builds its tube.
 
+### Deformed wall (*Wall: Deform*)
+
+The vessel is straightened with the stent (the grip and carry above, not remeshed yet, so the
+wall keeps its vertices), then:
+
+1. **The stent's lumen** is measured on the straightened vessel: the same rings as the tube's
+   below (*stiffness*'s share of the way from the native wall to the stent's radius, in each
+   direction), about one edge length apart along the stent.
+2. **Contact.** Wall of the stented vessel inside that lumen, between the stent's ends, is
+   held on it: moved radially out from the stent's axis onto it (layers keep their order
+   within a band of half a percent of the radius, as in the push). Past each end, over its
+   *End blend*, wall inside the end's ring is held part of the way out, its share easing from
+   all of it at the end to none at the end of the blend (`1 − smootherstep`, as the joined
+   tube eases), measured about the path the vessel returns along.
+   - A push that would crush or fold the wall is not made: one that leaves a triangle under
+     30 % of its area, turns it past 80°, or past 60° while shrinking it (a shelf of wall
+     running across the axis, e.g. where a vessel straightened hard turns at the stent's end,
+     would land on itself). That wall follows elastically.
+3. **Elastic follow-on.** The rest of the wall within five spreads of the held wall, along the
+   surface, and not past the end blend, moves as a thin plate on an elastic foundation: its
+   displacement minimises the bending energy (∫ |Δu|², the cotangent bi-Laplacian) plus
+   `4 / spread⁴` × ∫ |u|² (the tissue around the vessel holding it back). In one dimension that
+   is a beam on an elastic foundation, `u = e^(−x/spread)(A cos(x/spread) + B sin(x/spread))`.
+   Where the stent stops touching the wall (wider than the stent: a flat sinus's wings, a
+   bulge, a branch's mouth) the push has eased to nothing, but the pushed wall meets the rest
+   at an angle; the plate rounds that edge off, the wall beyond dipping slightly inside its
+   old place before it settles, as a cylindrical shell does (a 4 mm vessel bulging to 6 mm
+   beside a 5 mm stent: a 15° crease without, none with a 1.5 mm spread, the bulge's wall up
+   to 0.1 mm in). Wall this leaves inside the stent (or short of its share past the ends) is
+   held there too (up to four rounds).
+4. **No fold.** If any triangle would turn over, the deformation is not used: the tube is
+   joined instead, and the tool says why.
+5. **Remesh** where the wall was stretched or squeezed by the carry or the deformation (by
+   over 10 %), keeping creases of 25° or more as they are.
+6. **Wall left inside the stent** (where a push was held back) by two percent of its radius or
+   more is joined with the stent's tube, built from the same lumen about the stent's own axis
+   and stopping at its ends. Usually there is none.
+
+The wall keeps its vertices except where it was remeshed or joined. Speed: about as fast as
+joining the tube (a sparse solve over the moved wall instead of a union).
+
+### Strut texture
+
+The stent's struts lie on the unrolled stent: `s` along its axis, `φ` around it in its
+rotation-minimising frame (`mm_edit::stent_struts`).
+
+- **Laser-cut rings**: rings of zigzag struts with *crowns* peaks around, each *ring length*
+  long (adjusted so whole rings fill the stent), *ring gap* apart, joined by straight bridges
+  from a crown of one ring to the facing crown of the next (neighbouring rings are turned
+  half a cell) at every *bridge every*th crown, staggered from ring to ring: 1 closed cells,
+  more open cells.
+- **Braided**: *wires* wires winding each way as helices at the braid angle to the axis (at the
+  stent's nominal diameter). Where two cross, the one on top stands on the other: twice a
+  wire's thickness off the wall.
+- Distances are measured on the deployed surface: along the axis in millimetres, around it as
+  ρ Δφ at the local radius. So a stent held narrower than its nominal diameter keeps its
+  number of cells around, each narrower, as a crimped stent's do.
+
+On the shaped lumen:
+
+1. **Where.** Wall within a strut's thickness outside the stent's lumen (struts let go of it by
+   two thicknesses), within the stent and a strut's reach past its ends, not past the end
+   blend. Wall farther out is a lumen wider than the stent, where the struts float
+   (malapposed). A lumen's surface cannot show a strut off the wall, so those are left out;
+   the readout gives the share of the struts' length lying on the wall (sampled every 0.2 mm,
+   by a ray from the axis).
+2. **Refined.** Edges longer than 1.3 × the wanted length at their midpoint are split, longest
+   first, until none is: a third of a strut's width on and beside the struts, growing by half
+   the distance beyond, up to the wall's own edge. Then that part is remeshed to those sizes.
+   (At most 6 million triangles more: a finer texture needs wider struts or a coarser edge.)
+3. **Raised.** Each vertex moves in towards the axis by the struts' height there:
+   - bare: (1 − *Embedded*) × thickness, the strut's cross-section a rectangle with rounded
+     edges (full height over its middle half, half height at its edge);
+   - covered, struts inside the fabric: their whole thickness;
+   - covered, struts outside the fabric: the fabric draped over each strut in a low ridge (its
+     thickness high, back on the wall within three thicknesses of the strut's edge).
+
+Speed and size for an 8 mm × 40 mm stent on a 0.35 mm wall: about 1 s and 280 000 more
+triangles for laser-cut rings (0.15 mm struts), 2–3 s and 550 000 for a 12 × 2 wire braid.
+
 ### Covered stent
 
 After the grip, carry and push:
@@ -202,8 +290,16 @@ After the grip, carry and push:
 ## Limits
 
 - **Geometric, not mechanical.** Straightness and Stiffness are proxies for bending and
-  radial stiffness. There are no contact forces, wall mechanics or deployment simulation.
-- **Not modelled yet:** braided-stent foreshortening and stent struts.
+  radial stiffness. There are no contact forces or deployment simulation. The deformed wall is
+  a linear elastic model (a thin plate on an elastic foundation, one *spread* for the whole
+  wall), not a hyperelastic, layered wall with tissue properties.
+- **Deformed wall, straightened hard.** The straightening (the carry) can leave a crease where
+  the vessel turns back at the stent's ends; deformed, the wall keeps it (the remesh can make
+  it sharper), where a joined tube's flare covers it. Lower the straightness, or join the tube.
+- **Struts are a heightfield** on the lumen: no undercut beneath a round wire, crowns are sharp
+  corners rather than loops, and struts floating off the wall are left out. Not modelled:
+  braided-stent foreshortening (the braid angle is the nominal one), strut tissue prolapse,
+  flow diverters' fine meshes (they need edges far below what a lumen mesh can carry).
 - **Nothing past the end blend changes:** no vertex moves and no triangle is rebuilt there,
   by the carry, the push, the tube's union, the covered stent's cut and join, or the remesh.
   A stent straightened across a bend therefore needs an end blend long enough for the vessel
@@ -211,7 +307,8 @@ After the grip, carry and push:
 - **Overlapping shells.** Pieces of the mesh that overlap the vessel without being joined to
   it (vessels merged without a union) are not treated as its wall.
 - **Speed.** About 1 s per preview on an 800 000-triangle vessel (the union takes half).
-  Straightening the whole vessel or covering takes longer.
+  Straightening the whole vessel or covering takes longer; struts add 1–3 s and several
+  hundred thousand triangles.
 
 ## What the tests check
 
@@ -235,11 +332,24 @@ After the grip, carry and push:
     no neighbourhood rebuilt), with the stretch itself straightened and opened;
   - a hairpin whose returning leg runs beside the stented stretch, every vertex marked as the
     vessel's own: the returning leg stays exactly as it was;
-  - local cross-sections: a point inside a lumen, and the widest point inside a crescent.
+  - local cross-sections: a point inside a lumen, and the widest point inside a crescent;
+  - deformed wall: a 5 mm stent in a 4 mm vessel is round at its radius along the stent,
+    eases out past each end as the end blend sets (a shorter blend returns sooner), changes
+    nothing past the end blend and keeps every vertex; with no end blend and spread 0 nothing
+    past the stent's ends moves; remeshed, still open; a narrowing opened fully and half way
+    at half stiffness; a bulge beside the stent creased without a spread, rounded with one;
+  - struts: laser-cut rings (deformed and joined) stand their unembedded thickness off the
+    wall, all on the wall, none past the stent; braided crossings twice as high; a covered
+    stent's fabric draped over struts outside it;
+  - the strut pattern (`stent_struts`): rings fill the stent with bridges ending on crowns,
+    distances and heights (half height at a strut's edge), wrapping around, narrower stents
+    keeping their cells around;
+  - `struts_timing` (ignored): time and triangles for an 8 mm × 40 mm stent.
 - **App (`tools/stent.rs`):**
-  - a bent, eccentrically narrowed vessel, traced from its first end: bare, straightened and
-    covered stents, centred, opened, no crossings, sharpest crease under 30° (straightened
-    with a longer end blend), nothing changed past the end blend; with too short an end blend
+  - a bent, eccentrically narrowed vessel, traced from its first end: bare (deformed and
+    joined), straightened and covered stents, centred, opened, no crossings, sharpest crease
+    under 30° (straightened with a longer end blend; deformed and straightened hard, under
+    80°: the carry's crease, no fold), nothing changed past the end blend; with too short an end blend
     for the straightening, still nothing past it changes, and the tool says to lengthen it;
   - Measure's vessel diameters carry the stent's ends.
   - a trace that passes outside an eccentric narrowing is moved to the lumen's centre, stays
@@ -274,8 +384,12 @@ After the grip, carry and push:
 - **Braided-stent foreshortening.** A braided stent gets longer when it is held narrower than
   its labelled diameter (as in venous Wallstent-type devices). Use the length–diameter
   relation from manufacturers' tables, applied along the deployed radius.
-- **Struts.** Open- and closed-cell patterns and flow diverters (metal coverage, porosity),
-  as explicit struts or as a porous layer.
+- **Struts.** Done as a heightfield (laser-cut rings, braids). Still to do: struts floating off
+  the wall (malapposed) as their own geometry, rounded crowns, braided foreshortening, tissue
+  prolapse between struts, flow diverters as a porous layer.
+- **Wall mechanics.** The deformed wall's spread could vary along the vessel (stiff dura,
+  compliant granulations), and the stent's opening could come from the balance of its radial
+  force and the wall's stiffness rather than the *Stiffness* share.
 - **Mechanics.** Deployment by finite elements (crimp, release, contact) to set straightening
   and opening from material properties instead of sliders. Wall stiffness could also vary
   along the vessel: dural sinus walls are stiff, arachnoid granulations compliant.

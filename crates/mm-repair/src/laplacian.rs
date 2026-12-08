@@ -335,14 +335,15 @@ fn build_fair_system_at<W: Fn(u32) -> DVec3 + Sync, V: Fn(u32) -> DVec3 + Sync>(
         }
         return build_order3_system(mesh, free, fidx, kind, wpos, vpos);
     }
-    let a = assemble(mesh, free, order, kind, wpos);
+    let a = assemble(mesh, free, order, kind, wpos, 0.0);
     let rhs = a.rhs(vpos);
     FairSystem { free: a.free, matrix: a.matrix, rhs }
 }
 
 /// The order 1 (or less) or 2 matrix for `free` (other vertices fixed), with the right-hand
-/// side's terms left unevaluated.
-fn assemble<W: Fn(u32) -> DVec3 + Sync>(mesh: &Mesh, free: &[u32], order: u32, kind: LaplacianWeights, wpos: &W) -> FairAssembly {
+/// side's terms left unevaluated. `foundation` (≥ 0) adds `foundation × M` to it (an elastic
+/// foundation holding each free vertex towards zero, for displacement fields).
+fn assemble<W: Fn(u32) -> DVec3 + Sync>(mesh: &Mesh, free: &[u32], order: u32, kind: LaplacianWeights, wpos: &W, foundation: f64) -> FairAssembly {
     let free = constrained_free_set(mesh, free);
     let nf = free.len();
     let mut fidx = LocalIndex::new(mesh.max_vid(), nf);
@@ -356,7 +357,7 @@ fn assemble<W: Fn(u32) -> DVec3 + Sync>(mesh: &Mesh, free: &[u32], order: u32, k
             let row = lap_row(mesh, v, kind, wpos);
             let mut ent = Vec::with_capacity(row.nbrs.len() + 1);
             let mut terms = Vec::new();
-            ent.push((fidx.get(v).unwrap(), row.diag));
+            ent.push((fidx.get(v).unwrap(), row.diag + foundation * row.mass));
             for &(k, w) in &row.nbrs {
                 match fidx.get(k) {
                     Some(l) => ent.push((l, -w)),
@@ -397,6 +398,9 @@ fn assemble<W: Fn(u32) -> DVec3 + Sync>(mesh: &Mesh, free: &[u32], order: u32, k
             Some(l) => ent.push((l, val)),
             None => terms.push((k, val)),
         };
+        if foundation > 0.0 {
+            ent.push((fidx.get(i).unwrap(), foundation * li.mass));
+        }
         // Σ_j L_ij M_j⁻¹ L_jk over j ∈ {i} ∪ N(i).
         let js = std::iter::once((i, -li.diag)).chain(li.nbrs.iter().copied());
         for (j, lij) in js {
@@ -636,7 +640,23 @@ impl FairSolver {
         if order == 0 || order > 2 {
             return Err(RepairError::InvalidParameter(format!("a cached fairing system must be of order 1 or 2, got {order}")));
         }
-        let assembly = assemble(mesh, free, order, kind, pos);
+        Self::with_foundation(mesh, free, order, kind, pos, 0.0)
+    }
+
+    /// [`FairSolver::new`] for a displacement field on an elastic foundation: the system gains
+    /// `foundation × M` (`M` the vertex masses), which holds every free vertex towards zero.
+    /// Solved for displacements, a thin plate (order 2) with `foundation = 4 / λ⁴` lets a
+    /// displacement fixed along a boundary die away from it over about `λ` (as a beam on an
+    /// elastic foundation, or a cylindrical shell's bending boundary layer), instead of
+    /// spreading as far as the free region reaches.
+    pub fn with_foundation<P: Fn(u32) -> DVec3 + Sync>(mesh: &Mesh, free: &[u32], order: u32, kind: LaplacianWeights, pos: &P, foundation: f64) -> Result<Self> {
+        if order == 0 || order > 2 {
+            return Err(RepairError::InvalidParameter(format!("a cached fairing system must be of order 1 or 2, got {order}")));
+        }
+        if !(foundation >= 0.0 && foundation.is_finite()) {
+            return Err(RepairError::InvalidParameter(format!("the foundation must be finite and 0 or more, got {foundation}")));
+        }
+        let assembly = assemble(mesh, free, order, kind, pos, foundation);
         let amg = fair_amg(pos, &assembly.free, order, &assembly.matrix);
         let jacobi = Jacobi::new(&assembly.matrix);
         Ok(Self { assembly, order, amg, jacobi })
