@@ -7,7 +7,7 @@
 
 use crate::effects::{Effect, IslandOp, LocalPick, LocalShape, LogicalOp, MaskFill, ScissorsOp, ScissorsRange, ScissorsShape, SmoothMethod};
 use crate::segmentation::{EditableArea, Overwrite, Segmentation};
-use crate::{SegmentationWorkspace, PLANES};
+use crate::{drag, SegmentationWorkspace, PLANES};
 use glam::DVec3;
 use mm_volume::load::LoadedVolume;
 use mm_volume::slice::Plane;
@@ -383,6 +383,31 @@ pub fn actions() -> Vec<Action> {
             json!({"op": arg::choice(&keys(&IslandOp::ALL, IslandOp::key), "What to do"), "at": arg::point("The piece (ops keep, remove, add)"), "in_voxels": in_voxels(), "min_size": arg::integer("Smallest piece kept, voxels (ops small, split)"), "segment": target()}),
         )
         .required(&["op"]),
+        Action::new(
+            "select_part",
+            "Select part: the part of the first seed's segment within reach_mm of the seeds (path length along the segment from the nearest seed, as ⌘ / Ctrl + right drag sets it; seeds in other segments are left out), then keep only it (the rest of the segment is removed), erase it, move it into the segment `to` (default: a new one) or just measure it",
+            json!({
+                "seeds": arg::points("Seed points in the segment (RAS mm, or voxels with in_voxels)"),
+                "in_voxels": in_voxels(),
+                "reach_mm": arg::number("How far the part reaches from the seeds along the segment, mm (large: all of the seeds' pieces)"),
+                "op": arg::choice(&["measure", "keep", "erase", "move"], "What to do with the part (default measure)"),
+                "to": segment("Op move: the segment the part goes into (default: a new one)"),
+            }),
+        )
+        .required(&["seeds", "reach_mm"]),
+        Action::new(
+            "threshold_grow",
+            "Threshold grow: add to the segment the voxels in Threshold's range (give min / max to set it) connected to the seeds, as far as reach_mm from them (path length through such voxels from the nearest seed; seeds out of the range are left out), where the masking allows. Makes a segment if none is selected",
+            json!({
+                "seeds": arg::points("Seed points in the structure (RAS mm, or voxels with in_voxels)"),
+                "in_voxels": in_voxels(),
+                "reach_mm": arg::number("How far the region reaches from the seeds, mm (large: everything connected)"),
+                "min": arg::number("Lowest value"),
+                "max": arg::number("Highest value"),
+                "segment": target(),
+            }),
+        )
+        .required(&["seeds", "reach_mm"]),
         Action::new("margin", "Grow (mm > 0) or shrink (mm < 0) the segment (or every visible one)", json!({"mm": arg::number("Distance in mm"), "visible": arg::boolean("Every visible segment, not only the selected one"), "segment": target()})).required(&["mm"]),
         Action::new(
             "smooth",
@@ -829,8 +854,75 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
                 None => Ok(String::new()),
             }
         }
+        "select_part" => select_part(ws, &vol, a),
+        "threshold_grow" => threshold_grow(ws, &vol, a),
         _ => effect(ws, &vol, action, a, ctx),
     }
+}
+
+/// The seeds given, as voxel coordinates.
+fn seed_points(vol: &LoadedVolume, a: &Args) -> Result<Vec<DVec3>, String> {
+    let in_voxels = a.opt_bool("in_voxels") == Some(true);
+    a.points("seeds")?.into_iter().map(|p| voxel(vol, p, in_voxels)).collect()
+}
+
+/// Select part without the views: the part of the first seed's segment within reach of the
+/// seeds, then measured, kept, erased or moved (one undo step).
+fn select_part(ws: &mut SegmentationWorkspace, vol: &LoadedVolume, a: &Args) -> Result<String, String> {
+    let seeds = seed_points(vol, a)?;
+    let reach = a.f64("reach_mm")?;
+    let seg = ws.seg.as_mut().ok_or("No segmentation")?;
+    let to = match a.0.get("to").filter(|v| !v.is_null()) {
+        Some(v) => Some(seg.segments[find(seg, v)?].label),
+        None => None,
+    };
+    let mut slot = None;
+    drag::Reach::sync_part(&mut slot, vol, seg, &seeds, &mut ws.previews_made);
+    let mut part = slot.ok_or("None of the seeds is in a segment")?;
+    part.reach_to(reach, vol, seg);
+    let left_out = match part.ignored {
+        0 => String::new(),
+        n => format!(" ({n} of the seeds not in the first seed's segment left out)"),
+    };
+    let action = match a.opt_str("op").unwrap_or("measure") {
+        "measure" => {
+            let s = part.stats(vol);
+            let [x, y, z] = s.extent_mm;
+            return Ok(format!("The part: {} voxels, {:.1} mm³, reaching {:.1} mm from the seeds, {x:.1} × {y:.1} × {z:.1} mm{left_out}", s.voxels, s.volume_mm3, s.reach_mm));
+        }
+        "keep" => drag::PartAction::KeepOnly,
+        "erase" => drag::PartAction::Erase,
+        "move" if to == Some(part.label()) => return Err("The part is in that segment already".into()),
+        "move" => drag::PartAction::MoveTo(to),
+        _ => return Err("op must be measure, keep, erase or move".into()),
+    };
+    Ok(format!("{}{left_out}", drag::use_part(&part, vol, seg, action)))
+}
+
+/// Threshold grow without the views: the voxels in the range connected to the seeds within
+/// reach of them, added to the selected segment (one undo step).
+fn threshold_grow(ws: &mut SegmentationWorkspace, vol: &LoadedVolume, a: &Args) -> Result<String, String> {
+    let seeds = seed_points(vol, a)?;
+    let reach = a.f64("reach_mm")?;
+    let st = ws.settings.as_mut().ok_or("No volume")?;
+    let (lo, hi) = (a.opt_f64("min").map_or(st.threshold.0, |x| x as f32), a.opt_f64("max").map_or(st.threshold.1, |x| x as f32));
+    st.threshold = (lo.min(hi), lo.max(hi));
+    let range = st.threshold;
+    let seg = ws.seg.as_mut().ok_or("No segmentation")?;
+    if seg.selected_segment().is_none() {
+        let k = seg.add_segment(None).ok_or("All 255 segment labels are in use")?;
+        seg.selected = Some(k);
+    }
+    let label = seg.selected_segment().map(|s| s.label);
+    let mut slot = None;
+    drag::Reach::sync_grow(&mut slot, vol, seg, &seeds, label, range, &ws.masking, &mut ws.previews_made);
+    let mut region = slot.ok_or_else(|| format!("No seed has a value in the range {} – {}", range.0, range.1))?;
+    region.reach_to(reach, vol, seg);
+    let left_out = match region.ignored {
+        0 => String::new(),
+        n => format!(" ({n} of the seeds out of the range left out)"),
+    };
+    Ok(format!("{}{left_out}", region.apply_grow(vol, seg)))
 }
 
 /// The volume shown, or what the agent should do to get one.
@@ -1582,6 +1674,41 @@ mod tests {
         let cut = label(&ws, "cut");
         assert_eq!(voxels(&mut ws, cut), 27);
         assert!(run(&mut ws, &ctx, "surface_cut", json!({"points": [[1, 1, 1], [2, 1, 1], [1, 2, 1]], "in_voxels": true})).is_err());
+    }
+
+    #[test]
+    fn select_part_and_threshold_grow_from_seeds_by_reach() {
+        // Values 10 · i: the threshold from 30 takes the five columns i = 3 … 7, 320 voxels.
+        let (mut ws, ctx) = loaded_ws();
+        run(&mut ws, &ctx, "add_segment", json!({"name": "bright"})).unwrap();
+        run(&mut ws, &ctx, "threshold", json!({"min": 30, "max": 70})).unwrap();
+        assert_eq!(voxels(&mut ws, 1), 320);
+        // Within 1 mm of the seed at the volume's edge: it and its five face neighbours.
+        let r = run(&mut ws, &ctx, "select_part", json!({"seeds": [[7, 4, 4]], "in_voxels": true, "reach_mm": 1})).unwrap();
+        assert!(r["done"].as_str().unwrap().starts_with("The part: 6 voxels"), "{r}");
+        assert_eq!(voxels(&mut ws, 1), 320, "measuring changes nothing");
+        run(&mut ws, &ctx, "select_part", json!({"seeds": [[7, 4, 4]], "in_voxels": true, "reach_mm": 1, "op": "erase"})).unwrap();
+        assert_eq!(voxels(&mut ws, 1), 314);
+        // Two seeds, one outside the segment: left out. A large reach keeps all of the piece.
+        let r = run(&mut ws, &ctx, "select_part", json!({"seeds": [[5, 4, 4], [0, 0, 0]], "in_voxels": true, "reach_mm": 1000, "op": "keep"})).unwrap();
+        assert!(r["done"].as_str().unwrap().contains("1 of the seeds"), "{r}");
+        assert_eq!(voxels(&mut ws, 1), 314);
+        // Moved into a new segment, the seed alone (reach 0).
+        run(&mut ws, &ctx, "select_part", json!({"seeds": [[3, 0, 0]], "in_voxels": true, "reach_mm": 0, "op": "move"})).unwrap();
+        assert_eq!((voxels(&mut ws, 1), voxels(&mut ws, 2)), (313, 1));
+        assert_eq!(ws.seg.as_ref().unwrap().segments[1].name, "bright_part");
+        assert!(run(&mut ws, &ctx, "select_part", json!({"seeds": [[3, 0, 0]], "in_voxels": true, "reach_mm": 0, "op": "move", "to": 2})).is_err());
+        assert!(run(&mut ws, &ctx, "select_part", json!({"seeds": [[0, 0, 0]], "in_voxels": true, "reach_mm": 5})).is_err());
+        // Threshold grow: within 1 mm of the seed, over the range; one step to undo.
+        run(&mut ws, &ctx, "add_segment", json!({"name": "grown"})).unwrap();
+        let r = run(&mut ws, &ctx, "threshold_grow", json!({"seeds": [[7, 2, 2], [0, 2, 2]], "in_voxels": true, "reach_mm": 1, "min": 60, "max": 70})).unwrap();
+        assert!(r["done"].as_str().unwrap().contains("1 of the seeds out of the range"), "{r}");
+        let grown = ws.seg.as_ref().unwrap().selected_segment().unwrap().label;
+        // Its face neighbours in range: (6, 2, 2), (7, 1, 2), (7, 3, 2), (7, 2, 1), (7, 2, 3).
+        assert_eq!(voxels(&mut ws, grown), 6);
+        run(&mut ws, &ctx, "undo", json!({})).unwrap();
+        assert_eq!(voxels(&mut ws, grown), 0);
+        assert!(run(&mut ws, &ctx, "threshold_grow", json!({"seeds": [[0, 2, 2]], "in_voxels": true, "reach_mm": 1})).is_err());
     }
 
     #[test]
