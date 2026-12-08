@@ -138,7 +138,7 @@ pub fn surface_run(mesh: &Mesh, bvh: &Bvh, p: DVec3, axis: DVec3, radius: f64) -
 }
 
 /// The world axis most square to `axis`, turned square to it.
-fn world_run(axis: DVec3) -> DVec3 {
+pub(crate) fn world_run(axis: DVec3) -> DVec3 {
     let w = [DVec3::X, DVec3::Y, DVec3::Z].into_iter().min_by(|a, b| a.dot(axis).abs().total_cmp(&b.dot(axis).abs())).unwrap_or(DVec3::X);
     (w - axis * w.dot(axis)).normalize()
 }
@@ -197,7 +197,7 @@ pub struct PadPlan {
 }
 
 /// A surface hit by a ray down the axis.
-enum Hit {
+pub(crate) enum Hit {
     Surface {
         /// Height above the plane the ray is measured from.
         height: f64,
@@ -212,7 +212,7 @@ enum Hit {
 /// Cast a ray from `origin` down `-axis` (no further than `reach`) and on to the next surface
 /// past the first one met (no further than `wall_reach`; not at all for 0). Heights are
 /// relative to `origin`.
-fn cast(mesh: &Mesh, bvh: &Bvh, origin: DVec3, axis: DVec3, reach: f64, wall_reach: f64) -> Hit {
+pub(crate) fn cast(mesh: &Mesh, bvh: &Bvh, origin: DVec3, axis: DVec3, reach: f64, wall_reach: f64) -> Hit {
     let ray = Ray::new(origin, -axis);
     let Some(hit) = bvh.raycast_filtered(mesh, &ray, reach, |_| true) else { return Hit::Miss };
     if mesh.tri_normal(hit.tid).dot(axis) <= 0.0 {
@@ -231,7 +231,7 @@ fn cast(mesh: &Mesh, bvh: &Bvh, origin: DVec3, axis: DVec3, reach: f64, wall_rea
 
 /// Grid lines from `lo` (below 0) to `hi` (above 0) about `step` apart, one of them at 0, and
 /// that one's index (about `max` steps at most).
-fn lines(lo: f64, hi: f64, step: f64, max: usize) -> (Vec<f64>, usize) {
+pub(crate) fn lines(lo: f64, hi: f64, step: f64, max: usize) -> (Vec<f64>, usize) {
     let step = step.max((hi - lo) / max as f64);
     let (a, b) = (((-lo / step).ceil() as usize).max(1), ((hi / step).ceil() as usize).max(1));
     let mut out: Vec<f64> = (0..a).map(|k| if k == 0 { lo } else { lo * (a - k) as f64 / a as f64 }).collect();
@@ -578,7 +578,7 @@ impl PadPlan {
 
 /// The base grid's outer points as (i, j), counter-clockwise seen from the top (along, then
 /// across, then back, then down the near side).
-fn boundary(nx: usize, ny: usize) -> Vec<(usize, usize)> {
+pub(crate) fn boundary(nx: usize, ny: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(2 * (nx + ny));
     out.extend((0..nx).map(|i| (i, 0)));
     out.extend((0..ny).map(|j| (nx, j)));

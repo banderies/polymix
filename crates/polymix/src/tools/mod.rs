@@ -28,6 +28,7 @@ pub mod sculpt;
 pub mod stamp;
 pub mod stand;
 pub mod mic_pad;
+pub mod label;
 pub mod drop_part;
 pub mod pattern;
 pub mod unwrap;
