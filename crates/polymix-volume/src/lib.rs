@@ -49,6 +49,45 @@ struct Show {
     other: bool,
 }
 
+impl Show {
+    const NONE: Show = Show { images: false, labels: false, other: false };
+
+    /// The toggle that lists volumes of this kind.
+    fn flag(&mut self, k: Kind) -> &mut bool {
+        match k {
+            Kind::Image | Kind::TimeSeries | Kind::Cine => &mut self.images,
+            Kind::LabelMap | Kind::Segmentation => &mut self.labels,
+            Kind::VectorField | Kind::Localizer | Kind::Derived => &mut self.other,
+        }
+    }
+
+    /// The toggles that list a series: those of its volumes' kinds, "other" for one without images.
+    fn of_series(c: &Catalog, se: &mm_volume::model::Series) -> Show {
+        let mut s = Show { other: se.volumes.is_empty(), ..Show::NONE };
+        for &k in &se.volumes {
+            *s.flag(c.volumes[k].kind) = true;
+        }
+        s
+    }
+
+    fn any(self) -> bool {
+        self.images || self.labels || self.other
+    }
+
+    fn and(self, o: Show) -> Show {
+        Show { images: self.images && o.images, labels: self.labels && o.labels, other: self.other && o.other }
+    }
+
+    fn or(self, o: Show) -> Show {
+        Show { images: self.images || o.images, labels: self.labels || o.labels, other: self.other || o.other }
+    }
+
+    /// The toggles' names, as the toolbar shows them.
+    fn names(self) -> Vec<&'static str> {
+        [(self.images, "Images"), (self.labels, "Segmentations"), (self.other, "Derived & other")].into_iter().filter(|t| t.0).map(|t| t.1).collect()
+    }
+}
+
 /// An image of the catalog and its label (names masked as the browser shows them).
 pub type Choice = (Volume, String);
 
@@ -282,11 +321,8 @@ impl VolumeWorkspace {
     }
 
     fn kind_shown(&self, k: Kind) -> bool {
-        match k {
-            Kind::Image | Kind::TimeSeries | Kind::Cine => self.show.images,
-            Kind::LabelMap | Kind::Segmentation => self.show.labels,
-            Kind::VectorField | Kind::Localizer | Kind::Derived => self.show.other,
-        }
+        let mut show = self.show;
+        *show.flag(k)
     }
 
     fn search_matches(&self, texts: &[&str]) -> bool {
@@ -617,6 +653,16 @@ impl VolumeWorkspace {
                         self.selection = Selection::Patient(pi);
                     }
                 }
+                let (hidden, needed) = self.series_hidden(&c);
+                if hidden > 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        let names = needed.names();
+                        ui.weak(format!("{} series not listed: {} {} off", format_count(hidden), names.join(", "), if names.len() == 1 { "is" } else { "are" }));
+                        if ui.small_button(format!("Show {}", names.join(", "))).clicked() {
+                            self.show = self.show.or(needed);
+                        }
+                    });
+                }
             });
             // Other files, by folder.
             let mut folders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -666,10 +712,32 @@ impl VolumeWorkspace {
     }
 
     fn series_shown(&self, c: &Catalog, patient: &[&str], se: &mm_volume::model::Series) -> bool {
-        let kinds = se.volumes.iter().any(|&k| self.kind_shown(c.volumes[k].kind)) || (se.volumes.is_empty() && self.show.other);
+        Show::of_series(c, se).and(self.show).any() && self.series_matches(patient, se)
+    }
+
+    fn series_matches(&self, patient: &[&str], se: &mm_volume::model::Series) -> bool {
         let mut texts: Vec<&str> = vec![&se.description, &se.modality];
         texts.extend_from_slice(patient);
-        kinds && self.search_matches(&texts)
+        self.search_matches(&texts)
+    }
+
+    /// The DICOM series the Show toggles hide (of those the search lists), and the toggles
+    /// that would list them all. Said under the tree, so that a folder of only derived series
+    /// (exported reformats are `DERIVED\SECONDARY`) does not look empty.
+    fn series_hidden(&self, c: &Catalog) -> (usize, Show) {
+        let mut n = 0;
+        let mut needed = Show::NONE;
+        for p in &c.patients {
+            let patient = [p.name.as_str(), p.id.as_str()];
+            for se in p.studies.iter().flat_map(|s| &s.series) {
+                let toggles = Show::of_series(c, se);
+                if !toggles.and(self.show).any() && self.series_matches(&patient, se) {
+                    n += 1;
+                    needed = needed.or(toggles);
+                }
+            }
+        }
+        (n, needed)
     }
 
     fn series_rows(&mut self, ui: &mut egui::Ui, c: &Catalog, (pi, si, sei): (usize, usize, usize)) {
@@ -1086,6 +1154,49 @@ mod tests {
         }
         let shown = texts(&frame(Vec::new()));
         assert!(shown.iter().any(|t| t == "Show in Finder") && shown.iter().any(|t| t == "Copy path"), "{shown:?}");
+    }
+
+    /// A patient whose only series is derived (an exported reformat, `DERIVED\SECONDARY`):
+    /// hidden by the Show toggles, the browser says so and lists it at a click, rather than
+    /// showing "DICOM — 1 patient(s)" over nothing.
+    #[test]
+    fn series_hidden_by_the_toggles_are_said_and_shown_at_a_click() {
+        use mm_volume::model::{Patient, PatientKey, Series, Study};
+        let mut c = Catalog::default();
+        c.volumes.push(entry("Series 900 · MR", PathBuf::from("/nonexistent/polymix-hidden-test/1.dcm"), Kind::Derived, None));
+        let series = Series { uid: "1.2".into(), number: Some(900), modality: "MR".into(), description: String::new(), date: String::new(), time: String::new(), instances: 257, volumes: vec![0], objects: Vec::new() };
+        let study = Study { uid: "1.1".into(), date: "20210227".into(), time: String::new(), description: String::new(), accession: String::new(), series: vec![series] };
+        c.patients.push(Patient { key: PatientKey { id: "P21".into(), name: "ANON".into() }, name: "ANON".into(), id: "P21".into(), birth_date: String::new(), sex: String::new(), studies: vec![study], other_volumes: vec![] });
+        let ctx = egui::Context::default();
+        let mut ws = VolumeWorkspace::new(&ctx, None);
+        ws.catalog = Some(Arc::new(c));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| ws.browser(ui))
+        };
+        fn find(s: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.rect.center().to_vec2()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        let out = frame(Vec::new());
+        let shown = texts(&out);
+        assert!(shown.iter().any(|t| t == "1 series not listed: Derived & other is off"), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.ends_with("(1 series)")), "the study is hidden: {shown:?}");
+        let at = out.shapes.iter().find_map(|c| find(&c.shape, "Show Derived & other")).expect("the button is drawn");
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            frame(events);
+        }
+        let shown = texts(&frame(Vec::new()));
+        assert!(shown.iter().any(|t| t.ends_with("(1 series)")), "the study is listed: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("900")), "and its series: {shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("not listed")), "{shown:?}");
+        drop(frame);
+        assert!(ws.show.other && ws.show.images && ws.show.labels, "only the toggle needed was turned on, the others kept");
     }
 
     #[test]
