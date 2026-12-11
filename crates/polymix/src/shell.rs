@@ -106,6 +106,8 @@ pub struct PolymixApp {
     /// `restart:<workspace>` (test scripts): press its crash card's Restart.
     restart_next: Option<Tab>,
     title: String,
+    /// The bars macOS slides over the window's top in full screen (the tabs go below them).
+    top_bars: crate::full_screen::TopBars,
     /// LLM clients reading (and, if allowed, changing) the session over MCP (see [`agents`]).
     agents: AgentAccess,
     /// Agents reading and working the panels (AccessKit).
@@ -202,7 +204,7 @@ impl PolymixApp {
         let mut agents = AgentAccess::new(storage, agents::all_tools());
         agents.start_if_enabled(ctx);
         let ui_access = crate::ui_access::UiAccess::new(ctx);
-        Self { active, volume, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
+        Self { active, volume, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), top_bars: Default::default(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
     }
 
     /// Open paths in the workspaces that take them (meshes and projects → Mesh, images and
@@ -248,7 +250,14 @@ impl PolymixApp {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let band = self.top_bars.band(ui.ctx());
         egui::Panel::top("workspace_tabs").show(ui, |ui| {
+            if band > 0.0 {
+                // Full screen (macOS): left to the menu bar and title bar macOS slides down
+                // here, which take the clicks; the window's title shows meanwhile.
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), band), egui::Sense::hover());
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, &self.title, egui::FontId::proportional(12.0), ui.visuals().weak_text_color());
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for tab in Tab::ALL {
@@ -583,7 +592,7 @@ impl PolymixApp {
             "wait" => script.wait = arg.parse().unwrap_or(1),
             "idle" => script.idle_until = Some(ctx.input(|i| i.time) + arg.parse::<f64>().unwrap_or(1.0)),
             // frames:<label> — how many frames have been drawn so far.
-            "frames" => println!("[shell] {arg} frames={frames}"),
+            "frames" => println!("[shell] {arg} frames={frames} fullscreen={}", ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))),
             "key" => {
                 if let Some(k) = egui::Key::from_name(arg) {
                     script.keys.push(k);
@@ -604,8 +613,12 @@ impl PolymixApp {
                 })));
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            // window:minimize / window:restore — e.g. to test what happens while it is not drawn.
-            "window" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(arg == "minimize")),
+            // window:minimize / window:restore — e.g. to test what happens while it is not drawn;
+            // window:fullscreen / window:windowed — full screen (macOS: its own space).
+            "window" => ctx.send_viewport_cmd(match arg {
+                "fullscreen" | "windowed" => egui::ViewportCommand::Fullscreen(arg == "fullscreen"),
+                _ => egui::ViewportCommand::Minimized(arg == "minimize"),
+            }),
             // ws:volume — show a workspace.
             "ws" => {
                 if let Some(t) = Tab::from_key(arg) {
