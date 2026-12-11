@@ -706,7 +706,7 @@ impl SegmentationWorkspace {
                         if ui.add_enabled(idle, egui::Button::new("Save masked volume")).clicked() {
                             acts.push(Act::Apply);
                         }
-                        ui.weak("A new image among the derived images: it appears in the Volume tab.");
+                        ui.weak("A new image, saved with this volume's scans (in the folder added in the Volume tab): it appears there.");
                     });
                 }
                 Effect::SplitVolume => {
@@ -729,7 +729,7 @@ impl SegmentationWorkspace {
                         if ui.add_enabled(idle, egui::Button::new("Split")).clicked() {
                             acts.push(Act::Apply);
                         }
-                        ui.weak("The images are saved among the derived images (Volume tab).");
+                        ui.weak("The images are saved with this volume's scans (in the folder added in the Volume tab), and appear there.");
                     });
                 }
             }

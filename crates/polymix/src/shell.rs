@@ -670,7 +670,8 @@ impl eframe::App for PolymixApp {
         // browsing in Volume loads nothing).
         let shown = if active == Tab::Segmentation { self.volume.call(|w| w.current_volume()).flatten() } else { None };
         if let Some((catalog, k, label)) = &shown {
-            self.segmentation.call(|w| w.show_volume(&catalog.volumes[*k], label, ctx));
+            let save_dir = self.volume.call(|w| w.derived_dir_for(&catalog.volumes[*k])).flatten();
+            self.segmentation.call(|w| w.show_volume(&catalog.volumes[*k], label, save_dir, ctx));
         }
         // Images that can be shown over the one in Segmentation (its Overlay menu): listed
         // again when asked, when another is shown, when the catalog changes, or when *Hide

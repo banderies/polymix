@@ -341,12 +341,12 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "mask_volume",
-            "Mask volume: save a new image (listed in the Volume workspace among the derived images): the volume with `inside` filled in inside the segment, `outside` outside it, or both (a binary image), the boundary softened over soft_mm",
+            "Mask volume: save a new image with the volume's scans (in the folder added in the Volume workspace that holds it, and listed there): the volume with `inside` filled in inside the segment, `outside` outside it, or both (a binary image), the boundary softened over soft_mm",
             json!({"fill": arg::choice(&keys(&MaskFill::ALL, MaskFill::key), "Where to fill in values"), "inside": arg::number("Value inside"), "outside": arg::number("Value outside"), "soft_mm": arg::number("Soft edge, mm (0: sharp)"), "segment": target()}),
         ),
         Action::new(
             "split_volume",
-            "Split volume: save a new image per visible segment (listed in the Volume workspace among the derived images): the volume cropped to the segment's box grown by margin_mm, with fill_outside (when given) outside the segment",
+            "Split volume: save a new image per visible segment with the volume's scans (in the folder added in the Volume workspace that holds it, and listed there): the volume cropped to the segment's box grown by margin_mm, with fill_outside (when given) outside the segment",
             json!({"margin_mm": arg::number("Margin around each segment, mm (default 5)"), "fill_outside": arg::number("Value outside the segment (default: the image's own values)")}),
         ),
         Action::new("fast_marching", "Fast marching: grow the segment over the most similar voxels nearest to it until it is `percent` of the volume", json!({"percent": arg::number("Final size, % of the volume"), "segment": target()})).required(&["percent"]),
@@ -537,7 +537,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     if action == "answer_volume_switch" {
         let (p, v) = ws.pending.take().ok_or("No volume switch is waiting for an answer")?;
         return Ok(if a.str("choice")? == "discard" {
-            ws.open(&v, &p.label, false, ctx);
+            ws.open(&v, p, false, ctx);
             "Opening the other volume; the segmentation was discarded".into()
         } else {
             ws.declined = Some(p);
@@ -1611,16 +1611,16 @@ mod tests {
 
     #[test]
     fn masked_volumes_are_saved_for_the_volume_workspace() {
-        // Saved into a temporary data folder, never the user's.
+        // Saved with the volume's scans (here a temporary folder), not in the data folder.
         let dir = std::env::temp_dir().join(format!("polymix-mask-test-{}", std::process::id()));
-        std::env::set_var("POLYMIX_DATA_DIR", &dir);
         let (mut ws, ctx) = loaded_ws();
+        ws.source = Some(crate::Source { name: "t".into(), first_file: None, files: 0, label: "t".into(), volumes: 1, save_dir: Some(dir.clone()) });
         run(&mut ws, &ctx, "draw", json!({"points": [[0.5, 0.5, 2], [3.5, 0.5, 2], [3.5, 3.5, 2], [0.5, 3.5, 2]], "in_voxels": true})).unwrap();
         run(&mut ws, &ctx, "mask_volume", json!({"fill": "both", "inside": 1, "outside": 0})).unwrap();
         let paths = ws.take_volumes();
         assert_eq!(paths.len(), 1);
         assert!(paths[0].starts_with(&dir) && paths[0].to_string_lossy().ends_with(" masked.nii.gz"), "{:?}", paths[0]);
-        assert!(ws.message.as_ref().unwrap().0.contains("derived images"));
+        assert!(ws.message.as_ref().unwrap().0.contains("with the volume's scans"));
         // Split volume: the drawn square (voxels 1…3 of slice 2) with a 1 mm margin, blank
         // outside it.
         run(&mut ws, &ctx, "split_volume", json!({"margin_mm": 1, "fill_outside": -5})).unwrap();

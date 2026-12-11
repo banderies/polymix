@@ -36,7 +36,7 @@ pub fn tools() -> Vec<AgentTool> {
 }
 
 /// The start of `volume_do`'s description.
-pub const ABOUT: &str = "Work the Volume workspace: choose the image the Segmentation workspace shows, browse its slices, manage the folders scanned, and prepare images (bias correction, resampling, registration, …: each result is saved as a new derived image, which is selected when done). Volumes are numbered as volume_catalog lists them. Scans and image operations run in the background: app_wait, then volume_catalog.";
+pub const ABOUT: &str = "Work the Volume workspace: choose the image the Segmentation workspace shows, browse its slices, manage the folders scanned, and prepare images (bias correction, resampling, registration, …: each result is saved as a new image in the folder added that holds its source, which is selected when done). Volumes are numbered as volume_catalog lists them. Scans and image operations run in the background: app_wait, then volume_catalog.";
 
 pub fn actions() -> Vec<Action> {
     let volume = |about| arg::integer(about);
@@ -295,7 +295,8 @@ fn prepare(ws: &mut VolumeWorkspace, a: &Args, ctx: &egui::Context) -> Result<St
     ws.selection = Selection::Volume(k);
     ws.select_volume(k, ctx);
     let label = ws.agent_privacy.path(&v.name);
-    ws.prepare.start(&c, k, &label, ctx);
+    let dir = ws.derived_dir_for(v);
+    ws.prepare.start(&c, k, &label, dir, ctx);
     if !ws.prepare.busy() {
         return Err(ws.prepare.last_message().trim_start_matches("error: ").to_string());
     }

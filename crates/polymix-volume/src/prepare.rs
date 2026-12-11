@@ -2,9 +2,10 @@
 //! N4 bias correction, denoising, resampling, crop / pad, reorientation and header fixes,
 //! registration to another image, subtraction, intensity normalisation, vessel enhancement,
 //! thick-slab projections, 4D time points, phase-contrast velocities, and de-identified export.
-//! Results are saved as new NIfTI images in the data folder (`volume/derived`), which the
-//! workspace adds to its sources, so they can be previewed and segmented like any other
-//! image; de-identified copies go to a folder the user picks.
+//! Results are saved as new NIfTI images with the scans they came from (in the folder added
+//! that holds the image: [`crate::VolumeWorkspace::derived_dir_for`]), which the workspace
+//! scans again, so they can be previewed and segmented like any other image; de-identified
+//! copies go to a folder the user picks.
 
 use crate::privacy::Privacy;
 use mm_image::{intensity, slab::SlabMode, time::Combine, vessel::VesselParams, Interpolation, Metric, Motion, N4Params, RegisterParams};
@@ -22,11 +23,6 @@ const MAX_VOXELS: usize = 400_000_000;
 /// The key of the panel choosing where the de-identified copy goes (see [`file_dialog`]).
 const EXPORT_DIR: &str = "volume.deid_export_dir";
 const WARN: egui::Color32 = egui::Color32::from_rgb(240, 170, 90);
-
-/// Where derived images are saved.
-pub fn derived_dir() -> Option<PathBuf> {
-    polymix_workspace::derived_dir()
-}
 
 /// Whether image operations apply to this volume (readable intensity images).
 pub fn applies_to(v: &Volume) -> bool {
@@ -77,7 +73,7 @@ fn output_path(dir: &Path, source: &str, suffix: &str, ext: &str) -> PathBuf {
     polymix_workspace::derived_path(dir, source, suffix, ext)
 }
 
-/// Save an image as NIfTI next to the other derived images: 16-bit integers when every value
+/// Save an image as NIfTI in `dir`: 16-bit integers when every value
 /// is one (crops and reorientations of integer scans stay small), else 32-bit floats.
 fn save(dir: &Path, source: &str, suffix: &str, vol: &LoadedVolume, description: &str) -> anyhow::Result<PathBuf> {
     use mm_volume::write::{nifti, Data, Intent};
@@ -174,7 +170,7 @@ impl Op {
         }
     }
 
-    /// Whether the result can be saved to the derived images (Export writes elsewhere).
+    /// Whether the result is saved with the scans (Export writes elsewhere).
     fn derives(self) -> bool {
         self != Op::Export
     }
@@ -262,7 +258,7 @@ type VoxelBox = ([usize; 3], [usize; 3]);
 
 /// What a finished run produced.
 pub enum Outcome {
-    /// New images in the derived folder (the first is selected), and a note for the user.
+    /// New images saved with the scans (the first is selected), and a note for the user.
     Derived(Vec<PathBuf>, String),
     /// A de-identified copy written elsewhere.
     Exported { dir: PathBuf, files: usize, skipped: usize },
@@ -598,13 +594,13 @@ impl Prepare {
         }
     }
 
-    /// Start the chosen operation on volume `k` of `c` (`label`: its name as shown).
-    pub fn start(&mut self, c: &Arc<Catalog>, k: usize, label: &str, ctx: &egui::Context) {
+    /// Start the chosen operation on volume `k` of `c` (`label`: its name as shown), saving
+    /// what it makes in `dir`.
+    pub fn start(&mut self, c: &Arc<Catalog>, k: usize, label: &str, dir: Option<PathBuf>, ctx: &egui::Context) {
         let v = c.volumes[k].clone();
         self.fit_to(&v);
-        let dir = derived_dir();
         if self.op.derives() && dir.is_none() {
-            self.last = Some(Err("no data folder to save into".into()));
+            self.last = Some(Err("no folder to save into".into()));
             return;
         }
         let dir = dir.unwrap_or_default();
@@ -844,7 +840,8 @@ impl Prepare {
         match r {
             Ok(Outcome::Derived(files, note)) => {
                 let names: Vec<String> = files.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
-                let mut msg = format!("Saved {} among the derived images.", names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "));
+                let folder = files.first().and_then(|f| f.parent()).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mut msg = format!("Saved {} in “{folder}”.", names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "));
                 if !note.is_empty() {
                     msg = format!("{msg} {note}.");
                 }
@@ -868,7 +865,8 @@ impl Prepare {
     }
 
     /// The panel for volume `k` of `c`: a collapsible "Prepare image" section.
-    pub fn ui(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, k: usize, privacy: &Privacy) {
+    /// What it makes is saved in `save_dir`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, k: usize, save_dir: Option<PathBuf>, privacy: &Privacy) {
         if let Some(d) = file_dialog::take(ui.ctx(), EXPORT_DIR) {
             self.export_dir = Some(d);
         }
@@ -877,10 +875,10 @@ impl Prepare {
         }
         let title = if self.busy() { "Prepare image (running…)" } else { "Prepare image" };
         let open = self.open_request.take();
-        egui::CollapsingHeader::new(egui::RichText::new(title).strong()).id_salt("volume.prepare").default_open(false).open(open).show(ui, |ui| self.body(ui, c, k, privacy));
+        egui::CollapsingHeader::new(egui::RichText::new(title).strong()).id_salt("volume.prepare").default_open(false).open(open).show(ui, |ui| self.body(ui, c, k, save_dir, privacy));
     }
 
-    fn body(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, k: usize, privacy: &Privacy) {
+    fn body(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, k: usize, save_dir: Option<PathBuf>, privacy: &Privacy) {
         let v = &c.volumes[k];
         self.fit_to(v);
         self.poll_box();
@@ -1251,7 +1249,7 @@ impl Prepare {
             None => {
                 let label = if self.op == Op::Export { "Export" } else { "Run" };
                 if ui.button(label).clicked() {
-                    self.start(c, k, &privacy.path(&v.name), ui.ctx());
+                    self.start(c, k, &privacy.path(&v.name), save_dir, ui.ctx());
                 }
             }
         }

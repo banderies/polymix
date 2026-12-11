@@ -1013,13 +1013,13 @@ pub enum Outcome {
     Meshes(Vec<(String, Mesh)>),
     /// Saved as the labels were at `version` and the segments at `style_version`.
     Saved { path: String, version: u64, style_version: u64 },
-    /// A new image saved among the derived images.
+    /// A new image saved with the volume's scans.
     Volume { path: std::path::PathBuf },
     /// A segment's centerline and cross-sections.
     Centerline(Box<crate::vessels::VesselResult>),
     /// Measures of segments (label, statistics), for the segmentation's `version`.
     Stats { version: u64, rows: Vec<(u8, mm_segment::SegmentStats)> },
-    /// New images saved among the derived images.
+    /// New images saved with the volume's scans.
     Volumes { paths: Vec<std::path::PathBuf> },
     /// Segments from a file or a mesh, to add.
     Imported { imported: crate::import::Imported, what: String },
@@ -1033,12 +1033,14 @@ pub struct Op {
     pub other: Option<Mask>,
     /// The voxel clicked, for click effects.
     pub seed: Option<[usize; 3]>,
+    /// Where an image made from the volume is saved (Mask volume): with its scans.
+    pub save_dir: Option<std::path::PathBuf>,
 }
 
 /// Do `effect` with `settings` on the volume.
 pub fn run(effect: Effect, s: &Settings, vol: &Arc<LoadedVolume>, op: Op) -> anyhow::Result<Outcome> {
     let spacing = vol.geometry.spacing;
-    let Op { label, segment, other, seed } = op;
+    let Op { label, segment, other, seed, save_dir } = op;
     let edit = |mask: Mask, mode: Mode, what: &str| Ok(Outcome::Edit { label, mask, mode, what: what.to_string() });
     let conn = Connectivity::Six;
     match effect {
@@ -1170,7 +1172,7 @@ pub fn run(effect: Effect, s: &Settings, vol: &Arc<LoadedVolume>, op: Op) -> any
                 anyhow::bail!("the segment is empty");
             }
             let values = mask_volume(vol, &segment, s.mask_fill, s.mask_inside, s.mask_outside, s.mask_soft_mm as f64)?;
-            let dir = polymix_workspace::derived_dir().ok_or_else(|| anyhow::anyhow!("no data folder to save into"))?;
+            let dir = save_dir.ok_or_else(|| anyhow::anyhow!("this volume has no folder to save into"))?;
             std::fs::create_dir_all(&dir)?;
             let path = polymix_workspace::derived_path(&dir, &vol.name, " masked", ".nii.gz");
             let what = format!("{} masked ({}, inside {}, outside {})", vol.name, s.mask_fill.label().to_lowercase(), s.mask_inside, s.mask_outside);
@@ -1190,10 +1192,9 @@ pub fn run(effect: Effect, s: &Settings, vol: &Arc<LoadedVolume>, op: Op) -> any
 
 /// Split volume: for each segment (name, label) of the label map `labels`, the volume cropped
 /// to the segment's box grown by `pad_mm`, with `blank` (when given) outside the segment,
-/// saved among the derived images. Each segment's mask is made in its turn.
-pub fn split_volume(vol: &LoadedVolume, labels: &[u8], segments: &[(String, u8)], pad_mm: f64, blank: Option<f32>, progress: &dyn Fn(f32) -> bool) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    let dir = polymix_workspace::derived_dir().ok_or_else(|| anyhow::anyhow!("no data folder to save into"))?;
-    std::fs::create_dir_all(&dir)?;
+/// saved in `dir` (with the volume's scans). Each segment's mask is made in its turn.
+pub fn split_volume(vol: &LoadedVolume, labels: &[u8], segments: &[(String, u8)], pad_mm: f64, blank: Option<f32>, dir: &std::path::Path, progress: &dyn Fn(f32) -> bool) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    std::fs::create_dir_all(dir)?;
     let mut paths = Vec::new();
     for (k, (name, label)) in segments.iter().enumerate() {
         if !progress(k as f32 / segments.len().max(1) as f32) {
@@ -1218,7 +1219,7 @@ pub fn split_volume(vol: &LoadedVolume, labels: &[u8], segments: &[(String, u8)]
             }
         }
         let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
-        let path = polymix_workspace::derived_path(&dir, &vol.name, &format!(" {}", safe.trim()), ".nii.gz");
+        let path = polymix_workspace::derived_path(dir, &vol.name, &format!(" {}", safe.trim()), ".nii.gz");
         let what = format!("{} cropped to segment {name}", vol.name);
         mm_volume::write::nifti(&path, mm_volume::write::Data::F32(&part.values), part.dims, &part.geometry, &what, mm_volume::write::Intent::None)?;
         paths.push(path);
@@ -1527,7 +1528,7 @@ mod tests {
         let vol = Arc::new(LoadedVolume::from_values("t", [10, 10, 10], values, g));
         let mut s = Settings::for_volume(&vol, &Histogram::of(&vol, 64));
         s.threshold = (50.0, 150.0);
-        let empty = || Op { label: 1, segment: Mask::new([10, 10, 10]), other: None, seed: None };
+        let empty = || Op { label: 1, segment: Mask::new([10, 10, 10]), other: None, seed: None, save_dir: None };
         let Ok(Outcome::Edit { mask, mode: Mode::Set, .. }) = run(Effect::Threshold, &s, &vol, empty()) else { panic!() };
         assert_eq!(mask.count(), 64 + 8);
         let both = mask;

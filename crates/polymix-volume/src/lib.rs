@@ -31,6 +31,8 @@ const VOLUME_EXTENSIONS: [&str; 14] = ["nii", "gz", "dcm", "ima", "nrrd", "nhdr"
 const WARN: egui::Color32 = egui::Color32::from_rgb(240, 170, 90);
 /// The Add folder… panel's key (see [`file_dialog`]).
 const ADD_FOLDER: &str = "volume.add_folder";
+/// How many of the images Polymix saved are remembered (the latest).
+const MADE_KEPT: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
@@ -131,6 +133,9 @@ pub struct VolumeWorkspace {
     viewer: viewer::Viewer,
     /// The images the viewer's can be compared with, and what they were listed for.
     viewer_choices: (Option<ChoicesKey>, Vec<Choice>),
+    /// Images Polymix saved (prepared here, masked or split in Segmentation), kept between
+    /// sessions: offered first where images are offered to compare.
+    made: Vec<PathBuf>,
 }
 
 impl VolumeWorkspace {
@@ -139,6 +144,7 @@ impl VolumeWorkspace {
         let st = storage.filter(|_| !scripted);
         let roots: Vec<PathBuf> = st.and_then(|s| s.get_string("volume.roots")).map(|r| r.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
         let hide_ids = st.and_then(|s| s.get_string("volume.hide_ids")).is_some_and(|v| v == "1");
+        let made = st.and_then(|s| s.get_string("volume.made")).map(|r| r.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
         Self {
             scan_soon: !roots.is_empty(),
             roots,
@@ -158,6 +164,7 @@ impl VolumeWorkspace {
             prepare: prepare::Prepare::default(),
             viewer: viewer::Viewer::default(),
             viewer_choices: (None, Vec::new()),
+            made,
         }
     }
 
@@ -239,13 +246,24 @@ impl VolumeWorkspace {
     /// The volume other workspaces show (Segmentation): the selected volume; for a series or
     /// a study, the one previewed if it is in it, else its first image. With its name as
     /// listed here (identifiers masked when hidden).
-    /// List derived images saved elsewhere (e.g. a volume masked in the Segmentation
-    /// workspace): the derived folder joins the folders scanned, and is scanned again;
-    /// `select` selects the first file when found.
+    /// The folder images derived from `v` are saved in, so that they live with the scans
+    /// they came from: the folder added (under Folders) that holds it, the innermost when
+    /// added folders are nested; for a file added on its own, the file's folder.
+    pub fn derived_dir_for(&self, v: &Volume) -> Option<PathBuf> {
+        save_dir(v.files.first()?, &self.roots)
+    }
+
+    /// List images just saved (prepared here, masked or split in Segmentation) and scan
+    /// again: they are in a folder added already ([`Self::derived_dir_for`]); one that is not
+    /// (its source was a file added on its own) is added itself. `select` selects the first
+    /// when found.
     pub fn add_derived(&mut self, paths: Vec<PathBuf>, select: bool, ctx: &egui::Context) {
-        if let Some(dir) = prepare::derived_dir() {
-            if !self.roots.contains(&dir) {
-                self.roots.push(dir);
+        for p in &paths {
+            if !self.roots.iter().any(|r| p.starts_with(r)) {
+                self.roots.push(p.clone());
+            }
+            if !self.made.contains(p) {
+                self.made.push(p.clone());
             }
         }
         if select {
@@ -283,9 +301,10 @@ impl VolumeWorkspace {
         };
         let vol = |b: &(glam::DVec3, glam::DVec3)| (b.1 - b.0).max(glam::DVec3::ZERO).element_product();
         let here = bounds(g);
-        // Looked up once, not at every comparison of the sort.
+        // Saved by Polymix: beside their scans, or (before) in its own folder, looked up once,
+        // not at every comparison of the sort.
         let derived_dir = polymix_workspace::derived_dir();
-        let derived = |v: &Volume| v.files.first().is_some_and(|f| derived_dir.as_ref().is_some_and(|d| f.starts_with(d)));
+        let derived = |v: &Volume| v.files.first().is_some_and(|f| self.made.contains(f) || derived_dir.as_ref().is_some_and(|d| f.starts_with(d)));
         let mut out: Vec<(bool, Volume, String)> = c
             .volumes
             .iter()
@@ -383,7 +402,10 @@ impl VolumeWorkspace {
                 }
                 self.prepare.set_options(arg);
                 match target {
-                    Some((k, c)) => self.prepare.start(&c, k, &c.volumes[k].name, ctx),
+                    Some((k, c)) => {
+                        let dir = self.derived_dir_for(&c.volumes[k]);
+                        self.prepare.start(&c, k, &c.volumes[k].name, dir, ctx)
+                    }
                     None => println!("[volume] {cmd}: nothing selected"),
                 }
             }
@@ -491,8 +513,9 @@ impl VolumeWorkspace {
                 if ui.small_button("×").on_hover_text("Stop looking here").clicked() {
                     remove = Some(k);
                 }
-                let name = if prepare::derived_dir().as_ref() == Some(r) {
-                    "Derived images (made in Polymix)".to_string()
+                // Where derived images were saved before they were saved with their scans.
+                let name = if polymix_workspace::derived_dir().as_ref() == Some(r) {
+                    "Older derived images (Polymix's folder)".to_string()
                 } else {
                     r.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.display().to_string())
                 };
@@ -843,7 +866,8 @@ impl VolumeWorkspace {
         }
         ui.add_space(6.0);
         let privacy = self.privacy.clone();
-        self.prepare.ui(ui, c, k, &privacy);
+        let save_dir = self.derived_dir_for(v);
+        self.prepare.ui(ui, c, k, save_dir, &privacy);
         ui.add_space(4.0);
         let groups = ["Patient", "Study", "Series", "Equipment", "Acquisition", "Ultrasound", "Geometry", "Pixel", "Segmentation", "File"];
         for g in groups {
@@ -967,6 +991,16 @@ fn bytes(n: u64) -> String {
     }
 }
 
+/// The folder images derived from `file` are saved in: the innermost of `roots` (the
+/// folders and files added) holding it; its own folder when it was added on its own or is
+/// under none.
+fn save_dir(file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    match roots.iter().filter(|r| file.starts_with(r)).max_by_key(|r| r.components().count()) {
+        Some(r) if r != file => Some(r.clone()),
+        _ => file.parent().map(Path::to_path_buf),
+    }
+}
+
 /// `path` relative to the root it is under (with the root's own name first).
 fn relative(path: &Path, roots: &[PathBuf]) -> String {
     for r in roots {
@@ -1048,6 +1082,8 @@ impl Workspace for VolumeWorkspace {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("volume.roots", self.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
         storage.set_string("volume.hide_ids", if self.hide_ids { "1" } else { "0" }.into());
+        let made = &self.made[self.made.len().saturating_sub(MADE_KEPT)..];
+        storage.set_string("volume.made", made.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
     }
 
     fn title(&self) -> String {
@@ -1154,6 +1190,39 @@ mod tests {
         }
         let shown = texts(&frame(Vec::new()));
         assert!(shown.iter().any(|t| t == "Show in Finder") && shown.iter().any(|t| t == "Copy path"), "{shown:?}");
+    }
+
+    /// Derived images are saved with the scans they came from: in the folder added that holds
+    /// the image (not deep in a DICOM series' folders, nor in Polymix's own data folder).
+    #[test]
+    fn derived_images_are_saved_in_the_folder_added() {
+        let roots = [PathBuf::from("/data/PID21"), PathBuf::from("/data/PID21/extra"), PathBuf::from("/elsewhere/brain.nii.gz")];
+        let dcm = Path::new("/data/PID21/DICOM/1.3.6/1.3.6.1/IM0001.dcm");
+        assert_eq!(save_dir(dcm, &roots), Some(PathBuf::from("/data/PID21")));
+        // Nested folders added: the innermost.
+        assert_eq!(save_dir(Path::new("/data/PID21/extra/t1.nii"), &roots), Some(PathBuf::from("/data/PID21/extra")));
+        // A file added on its own: its folder. Not a path that only starts with the same text.
+        assert_eq!(save_dir(Path::new("/elsewhere/brain.nii.gz"), &roots), Some(PathBuf::from("/elsewhere")));
+        assert_eq!(save_dir(Path::new("/data/PID210/x.nii"), &roots), Some(PathBuf::from("/data/PID210")));
+
+        let ctx = egui::Context::default();
+        let mut ws = VolumeWorkspace::new(&ctx, None);
+        ws.roots = roots.to_vec();
+        let mut v = entry("IM0001", dcm.to_path_buf(), Kind::Image, None);
+        assert_eq!(ws.derived_dir_for(&v), Some(PathBuf::from("/data/PID21")));
+        v.files.clear();
+        assert_eq!(ws.derived_dir_for(&v), None);
+        // Listed: under a folder added, the folders stay as they are; beside a file added on
+        // its own, the new file is added itself (not its whole folder).
+        let n4 = PathBuf::from("/data/PID21/Series 900 _ MR N4.nii.gz");
+        let beside = PathBuf::from("/elsewhere/brain N4.nii.gz");
+        ws.add_derived(vec![n4.clone(), beside.clone()], false, &ctx);
+        let mut want = roots.to_vec();
+        want.push(beside.clone());
+        assert_eq!(ws.roots, want);
+        assert_eq!(ws.made, [n4, beside]);
+        assert!(!ws.roots.iter().any(|r| polymix_workspace::derived_dir().is_some_and(|d| r == &d)), "Polymix's data folder is not added");
+        ws.scan = None;
     }
 
     /// A patient whose only series is derived (an exported reformat, `DERIVED\SECONDARY`):

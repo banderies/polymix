@@ -61,11 +61,14 @@ struct Source {
     label: String,
     /// Volumes in a 4D set (only the first is shown).
     volumes: usize,
+    /// Where images made from it (Mask volume, Split volume) are saved: with its scans, in
+    /// the folder added in the Volume workspace that holds it.
+    save_dir: Option<PathBuf>,
 }
 
 impl Source {
-    fn new(v: &Volume, label: &str) -> Self {
-        Self { name: v.name.clone(), first_file: v.files.first().cloned(), files: v.files.len(), label: label.to_string(), volumes: v.geometry.as_ref().map_or(1, |g| g.dims[3]) }
+    fn new(v: &Volume, label: &str, save_dir: Option<PathBuf>) -> Self {
+        Self { name: v.name.clone(), first_file: v.files.first().cloned(), files: v.files.len(), label: label.to_string(), volumes: v.geometry.as_ref().map_or(1, |g| g.dims[3]), save_dir }
     }
 
     fn is(&self, v: &Volume) -> bool {
@@ -342,14 +345,18 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// Show `v`, the volume selected in the Volume workspace, listed there as `label`. The
-    /// same volume is not read again; one on the same grid keeps the segmentation; one on
-    /// another grid replaces it only after the user agrees, if there are segments.
-    pub fn show_volume(&mut self, v: &Volume, label: &str, ctx: &egui::Context) {
+    /// Show `v`, the volume selected in the Volume workspace, listed there as `label`, whose
+    /// derived images are saved in `save_dir`. The same volume is not read again; one on the
+    /// same grid keeps the segmentation; one on another grid replaces it only after the user
+    /// agrees, if there are segments.
+    pub fn show_volume(&mut self, v: &Volume, label: &str, save_dir: Option<PathBuf>, ctx: &egui::Context) {
         if let Some(s) = &mut self.source {
             if s.is(v) {
                 if s.label != label {
                     s.label = label.to_string();
+                }
+                if s.save_dir != save_dir {
+                    s.save_dir = save_dir;
                 }
                 self.pending = None;
                 return;
@@ -362,14 +369,15 @@ impl SegmentationWorkspace {
         let fits = self.volume.as_ref().is_some_and(|cur| same_grid(&cur.geometry, v.geometry.as_ref()));
         if has_work && !fits {
             if self.pending.as_ref().is_none_or(|(p, _)| !p.is(v)) {
-                self.pending = Some((Source::new(v, label), v.clone()));
+                self.pending = Some((Source::new(v, label, save_dir), v.clone()));
             }
             return;
         }
-        self.open(v, label, has_work, ctx);
+        self.open(v, Source::new(v, label, save_dir), has_work, ctx);
     }
 
-    fn open(&mut self, v: &Volume, label: &str, keep: bool, ctx: &egui::Context) {
+    /// Open `v`, known as `source`.
+    fn open(&mut self, v: &Volume, source: Source, keep: bool, ctx: &egui::Context) {
         // Free the old volume first: two large volumes may not fit in memory together.
         self.volume = None;
         self.hover = None;
@@ -400,7 +408,7 @@ impl SegmentationWorkspace {
             self.state = None;
             self.message = None;
         }
-        self.source = Some(Source::new(v, label));
+        self.source = Some(source);
         self.loading = Some(Loading::start(v, keep, ctx));
     }
 
@@ -537,8 +545,12 @@ impl SegmentationWorkspace {
                 self.message = Some(("Split volume works on the visible segments: show some".into(), true));
                 return;
             }
+            let Some(dir) = self.source.as_ref().and_then(|s| s.save_dir.clone()) else {
+                self.message = Some(("This volume has no folder to save into".into(), true));
+                return;
+            };
             let (pad, blank, vol, labels) = (st.split_pad_mm as f64, st.split_blank.then_some(st.mask_outside), vol.clone(), seg.labels.clone());
-            let job = Job::spawn("Splitting the volume", ctx.clone(), move |progress| Ok(Outcome::Volumes { paths: effects::split_volume(&vol, &labels, &visible, pad, blank, progress)? }));
+            let job = Job::spawn("Splitting the volume", ctx.clone(), move |progress| Ok(Outcome::Volumes { paths: effects::split_volume(&vol, &labels, &visible, pad, blank, &dir, progress)? }));
             self.running = Some(Running { what: "Splitting the volume".into(), job, bypass: false });
             return;
         }
@@ -591,7 +603,7 @@ impl SegmentationWorkspace {
                         anyhow::bail!("cancelled");
                     }
                     let segment = mm_segment::Mask::from_labels(dims, &labels, label);
-                    if let Outcome::Edit { label, mask, mode, .. } = effects::run(effect, &s, &vol, Op { label, segment, other: None, seed: None })? {
+                    if let Outcome::Edit { label, mask, mode, .. } = effects::run(effect, &s, &vol, Op { label, segment, other: None, seed: None, save_dir: None })? {
                         edits.push((label, mask, mode));
                     }
                 }
@@ -603,8 +615,8 @@ impl SegmentationWorkspace {
         let uses_segment = !matches!(effect, Effect::Threshold | Effect::FloodFill);
         let segment = if uses_segment { seg.mask_of(label) } else { mm_segment::Mask { dims: vol.dims, data: Vec::new() } };
         let other = (effect == Effect::Logical && st.logical.needs_other()).then(|| st.logical_other.map(|l| seg.mask_of(l))).flatten();
-        let (s, vol) = (st.clone(), vol.clone());
-        let job = Job::spawn(effect.label(), ctx.clone(), move |_| effects::run(effect, &s, &vol, Op { label, segment, other, seed }));
+        let (s, vol, save_dir) = (st.clone(), vol.clone(), self.source.as_ref().and_then(|s| s.save_dir.clone()));
+        let job = Job::spawn(effect.label(), ctx.clone(), move |_| effects::run(effect, &s, &vol, Op { label, segment, other, seed, save_dir }));
         self.running = Some(Running { what: effect.label().to_string(), job, bypass });
     }
 
@@ -673,7 +685,7 @@ impl SegmentationWorkspace {
             Ok(Outcome::Volumes { paths }) => {
                 let n = paths.len();
                 self.volume_outbox.extend(paths);
-                (format!("Saved {n} cropped image(s) among the derived images (Volume tab)"), false)
+                (format!("Saved {n} cropped image(s) with the volume's scans (Volume tab)"), false)
             }
             Ok(Outcome::Centerline(r)) => {
                 let n = r.tree.branches.len();
@@ -692,7 +704,7 @@ impl SegmentationWorkspace {
             Ok(Outcome::Volume { path }) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.volume_outbox.push(path);
-                (format!("Saved “{name}” among the derived images (Volume tab)"), false)
+                (format!("Saved “{name}” with the volume's scans (Volume tab)"), false)
             }
             Ok(Outcome::Saved { path, version, style_version }) => {
                 if seg.version == version && seg.style_version == style_version {
@@ -1320,7 +1332,7 @@ impl SegmentationWorkspace {
             // The banner's buttons for a volume on another grid.
             "seg.discard" => {
                 if let Some((p, v)) = self.pending.take() {
-                    self.open(&v, &p.label, false, ctx);
+                    self.open(&v, p, false, ctx);
                 }
             }
             "seg.keep" => self.declined = self.pending.take().map(|(p, _)| p),
@@ -1431,7 +1443,7 @@ impl SegmentationWorkspace {
             ui.label("Its voxel grid differs from this volume's, so opening it discards the segmentation.");
             ui.horizontal(|ui| {
                 if ui.button("Discard and open").clicked() {
-                    self.open(&v, &p.label, false, ctx);
+                    self.open(&v, p.clone(), false, ctx);
                 }
                 if ui.button("Keep segmenting").clicked() {
                     self.declined = Some(p);
