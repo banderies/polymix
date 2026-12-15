@@ -66,3 +66,5 @@ PLIST
 # Ad-hoc signature so Gatekeeper allows running the locally built app.
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 echo "Built $APP"
+# Old builds and the object files only they used: without this target/ grows by gigabytes a day.
+scripts/prune_target.sh || true
