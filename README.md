@@ -88,7 +88,12 @@ marching, Draw tube, Surface cut, Mask volume and Split volume, with Slicer's ma
 vesselness overlay), *Guided vessel* segments a vessel through points clicked along it, and
 *Centerline* gives the segment's centerline tree with the diameter along each branch, its
 narrowest section (a click there turns the planes across and along the vessel) and a CSV of
-the cross-sections. In the 3D view a click paints, picks an island or a flood-fill seed, or
+the cross-sections. *Compare along the centerline* cuts another lumen with the same planes and
+gives the differences station by station: a repeat or second operator's saved segmentation,
+another scan's (say MRI against cone-beam CT) placed by its registration's `.tfm`, or a mesh
+(Make mesh's surface against its mask). It reports bias and limits of agreement for diameter,
+area and wall distance, the wall distance by direction, the narrowest of each, and CSVs of
+every station and ray. In the 3D view a click paints, picks an island or a flood-fill seed, or
 places a point; ⌘ / Ctrl + drag paints.
 *Statistics* measures every segment (volume, surface, intensities, largest diameter,
 roundness, elongation; copy as CSV). *Make mesh* sends segments to Mesh as closed surfaces;

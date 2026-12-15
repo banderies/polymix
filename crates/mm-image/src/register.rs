@@ -540,6 +540,55 @@ pub fn write_itk_transform(path: &std::path::Path, t: &Transform) -> Result<()> 
     Ok(())
 }
 
+/// Read a linear transform saved for ITK / 3D Slicer (`.tfm`, text), as
+/// [`write_itk_transform`] writes it: in RAS, in ITK's resampling direction (the fixed image's
+/// world → the moving image's). Takes one affine-type transform (`AffineTransform`,
+/// `MatrixOffsetTransformBase`, `Rigid3DTransform`, double or float, 3-D): nine matrix entries
+/// by rows and a translation, about the centre in `FixedParameters`.
+pub fn read_itk_transform(path: &std::path::Path) -> Result<Transform> {
+    parse_itk_transform(&std::fs::read_to_string(path)?)
+}
+
+fn parse_itk_transform(text: &str) -> Result<Transform> {
+    if !text.trim_start().starts_with("#Insight Transform File") {
+        bail!("not an ITK transform file (.tfm text)");
+    }
+    // Each "Transform:" line with the parameter lines after it.
+    let mut found: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new();
+    let numbers = |s: &str| s.split_whitespace().map(|v| v.parse::<f64>()).collect::<std::result::Result<Vec<f64>, _>>();
+    for line in text.lines().map(str::trim) {
+        if let Some(kind) = line.strip_prefix("Transform:") {
+            found.push((kind.trim().to_string(), Vec::new(), Vec::new()));
+        } else if let Some(p) = line.strip_prefix("Parameters:") {
+            let Some(last) = found.last_mut() else { bail!("parameters before any transform") };
+            last.1 = numbers(p)?;
+        } else if let Some(p) = line.strip_prefix("FixedParameters:") {
+            let Some(last) = found.last_mut() else { bail!("fixed parameters before any transform") };
+            last.2 = numbers(p)?;
+        }
+    }
+    // A composite of one transform is that transform.
+    found.retain(|t| !t.0.starts_with("CompositeTransform"));
+    let [(kind, params, fixed)] = found.as_slice() else {
+        bail!("the file holds {} transforms; Polymix reads one linear transform", found.len());
+    };
+    let affine = ["AffineTransform_", "MatrixOffsetTransformBase_", "Rigid3DTransform_"].iter().any(|p| kind.starts_with(p)) && kind.ends_with("_3_3");
+    if !affine {
+        bail!("{kind} is not a linear transform Polymix reads (AffineTransform_double_3_3, as 3D Slicer saves linear transforms)");
+    }
+    if params.len() != 12 {
+        bail!("{kind} has {} parameters, not 12", params.len());
+    }
+    let a = DMat3::from_cols(DVec3::new(params[0], params[3], params[6]), DVec3::new(params[1], params[4], params[7]), DVec3::new(params[2], params[5], params[8]));
+    let t = DVec3::new(params[9], params[10], params[11]);
+    let c = if fixed.len() >= 3 { DVec3::new(fixed[0], fixed[1], fixed[2]) } else { DVec3::ZERO };
+    // ITK: y = A (x − c) + t + c, in LPS.
+    let offset = t + c - a * c;
+    let lps = DMat4::from_cols(a.x_axis.extend(0.0), a.y_axis.extend(0.0), a.z_axis.extend(0.0), offset.extend(1.0));
+    let flip = DMat4::from_scale(DVec3::new(-1.0, -1.0, 1.0));
+    Ok(Transform { matrix: flip * lps * flip })
+}
+
 /// The grid of `vol` (for resampling onto it).
 pub fn grid_of(vol: &LoadedVolume) -> Geometry {
     let mut g = vol.geometry.clone();
@@ -723,6 +772,28 @@ mod tests {
         let params: Vec<f64> = text.lines().find_map(|l| l.strip_prefix("Parameters: ")).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
         assert!((params[1] - (-(0.3f64).sin())).abs() < 1e-12 && (params[3] - 0.3f64.sin()).abs() < 1e-12);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transforms_read_back_as_written() {
+        let dir = std::env::temp_dir().join(format!("polymix-tfm-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.tfm");
+        let t = rigid(17.0, DVec3::new(0.3, -1.0, 0.4), DVec3::new(12.5, -3.0, 40.0));
+        write_itk_transform(&p, &Transform { matrix: t }).unwrap();
+        let back = read_itk_transform(&p).unwrap().matrix;
+        assert!(back.abs_diff_eq(t, 1e-12), "{back:?} {t:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // About a centre (as ITK and Slicer may write it): y = A (x − c) + t + c, in LPS.
+        let text = "#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\nParameters: 0 -1 0 1 0 0 0 0 1 1 2 3\nFixedParameters: 10 0 0\n";
+        let m = parse_itk_transform(text).unwrap().matrix;
+        // LPS point (10, 0, 0) (the centre) goes to (11, 2, 3); in RAS (−10, 0, 0) → (−11, −2, 3).
+        assert!(m.transform_point3(DVec3::new(-10.0, 0.0, 0.0)).abs_diff_eq(DVec3::new(-11.0, -2.0, 3.0), 1e-12));
+        // One transform inside a composite is read; others are refused.
+        let composite = format!("#Insight Transform File V1.0\n#Transform 0\nTransform: CompositeTransform_double_3\n#Transform 1\n{}", &text[text.find("Transform: Affine").unwrap()..]);
+        assert!(parse_itk_transform(&composite).is_ok());
+        assert!(parse_itk_transform(&text.replace("AffineTransform_double_3_3", "BSplineTransform_double_3_3")).is_err());
+        assert!(parse_itk_transform("hello").is_err());
     }
 
     /// Timing on a 256³ pair: `cargo test -p mm-image --release -- --ignored --nocapture`.

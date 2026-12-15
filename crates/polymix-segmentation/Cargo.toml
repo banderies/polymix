@@ -14,6 +14,7 @@ mm-image = { path = "../mm-image" }
 mm-core = { path = "../mm-core" }
 mm-solid = { path = "../mm-solid" }
 mm-edit = { path = "../mm-edit" }
+mm-io = { path = "../mm-io" }
 egui.workspace = true
 eframe.workspace = true
 glam.workspace = true

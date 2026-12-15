@@ -2884,6 +2884,7 @@ dependencies = [
  "mm-core",
  "mm-edit",
  "mm-image",
+ "mm-io",
  "mm-segment",
  "mm-solid",
  "mm-volume",

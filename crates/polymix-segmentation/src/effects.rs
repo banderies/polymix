@@ -1023,6 +1023,10 @@ pub enum Outcome {
     Volumes { paths: Vec<std::path::PathBuf> },
     /// Segments from a file or a mesh, to add.
     Imported { imported: crate::import::Imported, what: String },
+    /// A file read to compare the centerline's segment with.
+    CompareFile(Box<crate::compare::TestFile>),
+    /// The centerline's segment compared with another lumen (and the file read for it, kept).
+    Compared { result: Box<crate::compare::CompareResult>, file: Option<Box<crate::compare::TestFile>> },
 }
 
 /// One whole-volume operation on segment `label` (its voxels in `segment`).

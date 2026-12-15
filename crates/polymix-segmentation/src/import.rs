@@ -4,6 +4,7 @@
 use egui::Color32;
 use glam::DVec3;
 use mm_core::Mesh;
+use mm_volume::geometry::Geometry;
 use mm_volume::load::LoadedVolume;
 use mm_volume::scan::{classify, Found};
 use rayon::prelude::*;
@@ -26,9 +27,18 @@ pub struct Imported {
     pub notes: Vec<String>,
 }
 
-/// Read the label map at `path` onto `vol`'s grid (nearest voxel by position when the grids
-/// differ).
-pub fn read_label_map(path: &Path, vol: &LoadedVolume) -> anyhow::Result<Imported> {
+/// A label map file on its own grid: a label per voxel, the segments it has voxels of (named
+/// as the file names them, else by number), and anything worth saying.
+pub struct LabelFile {
+    pub geometry: Geometry,
+    pub dims: [usize; 3],
+    pub labels: Vec<u8>,
+    pub segments: Vec<Found3d>,
+    pub notes: Vec<String>,
+}
+
+/// Read the label map at `path` (3D Slicer `.seg.nrrd`, NRRD, NIfTI) on its own grid.
+pub fn read_label_file(path: &Path) -> anyhow::Result<LabelFile> {
     let size = std::fs::metadata(path)?.len();
     let v = match classify(path, size) {
         Found::Volume(v) => v,
@@ -37,23 +47,7 @@ pub fn read_label_map(path: &Path, vol: &LoadedVolume) -> anyhow::Result<Importe
     };
     let map = mm_volume::load::load_volume(&v, 2_000_000_000, &|_| true)?;
     let mut notes = Vec::new();
-    let to_label = |x: f32| if x.is_finite() { x.round().clamp(0.0, 255.0) as u8 } else { 0 };
-    let same = map.dims == vol.dims && (map.geometry.matrix() - vol.geometry.matrix()).to_cols_array().iter().all(|d| d.abs() < 1e-3);
-    let labels: Vec<u8> = if same {
-        map.values.par_iter().map(|&x| to_label(x)).collect()
-    } else {
-        notes.push(format!("resampled from its {}×{}×{} grid onto the volume's", map.dims[0], map.dims[1], map.dims[2]));
-        let to_map = map.geometry.matrix().inverse() * vol.geometry.matrix();
-        let [nx, ny, _] = vol.dims;
-        (0..vol.voxel_count())
-            .into_par_iter()
-            .map(|n| {
-                let p = to_map.transform_point3(DVec3::new((n % nx) as f64, ((n / nx) % ny) as f64, (n / nx / ny) as f64)).round();
-                let inside = (0..3).all(|a| p[a] >= 0.0 && (p[a] as usize) < map.dims[a]);
-                if inside { to_label(map.get(p.x as usize, p.y as usize, p.z as usize)) } else { 0 }
-            })
-            .collect()
-    };
+    let labels: Vec<u8> = map.values.par_iter().map(|&x| if x.is_finite() { x.round().clamp(0.0, 255.0) as u8 } else { 0 }).collect();
     let mut present = [false; 256];
     for &l in &labels {
         present[l as usize] = true;
@@ -105,6 +99,40 @@ pub fn read_label_map(path: &Path, vol: &LoadedVolume) -> anyhow::Result<Importe
             segments.push(Found3d { label: l, name: format!("Label {l}"), colour: None, status: String::new() });
         }
     }
+    segments.retain(|s| present[s.label as usize]);
+    if segments.is_empty() {
+        anyhow::bail!("{} has no labelled voxels", path.display());
+    }
+    Ok(LabelFile { geometry: map.geometry, dims: map.dims, labels, segments, notes })
+}
+
+/// Read the label map at `path` onto `vol`'s grid (nearest voxel by position when the grids
+/// differ).
+pub fn read_label_map(path: &Path, vol: &LoadedVolume) -> anyhow::Result<Imported> {
+    let f = read_label_file(path)?;
+    let mut notes = Vec::new();
+    let same = f.dims == vol.dims && (f.geometry.matrix() - vol.geometry.matrix()).to_cols_array().iter().all(|d| d.abs() < 1e-3);
+    let labels: Vec<u8> = if same {
+        f.labels
+    } else {
+        notes.push(format!("resampled from its {}×{}×{} grid onto the volume's", f.dims[0], f.dims[1], f.dims[2]));
+        let to_map = f.geometry.matrix().inverse() * vol.geometry.matrix();
+        let [nx, ny, _] = vol.dims;
+        (0..vol.voxel_count())
+            .into_par_iter()
+            .map(|n| {
+                let p = to_map.transform_point3(DVec3::new((n % nx) as f64, ((n / nx) % ny) as f64, (n / nx / ny) as f64)).round();
+                let inside = (0..3).all(|a| p[a] >= 0.0 && (p[a] as usize) < f.dims[a]);
+                if inside { f.labels[(p.z as usize * f.dims[1] + p.y as usize) * f.dims[0] + p.x as usize] } else { 0 }
+            })
+            .collect()
+    };
+    notes.extend(f.notes);
+    let mut present = [false; 256];
+    for &l in &labels {
+        present[l as usize] = true;
+    }
+    let mut segments = f.segments;
     segments.retain(|s| present[s.label as usize]);
     if segments.is_empty() {
         anyhow::bail!("{} has no labelled voxels on the volume's grid", path.display());

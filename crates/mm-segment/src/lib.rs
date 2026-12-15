@@ -3,11 +3,13 @@
 //! smoothing, hole filling), Gaussian and joint smoothing, hollowing, segment statistics,
 //! automatic thresholds, seeded segmentation (grow from seeds, watershed, fast marching),
 //! filling between slices, shapes drawn on slices, level sets and guided vessel
-//! segmentation, centerlines and cross-sections of a vessel, closed surface meshes of a mask
-//! for the Mesh workspace, and label-map files (NIfTI, 3D Slicer `.seg.nrrd`).
+//! segmentation, centerlines and cross-sections of a vessel, two lumens compared along a
+//! centerline, closed surface meshes of a mask for the Mesh workspace, and label-map files
+//! (NIfTI, 3D Slicer `.seg.nrrd`).
 
 pub mod autothreshold;
 pub mod centerline;
+pub mod compare;
 pub mod drag;
 pub mod grow;
 pub mod interpolate;
@@ -25,6 +27,7 @@ pub mod stats;
 
 pub use autothreshold::{auto_threshold, auto_threshold_values, AutoThreshold};
 pub use centerline::{centerlines, cross_sections, stenosis, Branch, CenterlineParams, CenterlinePoint, Centerlines, CrossSection};
+pub use compare::{compare, summarise, Agreement, CompareParams, Cut, Lumen, Station, Summary};
 pub use drag::DragGrow;
 pub use grow::{fast_march, grow_from_seeds, watershed};
 pub use interpolate::fill_between_slices;

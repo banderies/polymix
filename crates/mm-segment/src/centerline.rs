@@ -85,7 +85,7 @@ pub struct CrossSection {
 const NONE: u32 = u32::MAX;
 
 /// Trilinear value at continuous voxel coordinates of a 0 / 1 grid given by `on`.
-fn trilinear(p: DVec3, on: impl Fn(i64, i64, i64) -> bool) -> f64 {
+pub(crate) fn trilinear(p: DVec3, on: impl Fn(i64, i64, i64) -> bool) -> f64 {
     let f = p.floor();
     let t = p - f;
     let (i, j, k) = (f.x as i64, f.y as i64, f.z as i64);
@@ -102,7 +102,7 @@ fn trilinear(p: DVec3, on: impl Fn(i64, i64, i64) -> bool) -> f64 {
     v
 }
 
-fn mask_on(mask: &Mask) -> impl Fn(i64, i64, i64) -> bool + '_ {
+pub(crate) fn mask_on(mask: &Mask) -> impl Fn(i64, i64, i64) -> bool + '_ {
     move |i, j, k| {
         let [nx, ny, nz] = mask.dims;
         i >= 0 && j >= 0 && k >= 0 && (i as usize) < nx && (j as usize) < ny && (k as usize) < nz && mask.data[mask.index(i as usize, j as usize, k as usize)] != 0
@@ -590,7 +590,7 @@ pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progr
 }
 
 /// Convex hull of points, counter-clockwise (Andrew's monotone chain).
-fn hull(mut pts: Vec<DVec2>) -> Vec<DVec2> {
+pub(crate) fn hull(mut pts: Vec<DVec2>) -> Vec<DVec2> {
     pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     pts.dedup();
     if pts.len() < 3 {
@@ -617,7 +617,7 @@ fn hull(mut pts: Vec<DVec2>) -> Vec<DVec2> {
 
 /// Smallest and largest caliper width of a convex polygon over all directions (rotating
 /// calipers): the smallest is across one of its edges, the largest is its diameter.
-fn widths(h: &[DVec2]) -> (f64, f64) {
+pub(crate) fn widths(h: &[DVec2]) -> (f64, f64) {
     let max = h.iter().enumerate().flat_map(|(i, a)| h[i + 1..].iter().map(move |b| (*a - *b).length())).fold(0.0, f64::max);
     if h.len() < 3 {
         return (0.0, max);
@@ -632,12 +632,50 @@ fn widths(h: &[DVec2]) -> (f64, f64) {
     (min, max)
 }
 
-/// Area (mm²) and smallest / largest width (mm) of the piece of `mask` around `centre` (RAS)
-/// in the plane through it perpendicular to `normal`, sampled on square cells `cell` mm wide
-/// out to `limit` mm (trilinear, inside at 0.5 and above; 4-connected to the centre's cell, or
-/// to the nearest inside cell within `seek` mm when the centre is not inside).
-fn section(mask: &Mask, to_voxel: &DMat4, centre: DVec3, normal: DVec3, cell: f64, limit: f64, seek: f64) -> (f64, f64, f64) {
-    let (u, v) = normal.any_orthonormal_pair();
+/// The piece of a mask in a plane, on square cells: cell (a, b) spans [a, a + 1] × [b, b + 1]
+/// cells from the plane's centre along its in-plane axes.
+pub(crate) struct Piece {
+    pub cells: usize,
+    /// Sums of the cells' a and b (for the centroid).
+    pub sum_a: f64,
+    pub sum_b: f64,
+    /// Per row b (from −g), its first and last cell a (`lo > hi` when the row is empty).
+    pub rows: Vec<(i64, i64)>,
+    pub g: i64,
+}
+
+impl Piece {
+    /// Smallest and largest width of the piece (mm), across its cells' squares.
+    pub fn widths(&self, cell: f64) -> (f64, f64) {
+        // The hull of the cells' squares: the outer corners of each row's end cells.
+        let mut corners = Vec::new();
+        for (k, &(lo, hi)) in self.rows.iter().enumerate() {
+            if lo > hi {
+                continue;
+            }
+            let b = k as f64 - self.g as f64;
+            for a in [lo as f64, hi as f64 + 1.0] {
+                corners.push(DVec2::new(a, b) * cell);
+                corners.push(DVec2::new(a, b + 1.0) * cell);
+            }
+        }
+        widths(&hull(corners))
+    }
+
+    /// The centroid's in-plane coordinates (mm along the two axes from the centre).
+    pub fn centroid(&self, cell: f64) -> DVec2 {
+        let n = self.cells.max(1) as f64;
+        DVec2::new(self.sum_a / n + 0.5, self.sum_b / n + 0.5) * cell
+    }
+}
+
+/// The piece of `mask` (with `to_voxel` from RAS to its voxels) around `centre` (RAS) in the
+/// plane through it spanned by the unit vectors `u` and `v`, sampled on square cells `cell` mm
+/// wide out to `limit` mm (trilinear, inside at 0.5 and above; 4-connected to the centre's
+/// cell, or to the nearest inside cell within `seek` mm when the centre is not inside). `None`
+/// when there is none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn piece(mask: &Mask, to_voxel: &DMat4, centre: DVec3, u: DVec3, v: DVec3, cell: f64, limit: f64, seek: f64) -> Option<Piece> {
     let c = to_voxel.transform_point3(centre);
     let (du, dv) = (to_voxel.transform_vector3(u * cell), to_voxel.transform_vector3(v * cell));
     // Cell (a, b) spans [a, a + 1] × [b, b + 1] cells from the centre and is sampled in its
@@ -663,13 +701,16 @@ fn section(mask: &Mask, to_voxel: &DMat4, centre: DVec3, normal: DVec3, cell: f6
         }
         best
     });
-    let Some((a0, b0, _)) = seed else { return (0.0, 0.0, 0.0) };
+    let (a0, b0, _) = seed?;
     let mut rows = vec![(i64::MAX, i64::MIN); size];
     let mut stack = vec![(a0, b0)];
     state[cell_at(a0, b0)] = 1;
     let mut cells = 0usize;
+    let (mut sum_a, mut sum_b) = (0.0, 0.0);
     while let Some((a, b)) = stack.pop() {
         cells += 1;
+        sum_a += a as f64;
+        sum_b += b as f64;
         let row = &mut rows[(b + g) as usize];
         *row = (row.0.min(a), row.1.max(a));
         for (x, y) in [(a + 1, b), (a - 1, b), (a, b + 1), (a, b - 1)] {
@@ -684,20 +725,61 @@ fn section(mask: &Mask, to_voxel: &DMat4, centre: DVec3, normal: DVec3, cell: f6
             }
         }
     }
-    // The hull of the cells' squares: the outer corners of each row's end cells.
-    let mut corners = Vec::new();
-    for (k, &(lo, hi)) in rows.iter().enumerate() {
-        if lo > hi {
-            continue;
-        }
-        let b = k as f64 - g as f64;
-        for a in [lo as f64, hi as f64 + 1.0] {
-            corners.push(DVec2::new(a, b) * cell);
-            corners.push(DVec2::new(a, b + 1.0) * cell);
-        }
+    Some(Piece { cells, sum_a, sum_b, rows, g })
+}
+
+/// Area (mm²) and smallest / largest width (mm) of the piece of `mask` around `centre` (RAS)
+/// in the plane through it perpendicular to `normal` ([`piece`]).
+fn section(mask: &Mask, to_voxel: &DMat4, centre: DVec3, normal: DVec3, cell: f64, limit: f64, seek: f64) -> (f64, f64, f64) {
+    let (u, v) = normal.any_orthonormal_pair();
+    let Some(p) = piece(mask, to_voxel, centre, u, v, cell, limit, seek) else { return (0.0, 0.0, 0.0) };
+    let (min, max) = p.widths(cell);
+    (p.cells as f64 * cell * cell, min, max)
+}
+
+/// A place for a cross-section along a branch.
+pub(crate) struct Place {
+    /// Along the branch from its first point, mm.
+    pub s: f64,
+    pub centre: DVec3,
+    /// The branch's chord over about a radius either side (at least two `smallest`): the
+    /// plane's normal.
+    pub normal: DVec3,
+    /// Inscribed radius there (interpolated between the branch's points).
+    pub radius: f64,
+}
+
+/// Places every `step` mm along `branch` from its first point (none for fewer than 2 points).
+pub(crate) fn places(branch: &Branch, step: f64, smallest: f64) -> Vec<Place> {
+    let pts: Vec<DVec3> = branch.points.iter().map(|p| DVec3::from(p.ras)).collect();
+    if pts.len() < 2 {
+        return Vec::new();
     }
-    let (min, max) = widths(&hull(corners));
-    (cells as f64 * cell * cell, min, max)
+    let mut arc = vec![0.0; pts.len()];
+    for i in 1..pts.len() {
+        arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
+    }
+    let total = arc[pts.len() - 1];
+    // Position and radius at arc length `s`.
+    let at = |s: f64| -> (DVec3, f64) {
+        let s = s.clamp(0.0, total);
+        let i = arc.partition_point(|&a| a <= s).clamp(1, pts.len() - 1);
+        let span = arc[i] - arc[i - 1];
+        let t = if span > 0.0 { (s - arc[i - 1]) / span } else { 0.0 };
+        (pts[i - 1].lerp(pts[i], t), branch.points[i - 1].radius_mm * (1.0 - t) + branch.points[i].radius_mm * t)
+    };
+    let count = (total / step + 1e-9).floor() as usize + 1;
+    let fallback = (pts[pts.len() - 1] - pts[0]).normalize_or(DVec3::Z);
+    (0..count)
+        .map(|k| {
+            let s = k as f64 * step;
+            let (centre, radius) = at(s);
+            // Tangent over about a radius either side.
+            let h = radius.max(2.0 * smallest);
+            let normal = (at(s + h).0 - at(s - h).0).normalize_or(fallback);
+            Place { s, centre, normal, radius }
+        })
+        .collect()
 }
 
 /// Cross-sections of the vessel in `mask` every `step_mm` along `branch` (from its first
@@ -708,49 +790,28 @@ fn section(mask: &Mask, to_voxel: &DMat4, centre: DVec3, normal: DVec3, cell: f6
 /// vessels crossing the plane do not; it is cut off at 6 radii (at least the radius + 5 mm)
 /// from the centre, where a plane runs along a vessel rather than across it.
 pub fn cross_sections(mask: &Mask, geometry: &Geometry, branch: &Branch, step_mm: f64) -> Vec<CrossSection> {
-    let pts: Vec<DVec3> = branch.points.iter().map(|p| DVec3::from(p.ras)).collect();
-    if pts.len() < 2 || mask.dims.iter().product::<usize>() != mask.data.len() {
+    if mask.dims.iter().product::<usize>() != mask.data.len() {
         return Vec::new();
     }
-    let mut arc = vec![0.0; pts.len()];
-    for i in 1..pts.len() {
-        arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
-    }
-    let total = arc[pts.len() - 1];
     let smallest = geometry.spacing.iter().copied().fold(f64::INFINITY, f64::min);
     let largest = geometry.spacing.iter().copied().fold(0.0, f64::max);
     let step = if step_mm > 0.0 { step_mm } else { smallest };
     let cell = 0.25 * smallest;
     let to_voxel = geometry.matrix().inverse();
-    // Position and radius at arc length `s`.
-    let at = |s: f64| -> (DVec3, f64) {
-        let s = s.clamp(0.0, total);
-        let i = arc.partition_point(|&a| a <= s).clamp(1, pts.len() - 1);
-        let span = arc[i] - arc[i - 1];
-        let t = if span > 0.0 { (s - arc[i - 1]) / span } else { 0.0 };
-        (pts[i - 1].lerp(pts[i], t), branch.points[i - 1].radius_mm * (1.0 - t) + branch.points[i].radius_mm * t)
-    };
-    let count = (total / step + 1e-9).floor() as usize + 1;
-    (0..count)
+    places(branch, step, smallest)
         .into_par_iter()
-        .map(|k| {
-            let s = k as f64 * step;
-            let (centre, radius) = at(s);
-            // Tangent over about a radius either side.
-            let h = radius.max(2.0 * smallest);
-            let fallback = (pts[pts.len() - 1] - pts[0]).normalize_or(DVec3::Z);
-            let normal = (at(s + h).0 - at(s - h).0).normalize_or(fallback);
-            let limit = (6.0 * radius).max(radius + 5.0);
-            let (area, min, max) = section(mask, &to_voxel, centre, normal, cell, limit, largest);
+        .map(|p| {
+            let limit = (6.0 * p.radius).max(p.radius + 5.0);
+            let (area, min, max) = section(mask, &to_voxel, p.centre, p.normal, cell, limit, largest);
             CrossSection {
-                distance_mm: s,
-                ras: centre.to_array(),
-                normal: normal.to_array(),
+                distance_mm: p.s,
+                ras: p.centre.to_array(),
+                normal: p.normal.to_array(),
                 area_mm2: area,
                 equivalent_diameter_mm: 2.0 * (area / std::f64::consts::PI).sqrt(),
                 min_diameter_mm: min,
                 max_diameter_mm: max,
-                radius_mm: radius,
+                radius_mm: p.radius,
             }
         })
         .collect()

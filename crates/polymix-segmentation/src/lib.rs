@@ -11,6 +11,7 @@
 
 mod agent;
 mod card;
+mod compare;
 mod drag;
 mod effects;
 mod import;
@@ -252,6 +253,8 @@ pub struct SegmentationWorkspace {
     measure: polymix_imaging::Measurements,
     /// Centerline and cross-sections of a segment.
     vessels: vessels::Vessels,
+    /// The centerline's segment compared with another lumen along it.
+    compare: compare::Compare,
     /// Images that can be shown over this one (from the Volume workspace, asked for when the
     /// Overlay menu opens), and the one being loaded.
     overlay_choices: Vec<(Volume, String)>,
@@ -334,6 +337,7 @@ impl SegmentationWorkspace {
             layout: polymix_imaging::Layout::FourUp,
             measure: polymix_imaging::Measurements::default(),
             vessels: vessels::Vessels::default(),
+            compare: compare::Compare::default(),
             overlay_choices: Vec::new(),
             wants_choices: false,
             overlay_menu_open: false,
@@ -478,6 +482,7 @@ impl SegmentationWorkspace {
         if let Some(p) = file_dialog::take(ctx, SAVE_DIALOG) {
             self.save_to(p, ctx);
         }
+        self.compare_dialog_answers(ctx);
     }
 
     /// Images saved for the Volume workspace (it lists them), taken by the shell.
@@ -695,6 +700,18 @@ impl SegmentationWorkspace {
                 self.vessels.result = Some(*r);
                 let note = narrow.map_or(String::new(), |(k, p)| format!("; narrowest {p:.0}% (branch {})", k + 1));
                 (format!("Centerline: {n} branch(es){note}"), false)
+            }
+            Ok(Outcome::CompareFile(file)) => (self.take_compare_file(*file), false),
+            Ok(Outcome::Compared { result, file }) => {
+                if let Some(f) = file {
+                    self.take_compare_file(*f);
+                }
+                let n: usize = result.stations.iter().map(Vec::len).sum();
+                let what = format!("Compared {} with {} at {n} stations", result.reference, result.test);
+                self.compare.result = Some(*result);
+                let s = self.compare.summary(self.vessels.branch.min(self.compare.result.as_ref().map_or(0, |r| r.stations.len().saturating_sub(1))));
+                let note = s.and_then(|s| s.diameter).map_or(String::new(), |d| format!(": ⌀ test − reference {:+.2} ± {:.2} mm", d.mean, d.sd));
+                (format!("{what}{note}"), false)
             }
             Ok(Outcome::Stats { version, rows }) => {
                 let n = rows.len();

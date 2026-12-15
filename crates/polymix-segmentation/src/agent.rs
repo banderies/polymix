@@ -33,6 +33,11 @@ pub fn tools() -> Vec<AgentTool> {
             "Measures of segments, as 3D Slicer's Segment Statistics: voxels, volume (mL), surface area (cm²), the volume's values under the segment (mean, SD, median, min, max), the largest diameter (Feret, mm), roundness, elongation, principal axis lengths (mm) and the centre (RAS mm)",
             json!({"segments": {"type": "array", "items": {}, "description": "Labels or names (default: every segment)"}}),
         ),
+        AgentTool::new(
+            "segmentation_compare",
+            "The last comparison along the centerline (segmentation_do compare): what was compared with which settings, and per branch the test − reference differences over the stations used (equivalent diameter mm, area mm² and %, wall distance along every ray mm: n, mean, SD, limits of agreement = mean ± 1.96 SD), the wall distance by patient direction (R L A P S I), the offset of the cuts' centres, each lumen's narrowest (narrowing %) and smallest station, and stations where either lumen is missing. With `stations` every station: distance along, RAS mm, used in the summary, both cuts (area, equivalent / min / max diameter) and their differences",
+            json!({"branch": {"type": "integer", "description": "Only this branch (1 = the first)"}, "stations": {"type": "boolean", "description": "Include every station"}}),
+        ),
     ]
 }
 
@@ -41,6 +46,7 @@ pub fn call(ws: &mut SegmentationWorkspace, tool: &str, args: &Value, _ctx: &egu
         "segmentation_state" => AgentReply::Now(Ok(state(ws))),
         "segmentation_statistics" => statistics(ws, args),
         "segmentation_centerline" => AgentReply::Now(centerline(ws, args)),
+        "segmentation_compare" => AgentReply::Now(comparison(ws, args)),
         _ => AgentReply::error(format!("the Segmentation workspace has no tool {tool}")),
     }
 }
@@ -141,6 +147,12 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
             "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
         })),
+        "comparison": ws.compare.result.as_ref().map(|r| json!({
+            "reference": r.reference,
+            "test": r.test_kind,
+            "segments_or_centerline_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version) || ws.vessels.result.as_ref().map(|x| x.label) != Some(r.label),
+            "next": "segmentation_compare",
+        })),
         "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.slice, "result": m.text()})).collect::<Vec<_>>(),
         "overlay_choices": ws.overlay_choices.iter().map(|(_, l)| polymix_workspace::guard::scrub_paths(l)).collect::<Vec<_>>(),
         "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Volume workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
@@ -187,6 +199,30 @@ fn centerline(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, Str
         .collect();
     let stale = ws.seg.as_ref().is_some_and(|s| s.version != r.version);
     Ok(json!({"segment": name, "segments_changed_since": stale, "branches": branches}))
+}
+
+fn comparison(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, String> {
+    let c = &ws.compare;
+    let r = c.result.as_ref().ok_or("Nothing compared yet: segmentation_do compare (after centerline)")?;
+    let only = args.get("branch").and_then(Value::as_u64).map(|b| b as usize);
+    let mut v = crate::compare::record_json(c, true);
+    if let Some(b) = only {
+        if b == 0 || b > r.stations.len() {
+            return Err(format!("there are {} branches", r.stations.len()));
+        }
+    }
+    let keep = |k: usize| only.is_none_or(|b| b == k + 1);
+    let summaries: Vec<Value> = v["branches"].as_array().cloned().unwrap_or_default().into_iter().enumerate().filter(|(k, _)| keep(*k)).map(|(_, s)| s).collect();
+    v["branches"] = summaries.into();
+    if args.get("stations").and_then(Value::as_bool) == Some(true) {
+        for (b, k) in (0..r.stations.len()).filter(|&k| keep(k)).enumerate() {
+            let used = c.used(k, &r.stations[k]);
+            v["branches"][b]["stations"] = r.stations[k].iter().zip(used).map(|(s, u)| crate::compare::station_json(s, u)).collect();
+        }
+    }
+    let centerline = ws.vessels.result.as_ref().map(|x| x.label);
+    v["segments_or_centerline_changed_since"] = json!(ws.seg.as_ref().is_some_and(|s| s.version != r.version) || centerline != Some(r.label));
+    Ok(v)
 }
 
 /// Measured on a worker thread, from a copy of the label map (each segment's mask made in
@@ -421,6 +457,23 @@ pub fn actions() -> Vec<Action> {
             "Extract the segment's centerline tree and its cross-sections (in the background: app_wait, then segmentation_centerline). `ends`: points (RAS mm, or voxels with in_voxels) the centerline starts from (the first) and reaches; none: found automatically",
             json!({"segment": target(), "ends": arg::points("Start and end points (optional)"), "in_voxels": in_voxels(), "min_branch_mm": arg::number("Shortest branch kept, mm (default 5)"), "step_mm": arg::number("Distance between cross-sections, mm (default 0.5)")}),
         ),
+        Action::new(
+            "compare",
+            "Compare the last centerline's segment (the reference) with another lumen cut by the same planes, at every cross-section station of every branch (in the background: app_wait, then segmentation_compare). `with`: segment (`other`, of this image: a second operator, a repeat), label_map (`path` of a .seg.nrrd / .nrrd / .nii(.gz) of another scan, its segment `file_segment`, default one named as the reference, else the first) or mesh (`path` of an STL / OBJ / PLY / OFF / 3MF, `mesh_coordinates` LPS (default; as Make mesh and 3D Slicer write) or RAS). A file of another scan needs `transform`: the .tfm of the registration between the two scans, `registered` test_to_this (the test's scan was registered, i.e. moved, onto this one; default) or this_to_test. Differences are test − reference",
+            json!({
+                "with": arg::choice(&["segment", "label_map", "mesh"], "What to compare with"),
+                "other": segment("The other segment (with: segment)"),
+                "path": arg::text("Absolute path of the label map or mesh file"),
+                "file_segment": segment("The label map's segment (label or name)"),
+                "mesh_coordinates": arg::choice(&["LPS", "RAS"], "The mesh file's coordinates (default LPS)"),
+                "transform": arg::text("Absolute path of the registration's ITK transform (.tfm); omit when the file is of this scan"),
+                "registered": arg::choice(&["test_to_this", "this_to_test"], "Which scan the registration moved (default test_to_this)"),
+                "rays": arg::integer("Rays per station for the wall distances (default 36)"),
+                "leave_out_ends": arg::boolean("Leave stations within a radius of a branch's ends out of the summary (default true)"),
+                "exclude": {"type": "array", "items": {"type": "object"}, "description": "Ranges left out of the summary: [{\"branch\": 1, \"from_mm\": 10, \"to_mm\": 14}, …] (replaces earlier ones)"},
+            }),
+        )
+        .required(&["with"]),
         Action::new(
             "hollow",
             "Make the segment (or every visible one) a shell: `side` outside (the segment is the lumen; default), medial or inside its surface",
@@ -769,6 +822,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             }
             started(ws, "Extracting the centerline")
         }
+        "compare" => compare(ws, a, ctx),
         "load_segmentation" => {
             let path = PathBuf::from(a.str("path")?);
             if !path.is_absolute() || !path.exists() {
@@ -871,6 +925,62 @@ fn voxel(vol: &LoadedVolume, p: [f64; 3], in_voxels: bool) -> Result<DVec3, Stri
         return Err(format!("{p:?} is outside the volume (voxel {:.1}, {:.1}, {:.1}; the grid is {:?})", v.x, v.y, v.z, vol.dims));
     }
     Ok(v)
+}
+
+fn compare(ws: &mut SegmentationWorkspace, a: &Args, ctx: &egui::Context) -> Result<String, String> {
+    use crate::compare::Source;
+    if ws.vessels.result.is_none() {
+        return Err("No centerline yet: centerline first (its segment is the reference)".into());
+    }
+    let existing = |k: &str| -> Result<PathBuf, String> {
+        let p = PathBuf::from(a.str(k)?);
+        if p.is_absolute() && p.is_file() { Ok(p) } else { Err(format!("`{k}` must be the absolute path of an existing file")) }
+    };
+    let c = &mut ws.compare;
+    if let Some(n) = a.opt_usize("rays") {
+        c.rays = n.clamp(8, 360);
+    }
+    if let Some(b) = a.opt_bool("leave_out_ends") {
+        c.skip_ends = b;
+    }
+    if let Some(list) = a.0.get("exclude").and_then(Value::as_array) {
+        c.exclude = list
+            .iter()
+            .map(|e| match (e.get("branch").and_then(Value::as_u64), e.get("from_mm").and_then(Value::as_f64), e.get("to_mm").and_then(Value::as_f64)) {
+                (Some(b), Some(lo), Some(hi)) if b >= 1 => Ok((b as usize - 1, lo, hi)),
+                _ => Err(format!("each exclude range needs branch (1 = the first), from_mm and to_mm: {e}")),
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    match a.str("with")? {
+        "segment" => {
+            let seg = ws.seg.as_ref().ok_or("No segmentation")?;
+            let k = find(seg, a.0.get("other").ok_or("compare with a segment needs `other`")?)?;
+            c.source = Source::Segment;
+            c.segment = Some(seg.segments[k].label);
+            ws.start_compare(ctx, None, None);
+        }
+        with => {
+            let path = existing("path")?;
+            c.transform = match a.opt_str("transform") {
+                Some(_) => {
+                    let t = existing("transform")?;
+                    let m = mm_image::read_itk_transform(&t).map_err(|e| format!("the transform: {e:#}"))?;
+                    Some((t, m.matrix))
+                }
+                None => None,
+            };
+            c.this_moved = a.opt_str("registered") == Some("this_to_test");
+            let source = if with == "mesh" { Source::Mesh } else { Source::LabelMap };
+            if source == Source::Mesh {
+                c.mesh_lps = a.opt_str("mesh_coordinates") != Some("RAS");
+            }
+            c.source = source;
+            let wanted = a.0.get("file_segment").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string));
+            ws.start_compare(ctx, Some((path, source)), wanted);
+        }
+    }
+    started(ws, "Comparing along the centerline")
 }
 
 fn seed(vol: &LoadedVolume, v: DVec3) -> [usize; 3] {
@@ -1911,6 +2021,118 @@ mod tests {
         assert!(run(&mut ws, &ctx, "measure", json!({"tool": "angle", "points": [[1, 1, 1]], "in_voxels": true})).is_err());
         run(&mut ws, &ctx, "measure", json!({"clear": true})).unwrap();
         assert!(ws.measure.items.is_empty());
+    }
+
+    #[test]
+    fn comparing_along_the_centerline() {
+        let (mut ws, ctx) = ball_ws();
+        // A tube along x (radius 4, narrowed to 2 in the middle) about y = cy, z = 16.
+        let tube = |n: usize, extra: f64, cy: f64| {
+            let [i, j, k] = [n % 32, (n / 32) % 32, n / 1024];
+            let r = if (13..19).contains(&i) { 2.0 } else { 4.0 } + extra;
+            ((j as f64 - cy).powi(2) + (k as f64 - 16.0).powi(2)).sqrt() <= r && (2..30).contains(&i)
+        };
+        assert!(run(&mut ws, &ctx, "compare", json!({"with": "segment", "other": "ball"})).unwrap_err().contains("centerline first"));
+        for name in ["sinus", "wider", "beside"] {
+            run(&mut ws, &ctx, "add_segment", json!({"name": name})).unwrap();
+        }
+        // A second segmentation, 1 mm wider all round, saved (segments cannot overlap, so a
+        // repeat is compared from its file).
+        let set = |ws: &mut SegmentationWorkspace, f: &dyn Fn(usize) -> u8| {
+            let seg = ws.seg.as_mut().unwrap();
+            for (n, l) in seg.labels.iter_mut().enumerate() {
+                *l = f(n);
+            }
+            seg.changed(true);
+        };
+        set(&mut ws, &|n| if tube(n, 1.0, 16.0) { 3 } else { 0 });
+        let dir = std::env::temp_dir().join(format!("polymix-seg-compare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("other scan.seg.nrrd");
+        run(&mut ws, &ctx, "save", json!({"path": path})).unwrap();
+        // The reference, and a copy of it beside it.
+        set(&mut ws, &|n| if tube(n, 0.0, 16.0) { 2 } else if tube(n, 0.0, 27.0) { 4 } else { 0 });
+        run(&mut ws, &ctx, "centerline", json!({"segment": "sinus"})).unwrap();
+
+        assert!(run(&mut ws, &ctx, "compare", json!({"with": "label_map", "path": dir.join("missing.nii")})).unwrap_err().contains("existing file"));
+        run(&mut ws, &ctx, "compare", json!({"with": "label_map", "path": path, "file_segment": "wider"})).unwrap();
+        let AgentReply::Now(Ok(c)) = call(&mut ws, "segmentation_compare", &json!({"stations": true}), &ctx) else { panic!("{:?}", ws.message) };
+        let b = &c["branches"][0];
+        let d = b["equivalent_diameter_diff_mm"]["mean"].as_f64().unwrap();
+        assert!((1.6..=2.4).contains(&d), "1 mm wider all round: {d} ({c})");
+        let wall = b["wall_distance_diff_mm"]["mean"].as_f64().unwrap();
+        assert!((0.8..=1.2).contains(&wall), "{wall}");
+        assert!(b["stations_left_out"].as_u64().unwrap() > 0, "the ends are left out");
+        assert!(b["stations"].as_array().unwrap().len() > 20);
+        let narrow = b["test_narrowest"]["ras_mm"][0].as_f64().unwrap();
+        assert!((12.0..=20.0).contains(&narrow), "{narrow}");
+        assert_eq!(c["test"], "segment “wider” of a label map file");
+        assert!(!c.to_string().contains("other scan"), "no file names for agents: {c}");
+        assert_eq!(state(&mut ws)["comparison"]["reference"], "sinus");
+        draw_compare(&mut ws, &ctx);
+        // A range left out of the summary (kept, without reading the file again).
+        let before = b["stations_compared"].as_u64().unwrap();
+        run(&mut ws, &ctx, "compare", json!({"with": "label_map", "path": path, "exclude": [{"branch": 1, "from_mm": 0, "to_mm": 5}]})).unwrap();
+        let AgentReply::Now(Ok(c)) = call(&mut ws, "segmentation_compare", &json!({}), &ctx) else { panic!() };
+        assert!(c["branches"][0]["stations_compared"].as_u64().unwrap() < before);
+        assert!(c["branches"][0].get("stations").is_none());
+        assert_eq!(c["left_out_mm"][0]["to"], 5.0);
+
+        // Another segment: the copy beside it is not cut by the reference's planes there.
+        run(&mut ws, &ctx, "compare", json!({"with": "segment", "other": "beside", "exclude": []})).unwrap();
+        let AgentReply::Now(Ok(c)) = call(&mut ws, "segmentation_compare", &json!({}), &ctx) else { panic!("{:?}", ws.message) };
+        assert!(c["branches"][0]["no_test_lumen"].as_u64().unwrap() > 10, "{c}");
+
+        // A mesh of "sinus" (LPS, as Make mesh writes it): close to its own mask; read as RAS
+        // it lies elsewhere.
+        let mask = ws.seg.as_ref().unwrap().mask_of(2);
+        let geometry = ws.volume.as_ref().unwrap().geometry.clone();
+        let mesh = mm_segment::mask_to_mesh(&mask, &geometry, &mm_segment::MeshParams { smoothing_mm: 0.5, cell_mm: None, lps: true }, None).unwrap();
+        let stl = dir.join("sinus.stl");
+        mm_io::write_mesh(&stl, &mesh, &mm_io::WriteOptions::default()).unwrap();
+        run(&mut ws, &ctx, "compare", json!({"with": "mesh", "path": stl})).unwrap();
+        let AgentReply::Now(Ok(c)) = call(&mut ws, "segmentation_compare", &json!({}), &ctx) else { panic!("{:?}", ws.message) };
+        let m = c["branches"][0]["equivalent_diameter_diff_mm"]["mean"].as_f64().unwrap();
+        assert!(m.abs() < 0.4, "the mesh against its mask: {m} ({c})");
+        assert_eq!(c["mesh_coordinates"], "LPS");
+        run(&mut ws, &ctx, "compare", json!({"with": "mesh", "path": stl, "mesh_coordinates": "RAS"})).unwrap();
+        let AgentReply::Now(Ok(c)) = call(&mut ws, "segmentation_compare", &json!({}), &ctx) else { panic!("{:?}", ws.message) };
+        let b = &c["branches"][0];
+        assert!(b["no_test_lumen"].as_u64().unwrap() + b["stations_off_the_test_lumen"].as_u64().unwrap() > 10, "{b}");
+        draw_compare(&mut ws, &ctx);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Frames of the Compare section, opened by a click on its header: the pointer moving over
+    /// all of it (the plot's readout, the summary), then clicks along the plot, which go to
+    /// their stations.
+    fn draw_compare(ws: &mut SegmentationWorkspace, ctx: &egui::Context) {
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let time = ctx.input(|i| i.time) + 0.1;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1200.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| ws.compare_section(ui));
+        };
+        let click = |ws: &mut SegmentationWorkspace, at: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(ws, vec![egui::Event::PointerMoved(at), press(true)]);
+            frame(ws, vec![press(false)]);
+        };
+        frame(ws, Vec::new());
+        if ctx.read_response(crate::compare::plot_id()).is_none() {
+            click(ws, egui::pos2(30.0, 8.0));
+        }
+        for n in 0..300 {
+            frame(ws, vec![egui::Event::PointerMoved(egui::pos2(10.0 + (n % 12) as f32 * 32.0, 10.0 + (n / 12) as f32 * 30.0))]);
+        }
+        let plot = ctx.read_response(crate::compare::plot_id()).expect("the plot is drawn").rect;
+        let mut went = 0;
+        for f in [0.3, 0.5, 0.7] {
+            let at = egui::pos2(plot.left() + f * plot.width(), plot.center().y);
+            let before = ws.state.as_ref().map(|s| s.cursor);
+            click(ws, at);
+            went += (ws.state.as_ref().map(|s| s.cursor) != before) as usize;
+        }
+        assert!(went >= 2, "a click on the plot goes to its station ({went} of 3)");
     }
 
     #[test]

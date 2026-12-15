@@ -17,5 +17,5 @@ pub mod vessel;
 
 pub use image::{no_progress, Progress};
 pub use n4::{auto_mask, n4, N4Output, N4Params};
-pub use register::{register, write_itk_transform, Metric, Motion, RegisterParams, Registration};
+pub use register::{read_itk_transform, register, write_itk_transform, Metric, Motion, RegisterParams, Registration};
 pub use resample::{resample_onto, resample_to_spacing, Interpolation, Transform};

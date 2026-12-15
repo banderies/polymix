@@ -24,6 +24,7 @@ impl SegmentationWorkspace {
             self.effects_section(ui, &vol);
             self.statistics_section(ui);
             self.vessels_section(ui);
+            self.compare_section(ui);
             let n = self.measure.items.len();
             egui::CollapsingHeader::new(RichText::new(if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }).strong()).id_salt("segmentation.measurements").default_open(false).show(ui, |ui| {
                 self.measure.list(ui);
