@@ -1,0 +1,8 @@
+#!/bin/sh
+# After each commit, delete old builds from target/ in the background (see scripts/prune_target.py).
+# Turned on for a clone with: git config core.hooksPath .githooks
+T=${CARGO_TARGET_DIR:-target}
+[ -d "$T" ] && [ -x scripts/prune_target.py ] || exit 0
+LOG=$T/prune.log
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1000000 ] && mv "$LOG" "$LOG.old"
+{ date '+%Y-%m-%d %H:%M:%S'; scripts/prune_target.py; } >> "$LOG" 2>&1 < /dev/null &

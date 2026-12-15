@@ -150,8 +150,14 @@ cargo run -p polymix --release -- vessel.stl   # open a file directly
 scripts/make_app.sh                            # build dist/Polymix.app (double-clickable)
 scripts/release.sh                             # build it and publish it as a GitHub release
 cargo test --workspace --release               # run the test suite
-scripts/prune_target.sh                        # delete old builds from target/ (make_app.sh does it too)
+scripts/prune_target.py                        # delete old builds from target/ (--dry-run to look first)
+git config core.hooksPath .githooks            # once per clone: prune target/ after every commit
 ```
+
+Cargo never deletes old builds, so `target/` grows by gigabytes a day. `prune_target.py` keeps
+the newest binary of each target, everything those binaries and the last day's builds were made
+from, and nothing else; rebuilds stay as fast as before. `make_app.sh` runs it after its build,
+and with the hook above every commit runs it in the background (log in `target/prune.log`).
 
 Synthetic test meshes (a messy branching vessel with an aneurysm, holes and floating
 fragments, plus a 1.3M-triangle sphere):
