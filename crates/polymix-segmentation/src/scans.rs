@@ -178,6 +178,10 @@ pub(crate) struct Scans {
     pub menu_open: bool,
     /// Close was clicked once with scan 2's segments edited (a second click closes).
     pub close_armed: bool,
+    /// Scan 2's meshes (and the image slices shown with them in the Mesh tab, and meshes sent
+    /// back from it) are placed on scan 1 as the scans are placed: the Mesh tab's space is
+    /// scan 1's.
+    pub meshes_on_first: bool,
 }
 
 impl Default for Scans {
@@ -202,6 +206,7 @@ impl Default for Scans {
             wants_choices: false,
             menu_open: false,
             close_armed: false,
+            meshes_on_first: true,
         }
     }
 }
@@ -307,6 +312,79 @@ pub(crate) fn pose_of_params(p: &[f64; 12], c: DVec3) -> DMat4 {
 }
 
 impl SegmentationWorkspace {
+    /// The scan in the views' world → the Mesh tab's: scan 1's when two scans are open and
+    /// scan 2's meshes are placed on it ([`Scans::meshes_on_first`]); its own otherwise.
+    pub(crate) fn to_mesh_world(&self) -> DMat4 {
+        let sc = &self.scans;
+        if sc.editing_second && sc.other.is_some() && sc.meshes_on_first {
+            sc.pose
+        } else {
+            DMat4::IDENTITY
+        }
+    }
+
+    /// `g` placed in the Mesh tab's world ([`Self::to_mesh_world`]).
+    pub(crate) fn mesh_geometry(&self, g: &mm_volume::geometry::Geometry) -> mm_volume::geometry::Geometry {
+        let m = self.to_mesh_world();
+        if m == DMat4::IDENTITY {
+            g.clone()
+        } else {
+            mm_volume::geometry::Geometry::from_affine(g.dims, m * g.matrix())
+        }
+    }
+
+    /// Which scan's meshes these are, when two are open (" · scan 2"; mesh names would
+    /// otherwise repeat between the scans).
+    pub(crate) fn mesh_suffix(&self) -> String {
+        match &self.scans.other {
+            Some(_) => format!(" · scan {}", if self.scans.editing_second { 2 } else { 1 }),
+            None => String::new(),
+        }
+    }
+
+    /// Where meshes made now come from, when two scans are open (for the Mesh tab to send
+    /// back how they were moved there).
+    pub(crate) fn mesh_origin(&self) -> Option<MeshOrigin> {
+        self.scans.other.as_ref()?;
+        let (first, second) = self.scan_labels();
+        let lps = DMat4::from_scale(DVec3::new(-1.0, -1.0, 1.0));
+        Some(MeshOrigin {
+            scan: if self.scans.editing_second { 2 } else { 1 },
+            scans: [first, second],
+            made: lps * self.to_mesh_world(),
+            save_dir: self.source.as_ref().and_then(|s| s.save_dir.clone()),
+        })
+    }
+
+    /// Place scan 2 as the Mesh tab's meshes of the two scans `scans` (scan 1's name, scan
+    /// 2's) are placed: `pose` is scan 2's world → scan 1's (see [`MeshOrigin::placement`]).
+    /// An undoable change of the placement.
+    pub fn apply_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) -> Result<String, String> {
+        if self.scans.other.is_none() {
+            return Err(format!("Open {} with {} as scan 2 in Segmentation (Two scans), then send the placement again", scans[0], scans[1]));
+        }
+        let (first, second) = self.scan_labels();
+        if [&first, &second] != [&scans[0], &scans[1]] {
+            return Err(format!("Those meshes were made from {} (scan 1) and {} (scan 2); the scans open are {first} and {second}", scans[0], scans[1]));
+        }
+        if !pose.is_finite() || DMat3::from_mat4(pose).determinant() <= 0.0 {
+            return Err("That placement mirrors or flattens scan 2: not sent".into());
+        }
+        let before = self.scans.pose;
+        self.scans.set_pose(pose);
+        let change = before.inverse() * pose;
+        let (turn, shift) = (DMat3::from_mat4(change), change.w_axis.truncate());
+        let angle = ((turn.x_axis.x + turn.y_axis.y + turn.z_axis.z - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees();
+        Ok(format!("Placed scan 2 as the Mesh tab's meshes are: moved {} and turned {angle:.2}° from before (Undo in Two scans brings it back)", mm(shift.length())))
+    }
+
+    /// [`Self::apply_mesh_placement`], said in the status line (the Mesh tab's Send placement
+    /// to Segmentation).
+    pub fn take_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) {
+        let r = self.apply_mesh_placement(scans, pose);
+        self.say_result(r);
+    }
+
     /// Scan 1 and scan 2 (whichever is in the views), when both are loaded.
     pub(crate) fn scan_pair(&self) -> Option<(&Arc<LoadedVolume>, &Arc<LoadedVolume>)> {
         let (this, other) = (self.volume.as_ref()?, self.scans.other_volume()?);
@@ -853,6 +931,7 @@ impl SegmentationWorkspace {
                     ui.weak("(the placement has changed since)");
                 }
             }
+            ui.checkbox(&mut self.scans.meshes_on_first, "Scan 2's meshes placed on scan 1").on_hover_text("Make mesh from scan 2 puts its surfaces where the placement puts scan 2 on scan 1, so both scans' meshes line up in the Mesh tab (with scan 2's image slices there); off: in scan 2's own scanner space");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button("Save transform…").on_hover_text("An ITK .tfm with scan 1 fixed, as Volume → Register writes it (also for 3D Slicer, and Compare's Transform)").clicked() {
@@ -990,6 +1069,7 @@ impl SegmentationWorkspace {
             "fade": round(self.scans.look.fade as f64, 3),
             "compare": self.scans.look.compare.key(),
             "move_tool": self.scans.move_tool,
+            "scan_2_meshes_on_scan_1": self.scans.meshes_on_first,
             "registration": {
                 "motion": self.scans.motion.key(),
                 "search_mm": self.scans.search_mm,
@@ -1068,6 +1148,10 @@ impl SegmentationWorkspace {
         if let Some(c) = a.opt_str("compare") {
             self.scans.look.compare = Compare::ALL.into_iter().find(|x| x.key() == c).ok_or("compare must be blend, wipe or toggle")?;
             done.push(format!("compare by {c}"));
+        }
+        if let Some(b) = a.opt_bool("meshes_on_scan_1") {
+            self.scans.meshes_on_first = b;
+            done.push(format!("scan 2's meshes {}", if b { "placed on scan 1" } else { "in scan 2's own space" }));
         }
         if let Some(m) = a.opt_str("motion") {
             self.scans.motion = Motion::ALL.into_iter().find(|x| x.key() == m).ok_or("motion must be rigid, rigid_scale or affine")?;
@@ -1181,6 +1265,41 @@ fn mm(x: f64) -> String {
 }
 
 /// A label made safe for a file name.
+/// Where a mesh made from one of two open scans comes from (Make mesh): with it the Mesh tab
+/// can send back how the mesh was moved there, as scan 2's placement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshOrigin {
+    /// 1 or 2.
+    pub scan: u8,
+    /// The two scans' names when it was made (scan 1's, scan 2's).
+    pub scans: [String; 2],
+    /// That scan's world (RAS mm) → the mesh's coordinates as made (LPS mm, on scan 1 for scan
+    /// 2's meshes placed on it).
+    pub made: DMat4,
+    /// Where that scan's outputs are saved (its data's folder).
+    pub save_dir: Option<PathBuf>,
+}
+
+impl MeshOrigin {
+    /// Scan 2's placement on scan 1 (scan 2's world → scan 1's, RAS) that puts the scans as a
+    /// mesh of each lies: `first` made from scan 1 and `second` from scan 2, each with the map
+    /// from its coordinates as made to where it is now (in any one space).
+    pub fn placement(first: (&MeshOrigin, DMat4), second: (&MeshOrigin, DMat4)) -> DMat4 {
+        (first.1 * first.0.made).inverse() * (second.1 * second.0.made)
+    }
+
+    /// A file name for the placement: "<scan 2> to <scan 1>.tfm".
+    pub fn file_name(&self) -> String {
+        format!("{} to {}.tfm", safe(&self.scans[1]), safe(&self.scans[0]))
+    }
+}
+
+/// Write scan 2's placement `pose` (scan 2's world → scan 1's) as an ITK transform with scan 1
+/// fixed, as Save transform… does (Load… reads it back).
+pub fn save_placement(path: &std::path::Path, pose: DMat4) -> Result<(), String> {
+    mm_image::write_itk_transform(path, &mm_image::Transform { matrix: pose.inverse() }).map_err(|e| format!("Saving the transform: {e:#}"))
+}
+
 fn safe(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect()
 }
@@ -1206,6 +1325,23 @@ mod tests {
             (p - (a + (b - a) * t)).length() <= r
         };
         tubes.iter().any(|&(a, b, r)| near(a, b, r)) || (p - DVec3::new(14.0, 8.0, 7.5)).length() <= 3.5
+    }
+
+    /// How far scan 1's world point `p` lies from the vessels' surface (mm).
+    fn surface_distance(p: DVec3) -> f64 {
+        let tubes = [
+            (DVec3::new(-16.0, -6.0, -10.0), DVec3::new(-2.0, 0.0, -2.0), 2.4),
+            (DVec3::new(-2.0, 0.0, -2.0), DVec3::new(14.0, 8.0, 4.0), 1.8),
+            (DVec3::new(-2.0, 0.0, -2.0), DVec3::new(6.0, -12.0, 9.0), 1.5),
+            (DVec3::new(6.0, -12.0, 9.0), DVec3::new(-6.0, -15.0, 12.0), 1.2),
+        ];
+        let tube = |a: DVec3, b: DVec3, r: f64| {
+            let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+            (p - (a + (b - a) * t)).length() - r
+        };
+        // The signed distance of the union, near enough at the surface.
+        let d = tubes.iter().map(|&(a, b, r)| tube(a, b, r)).fold((p - DVec3::new(14.0, 8.0, 7.5)).length() - 3.5, f64::min);
+        d.abs()
     }
 
     /// A scan of the vessels: `world_to_vessels` takes the scan's world to scan 1's.
@@ -1365,6 +1501,81 @@ mod tests {
         assert!(s.compared > 10 && s.off_test * 10 < s.compared);
         assert!(d.mean.abs() < 0.4, "{d:?}");
         assert!(ws.compare.result.as_ref().unwrap().settings["transform"]["two_scans"].is_string());
+
+        // Meshes: scan 2's, placed on scan 1 as registered, lie on scan 1's vessels (in LPS);
+        // in scan 2's own space they lie off them by the scanners' misplacement.
+        let make = |ws: &mut SegmentationWorkspace| {
+            ws.make_mesh(&ctx);
+            while ws.running.is_some() {
+                polymix_workspace::Workspace::tick(ws, &ctx, true);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (mut meshes, _) = ws.take_meshes();
+            assert_eq!(meshes.len(), 1, "{:?}", ws.message);
+            meshes.remove(0)
+        };
+        let off_vessels = |mesh: &mm_core::Mesh| {
+            let mut d: Vec<f64> = mesh.positions().iter().map(|p| surface_distance(DVec3::new(-p.x, -p.y, p.z))).collect();
+            d.sort_by(f64::total_cmp);
+            d[d.len() / 2]
+        };
+        let (name, first_mesh, first_origin) = make(&mut ws);
+        assert_eq!(name, "lumen · scan 1");
+        ws.switch_scan().unwrap();
+        let (name, placed, second_origin) = make(&mut ws);
+        assert_eq!(name, "lumen · scan 2");
+        assert!(ws.message.as_ref().unwrap().0.contains("placed on scan 1"));
+        // Each mesh knows its scan: the placement read from the two unmoved is the scans'.
+        let (o1, o2) = (first_origin.unwrap(), second_origin.unwrap());
+        assert_eq!((o1.scan, o2.scan, &o1.scans), (1, 2, &o2.scans));
+        let pose = ws.scans.pose;
+        assert!(MeshOrigin::placement((&o1, DMat4::IDENTITY), (&o2, DMat4::IDENTITY)).abs_diff_eq(pose, 1e-9));
+        // Scan 2's mesh moved in the Mesh tab: scan 2's placement follows when sent back
+        // (undoable); one from other scans, or a mirror, is refused.
+        let shift = DMat4::from_translation(DVec3::new(-3.0, 1.0, 0.5));
+        let sent = MeshOrigin::placement((&o1, DMat4::IDENTITY), (&o2, shift));
+        assert!(ws.apply_mesh_placement(&["other".into(), o1.scans[1].clone()], sent).unwrap_err().contains("made from other"));
+        assert!(ws.apply_mesh_placement(&o1.scans, DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0))).is_err());
+        let said = ws.apply_mesh_placement(&o1.scans, sent).unwrap();
+        assert!(said.contains("moved 3.20 mm"), "{said}");
+        assert!(ws.scans.pose.abs_diff_eq(sent, 1e-9) && !sent.abs_diff_eq(pose, 1e-3));
+        ws.scans.undo_pose();
+        assert!(ws.scans.pose.abs_diff_eq(pose, 1e-12));
+        act(&mut ws, &ctx, "two_scans", json!({"meshes_on_scan_1": false})).unwrap();
+        let (_, own, own_origin) = make(&mut ws);
+        // In scan 2's own space, its origin says so: lying there unmoved, it says the scanners
+        // agree; moved onto scan 1's mesh by the placement, it gives that placement.
+        let own_origin = own_origin.unwrap();
+        assert!(MeshOrigin::placement((&o1, DMat4::IDENTITY), (&own_origin, DMat4::IDENTITY)).abs_diff_eq(DMat4::IDENTITY, 1e-9));
+        let onto = o1.made * pose * own_origin.made.inverse();
+        assert!(MeshOrigin::placement((&o1, DMat4::IDENTITY), (&own_origin, onto)).abs_diff_eq(pose, 1e-9));
+        let (d1, d2, d_own) = (off_vessels(&first_mesh), off_vessels(&placed), off_vessels(&own));
+        eprintln!("meshes off scan 1's vessels (median): scan 1 {d1:.3} mm, scan 2 placed {d2:.3} mm, in its own space {d_own:.3} mm");
+        assert!(d1 < 0.3 && d2 < 0.3 && d_own > 1.0);
+        // Sent back from the Mesh tab (scan 1's space), scan 2's mesh lands on scan 2's lumen.
+        act(&mut ws, &ctx, "two_scans", json!({"meshes_on_scan_1": true})).unwrap();
+        ws.import_mesh("back".into(), placed, &ctx);
+        while ws.running.is_some() {
+            polymix_workspace::Workspace::tick(&mut ws, &ctx, true);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let seg = ws.seg.as_ref().unwrap();
+        let (a, b) = (seg.segments[0].label, seg.segments[1].label);
+        assert!(ws.message.as_ref().is_some_and(|m| !m.1), "{:?}", ws.message);
+        // (Segments do not overlap: the mesh's voxels took the lumen's; compare with a fresh
+        // threshold of the image.)
+        let vol = ws.volume.clone().unwrap();
+        let (mut both, mut either) = (0usize, 0usize);
+        for (&l, &v) in seg.labels.iter().zip(vol.values.iter()) {
+            let (x, y) = (v > 100.0, l == b);
+            both += (x && y) as usize;
+            either += (x || y) as usize;
+        }
+        let _ = a;
+        let jaccard = both as f64 / either.max(1) as f64;
+        eprintln!("mesh sent back onto scan 2: Jaccard {jaccard:.3} with its lumen");
+        assert!(jaccard > 0.75, "{jaccard}");
+        ws.switch_scan().unwrap();
 
         // Closing scan 2 with its segments edited asks first.
         assert!(act(&mut ws, &ctx, "two_scans", json!({"close": true})).is_err());

@@ -1010,7 +1010,8 @@ pub enum Outcome {
     /// Segment `label` keeps the voxels in slot 1; the `islands` islands (slots 2, 3…) become
     /// new segments ([`crate::segmentation::Segmentation::split`]).
     Split { label: u8, slots: Vec<u8>, islands: usize },
-    Meshes(Vec<(String, Mesh)>),
+    /// With the scan they were made from, when two are open.
+    Meshes(Vec<(String, Mesh)>, Option<crate::MeshOrigin>),
     /// Saved as the labels were at `version` and the segments at `style_version`.
     Saved { path: String, version: u64, style_version: u64 },
     /// A new image saved with the volume's scans.

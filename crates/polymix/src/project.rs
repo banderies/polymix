@@ -112,6 +112,9 @@ pub struct Project {
     pub assembly: Option<String>,
     /// The Assembly tab's scene.
     pub assembly_tab: Option<ProjectAssembly>,
+    /// Meshes made from two scans and the moves made to them (`scans.txt`, see
+    /// [`crate::scan_place::to_text`]; objects by index).
+    pub scans: Option<String>,
 }
 
 /// The Assembly tab's scene as stored in a project.
@@ -222,6 +225,8 @@ pub struct SaveProject {
     pub target: Option<usize>,
     pub view: Option<ViewState>,
     pub assembly_tab: Option<SaveAssembly>,
+    /// See [`Project::scans`].
+    pub scans: Option<String>,
 }
 
 /// The Assembly tab's scene to save with [`save_shared`].
@@ -396,7 +401,7 @@ fn manifest_of(head: &str, dir: &str, view: Option<&ViewState>, active: Option<u
 pub fn save(path: &Path, project: &Project) -> Result<()> {
     let objects: Vec<ObjectOut> = project.objects.iter().map(ObjectOut::from).collect();
     let tab = project.assembly_tab.as_ref().map(AssemblyOut::from);
-    write_project(path, project.view.as_ref(), project.active, project.target, &objects, project.assembly.as_deref(), tab.as_ref(), Compression::Default)
+    write_project(path, project.view.as_ref(), project.active, project.target, &objects, project.assembly.as_deref(), tab.as_ref(), project.scans.as_deref(), Compression::Default)
 }
 
 /// [`save`] for a snapshot of the scene that shares its meshes: the same file, compressed as
@@ -404,7 +409,7 @@ pub fn save(path: &Path, project: &Project) -> Result<()> {
 pub fn save_shared(path: &Path, project: &SaveProject, compression: Compression) -> Result<()> {
     let objects: Vec<ObjectOut> = project.objects.iter().map(ObjectOut::from).collect();
     let tab = project.assembly_tab.as_ref().map(AssemblyOut::from);
-    write_project(path, project.view.as_ref(), project.active, project.target, &objects, None, tab.as_ref(), compression)
+    write_project(path, project.view.as_ref(), project.active, project.target, &objects, None, tab.as_ref(), project.scans.as_deref(), compression)
 }
 
 /// Write an object's mesh and UVs as `dir/i.bin` and `dir/i.uv` (the mesh only with `mesh`).
@@ -424,7 +429,7 @@ fn write_object<W: Write + std::io::Seek>(zip: &mut zip::ZipWriter<W>, opts: zip
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, target: Option<usize>, objects: &[ObjectOut], assembly: Option<&str>, tab: Option<&AssemblyOut>, compression: Compression) -> Result<()> {
+fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, target: Option<usize>, objects: &[ObjectOut], assembly: Option<&str>, tab: Option<&AssemblyOut>, scans: Option<&str>, compression: Compression) -> Result<()> {
     let mut buf = Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
@@ -441,6 +446,10 @@ fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, t
         if let Some(a) = assembly {
             zip.start_file("assembly.txt", opts)?;
             zip.write_all(a.as_bytes())?;
+        }
+        if let Some(t) = scans {
+            zip.start_file("scans.txt", opts)?;
+            zip.write_all(t.as_bytes())?;
         }
         if let Some(tab) = tab.filter(|t| !t.objects.is_empty()) {
             // A part up to date with its Mesh object, and that object placed exactly, is stored
@@ -603,6 +612,7 @@ pub fn load(path: &Path) -> Result<Project> {
     let (head, objects) = read_manifest(&mut zip, &text, MESH_HEAD, false)?;
     let mut project = Project { objects: objects.into_iter().map(|l| l.object).collect(), active: head.active, target: head.target, view: head.view, ..Default::default() };
     project.assembly = entry_text(&mut zip, "assembly.txt")?;
+    project.scans = entry_text(&mut zip, "scans.txt")?;
     if let Some(text) = entry_text(&mut zip, "assembly/manifest.txt")? {
         let (head, parts) = read_manifest(&mut zip, &text, ASSEMBLY_HEAD, true)?;
         let mut tab = ProjectAssembly { active: head.active, view: head.view, joints: entry_text(&mut zip, "assembly/joints.txt")?, ..Default::default() };
@@ -670,6 +680,7 @@ mod tests {
             view: Some(ViewState { target: DVec3::new(1.0, 2.0, 3.0), distance: 42.0, orient: DQuat::from_rotation_y(0.5) }),
             assembly: Some("polymix-assembly 1\nground 1\n".into()),
             assembly_tab: None,
+            scans: Some("polymix-scans 1\nobject 0\nscan 2\nend\n".into()),
         };
         let dir = std::env::temp_dir().join(format!("polymix-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -691,6 +702,7 @@ mod tests {
         assert!((o.pivots[0].position - DVec3::new(1.0, -2.0, 0.5)).length() < 1e-12);
         assert!(o.pivots[0].frame.angle_between(DQuat::from_rotation_x(0.7)) < 1e-9);
         assert!(q.objects[1].uvs.is_none());
+        assert_eq!(q.scans, p.scans, "meshes from two scans, passed through");
         assert_eq!(q.objects[0].texture.as_deref(), Some(std::path::Path::new("/some dir/skin.png")));
         assert!(!q.objects[0].reference && q.objects[1].reference);
         // Positions are bit-exact, groups and colours kept.
@@ -991,8 +1003,9 @@ mod tests {
             view: Some(ViewState { target: DVec3::new(1.0, -2.0, 3.0), distance: 12.5, orient: DQuat::from_rotation_z(0.2) }),
             assembly: None,
             assembly_tab: None,
+            scans: None,
         };
-        let snapshot = SaveProject { objects: shared, active: copied.active, target: copied.target, view: copied.view, assembly_tab: None };
+        let snapshot = SaveProject { objects: shared, active: copied.active, target: copied.target, view: copied.view, assembly_tab: None, scans: copied.scans.clone() };
         let dir = std::env::temp_dir().join(format!("polymix-shared-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Written as before, byte for byte; compressed otherwise, the same entries.

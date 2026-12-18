@@ -17,6 +17,7 @@ mod effects;
 mod import;
 mod panel;
 mod scans;
+pub use scans::{save_placement, MeshOrigin};
 mod segmentation;
 mod sketch;
 mod vessels;
@@ -215,7 +216,7 @@ pub struct SegmentationWorkspace {
     /// The outcome of the last edit (an error when true).
     message: Option<(String, bool)>,
     /// Meshes for the Mesh workspace.
-    outbox: Vec<(String, Mesh)>,
+    outbox: Vec<(String, Mesh, Option<MeshOrigin>)>,
     /// They were made for an agent (Mesh adds them without asking).
     outbox_by_agent: bool,
     /// Images saved for the Volume workspace (Mask volume).
@@ -282,6 +283,9 @@ pub struct ShownImage {
     pub name: String,
     pub cursor: [f64; 3],
     pub window: (f64, f64),
+    /// The image's world → the Mesh tab's (two scans: scan 2 placed on scan 1, as its meshes
+    /// are).
+    pub placed: glam::DMat4,
 }
 
 /// A seeded effect's result: the labels it gives each voxel of its region (0 elsewhere), for
@@ -430,7 +434,8 @@ impl SegmentationWorkspace {
 
     /// Meshes made for the Mesh workspace (Make mesh), taken by the shell, and whether they
     /// were made for an agent.
-    pub fn take_meshes(&mut self) -> (Vec<(String, Mesh)>, bool) {
+    /// Two scans open: each mesh with the scan it was made from.
+    pub fn take_meshes(&mut self) -> (Vec<(String, Mesh, Option<MeshOrigin>)>, bool) {
         (std::mem::take(&mut self.outbox), std::mem::take(&mut self.outbox_by_agent))
     }
 
@@ -466,7 +471,9 @@ impl SegmentationWorkspace {
             return;
         }
         let what = format!("Mesh {name}");
-        let job = Job::spawn("Voxelising the mesh", ctx.clone(), move |_| Ok(Outcome::Imported { imported: import::voxelise(&mesh, &name, &vol)?, what }));
+        // Two scans: the Mesh tab's space is scan 1's.
+        let geometry = self.mesh_geometry(&vol.geometry);
+        let job = Job::spawn("Voxelising the mesh", ctx.clone(), move |_| Ok(Outcome::Imported { imported: import::voxelise(&mesh, &name, vol.dims, &geometry)?, what }));
         self.running = Some(Running { what: "Voxelising the mesh".into(), job, bypass: false });
     }
 
@@ -666,11 +673,12 @@ impl SegmentationWorkspace {
                 let made = seg.split(&vol, label, &slots, islands);
                 (format!("Split into {} segments", made + 1), false)
             }
-            Ok(Outcome::Meshes(meshes)) => {
+            Ok(Outcome::Meshes(meshes, origin)) => {
                 let n = meshes.len();
-                self.outbox.extend(meshes);
+                self.outbox.extend(meshes.into_iter().map(|(name, mesh)| (name, mesh, origin.clone())));
                 self.outbox_by_agent = agent;
-                (format!("{n} mesh(es) sent to the Mesh tab"), false)
+                let placed = if self.to_mesh_world() != glam::DMat4::IDENTITY { ", placed on scan 1 as the scans are placed" } else { "" };
+                (format!("{n} mesh(es) sent to the Mesh tab{placed}"), false)
             }
             Ok(Outcome::Imported { imported, what }) => {
                 seg.checkpoint();
@@ -1091,13 +1099,16 @@ impl SegmentationWorkspace {
 
     fn make_mesh(&mut self, ctx: &egui::Context) {
         let (None, Some(vol), Some(seg), Some(st)) = (&self.running, &self.volume, &self.seg, &self.settings) else { return };
-        let chosen: Vec<(String, u8)> = seg.segments.iter().enumerate().filter(|(k, s)| if st.mesh_all_visible { s.visible } else { seg.selected == Some(*k) }).map(|(_, s)| (s.name.clone(), s.label)).collect();
+        let suffix = self.mesh_suffix();
+        let chosen: Vec<(String, u8)> = seg.segments.iter().enumerate().filter(|(k, s)| if st.mesh_all_visible { s.visible } else { seg.selected == Some(*k) }).map(|(_, s)| (format!("{}{suffix}", s.name), s.label)).collect();
         if chosen.is_empty() {
             self.say("Select a segment first", true);
             return;
         }
-        let (geometry, smoothing, labels, dims) = (vol.geometry.clone(), st.mesh_smoothing_mm as f64, seg.labels.clone(), seg.dims);
-        let job = Job::spawn("Making meshes", ctx.clone(), move |progress| Ok(Outcome::Meshes(effects::meshes(&labels, dims, &chosen, &geometry, smoothing, progress)?)));
+        // Two scans: scan 2's surfaces where the placement puts it on scan 1.
+        let (geometry, smoothing, labels, dims) = (self.mesh_geometry(&vol.geometry), st.mesh_smoothing_mm as f64, seg.labels.clone(), seg.dims);
+        let origin = self.mesh_origin();
+        let job = Job::spawn("Making meshes", ctx.clone(), move |progress| Ok(Outcome::Meshes(effects::meshes(&labels, dims, &chosen, &geometry, smoothing, progress)?, origin)));
         self.running = Some(Running { what: "Making meshes".into(), job, bypass: false });
     }
 
@@ -1686,7 +1697,7 @@ impl SegmentationWorkspace {
     /// The image shown, with the crosshair and window: for the image slices in the Mesh tab.
     pub fn view_for_mesh(&self) -> Option<ShownImage> {
         let (v, st, src) = (self.volume.as_ref()?, self.state.as_ref()?, self.source.as_ref()?);
-        Some(ShownImage { volume: v.clone(), name: src.label.clone(), cursor: st.cursor.to_array(), window: st.window })
+        Some(ShownImage { volume: v.clone(), name: src.label.clone(), cursor: st.cursor.to_array(), window: st.window, placed: self.to_mesh_world() })
     }
 
     /// Whether the Overlay menu asked for the images that can be shown over this one.

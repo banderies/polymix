@@ -714,7 +714,7 @@ impl eframe::App for PolymixApp {
         }
         // The Segmentation tab's image, for the image slices in Mesh.
         if active.is_mesh() {
-            let source = self.segmentation.call(|w| w.view_for_mesh()).flatten().map(|i| crate::app::slices::SliceSource { volume: i.volume, name: i.name, cursor: i.cursor, window: i.window });
+            let source = self.segmentation.call(|w| w.view_for_mesh()).flatten().map(|i| crate::app::slices::SliceSource { volume: i.volume, name: i.name, cursor: i.cursor, window: i.window, placed: i.placed });
             self.mesh.call(|w| w.set_image_source(source));
         }
         // Meshes sent from Mesh become segments in Segmentation, which is shown.
@@ -724,6 +724,12 @@ impl eframe::App for PolymixApp {
                     w.import_mesh(name, mesh, ctx);
                 }
             });
+            self.active = Tab::Segmentation;
+        }
+        // Scan 2's placement read from Mesh's meshes goes to Segmentation's Two scans, which is
+        // shown.
+        if let Some((scans, pose)) = self.mesh.call(|w| w.take_placement_for_segmentation()).flatten() {
+            self.segmentation.call(|w| w.take_mesh_placement(&scans, pose));
             self.active = Tab::Segmentation;
         }
         // Images saved in Segmentation (Mask volume) are listed in Volume.

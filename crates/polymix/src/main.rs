@@ -19,6 +19,7 @@ mod parts;
 mod project;
 mod recent_log;
 mod renderer;
+mod scan_place;
 mod scene;
 mod shell;
 mod side_scroll;

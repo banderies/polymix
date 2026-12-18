@@ -30,6 +30,7 @@ pub const TOOLS: &[ToolInfo] = &[
     t("warp", "Warp", "Deform the selection by dragging handles (clicks)"),
     t("align", "Align", "Put a picked face on the ground, the origin or another surface (clicks)"),
     t("attracttotarget", "Attract To Target", "Pull the surface (or the selection) onto the target object"),
+    t("pointpairs", "Point Pairs", "Move and turn the active object so points on it land on matching points of another object, three pairs or more (clicks; agents: add_pair)"),
     t("aligntotarget", "Align To Target", "Register the object to the target surface (iterative closest point)"),
     t("fitprimitive", "Fit Primitive", "Fit a plane, sphere, cylinder, … to the selection"),
     t("addtube", "Add Tube", "A tube between two points on the surface (clicks)"),
@@ -148,6 +149,12 @@ pub enum MeshCommand {
     /// Send a closed object to the Segmentation workspace, where its inside becomes a segment
     /// of the volume shown there.
     SendToSegmentation(ObjectId),
+    /// Send scan 2's placement on scan 1, as the two scans' meshes lie here with the moves
+    /// made to them (see [`crate::scan_place`]), to Segmentation's Two scans; from this
+    /// object (a mesh of either scan) and the other scan's.
+    SendPlacement(ObjectId),
+    /// Save that placement as an ITK transform (scan 1 fixed) at the path.
+    SavePlacement(ObjectId, std::path::PathBuf),
     /// Copy Mesh objects into the Assembly tab as parts, where they are (see [`crate::link`]).
     SendToAssembly(Vec<ObjectId>),
     /// Copy the visible Assembly parts, as posed, into the Mesh tab as objects of their own.
@@ -225,6 +232,10 @@ impl MeshWorkspace {
         // The Assembly tab only moves parts: the commands that edit a mesh are the Mesh tab's.
         if self.assembly_mode && matches!(cmd, C::Discard | C::Separate { .. } | C::FlipNormals | C::CreateFaceGroup | C::GenerateComplex | C::SplitComplex | C::SeparateShells | C::CombineVisible | C::AddShape(_)) {
             return Err("That edits the mesh: use it in the Mesh tab (⌘3; agents: app_show mesh). The Assembly tab only moves parts; Send posed to Mesh takes them there as posed.".into());
+        }
+        // Meshes made from scans are the Mesh tab's.
+        if self.assembly_mode && matches!(cmd, C::SendPlacement(_) | C::SavePlacement(..)) {
+            return Err("Placements are read from the Mesh tab's meshes (⌘3; agents: app_show mesh).".into());
         }
         // See-through parts are the Assembly tab's.
         if !self.assembly_mode && matches!(cmd, C::SetSeeThrough(..)) {
@@ -345,8 +356,27 @@ impl MeshWorkspace {
             C::SendToSegmentation(id) => {
                 let o = self.object(id)?;
                 let (name, mesh) = (o.name.clone(), o.mesh.clone());
-                self.to_segmentation.push((name.clone(), (*mesh).clone()));
+                // In the file's coordinates, as exported (Segmentation reads them as LPS or RAS).
+                let mut mesh = (*mesh).clone();
+                if self.prefs.flip_zy {
+                    mesh.transform(crate::app::flip_zy_out);
+                }
+                self.to_segmentation.push((name.clone(), mesh));
                 self.status = format!("Sent {name} to the Segmentation tab");
+                Ok(self.status.clone())
+            }
+            C::SendPlacement(id) => {
+                crate::scan_place::track(&mut self.scene);
+                let p = crate::scan_place::placement(&self.scene, id)?;
+                self.to_segmentation_placement = Some((p.scans.clone(), p.pose));
+                self.status = format!("Sent scan 2's placement to Segmentation: {}", p.about);
+                Ok(self.status.clone())
+            }
+            C::SavePlacement(id, path) => {
+                crate::scan_place::track(&mut self.scene);
+                let p = crate::scan_place::placement(&self.scene, id)?;
+                polymix_segmentation::save_placement(&path, p.pose)?;
+                self.status = format!("Saved scan 2's placement ({}) as {}", p.about, path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_string()));
                 Ok(self.status.clone())
             }
             C::GenerateComplex => {
@@ -1116,5 +1146,58 @@ pub(super) mod tests {
         assert_eq!(ws.synthetic.len(), 3);
         assert!(ws.synthetic.back().unwrap().clicked);
         assert!(ws.camera.forward().dot(before) < 0.5, "the view should have turned");
+    }
+
+    #[test]
+    fn meshes_from_two_scans_send_their_placement_back_and_go_back_unflipped() {
+        use glam::DMat4;
+        use polymix_segmentation::MeshOrigin;
+        let (mut ws, ctx, vp) = workspace();
+        ws.prefs.flip_zy = true;
+        let lps = DMat4::from_scale(DVec3::new(-1.0, -1.0, 1.0));
+        let pose = DMat4::from_rotation_translation(glam::DQuat::from_rotation_z(0.1), DVec3::new(4.0, -1.0, 2.0));
+        let pair = ["mri".to_string(), "cbct".to_string()];
+        let mesh = |made: DMat4| {
+            let mut m = mm_core::primitives::icosphere(5.0, 2);
+            m.transform(|p| made.transform_point3(p + DVec3::new(3.0, 2.0, 1.0)));
+            m
+        };
+        let origin = |scan: u8, made: DMat4| Some(MeshOrigin { scan, scans: pair.clone(), made, save_dir: None });
+        ws.add_meshes(vec![("lumen · scan 1".into(), mesh(lps), origin(1, lps)), ("lumen · scan 2".into(), mesh(lps * pose), origin(2, lps * pose))], true);
+        ws.finish_import(&ctx);
+        let ids: Vec<ObjectId> = ws.scene.objects.iter().map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ws.scene.objects.iter().all(|o| o.from_scan.as_ref().is_some_and(|f| f.to_scene == crate::scan_place::flip_zy_matrix())));
+        // Unmoved: the placement they were made with.
+        ws.execute(MeshCommand::SendPlacement(ids[1]), &ctx, vp).unwrap();
+        let (scans, sent) = ws.take_placement_for_segmentation().unwrap();
+        assert_eq!(scans, pair);
+        assert!(sent.abs_diff_eq(pose, 1e-9), "{sent:?}");
+        // Scan 2's mesh moved here (undoably, as tools do): its placement follows.
+        let step = DMat4::from_rotation_translation(glam::DQuat::from_rotation_y(-0.2), DVec3::new(2.0, 0.0, -1.0));
+        ws.history.push("Transform", &ws.scene);
+        ws.scene.get_mut(ids[1]).unwrap().mesh_mut().transform(|p| step.transform_point3(p));
+        let scene = crate::scan_place::flip_zy_matrix() * lps;
+        let expected = scene.inverse() * step * scene * pose;
+        ws.execute(MeshCommand::SendPlacement(ids[0]), &ctx, vp).unwrap();
+        assert!(ws.take_placement_for_segmentation().unwrap().1.abs_diff_eq(expected, 1e-9));
+        // Saved as a .tfm.
+        let dir = std::env::temp_dir().join(format!("polymix-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cbct to mri.tfm");
+        let said = ws.execute(MeshCommand::SavePlacement(ids[1], path.clone()), &ctx, vp).unwrap();
+        assert!(said.contains("cbct to mri.tfm"), "{said}");
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("#Insight Transform File"));
+        // Undo brings back the place of the time.
+        ws.execute(MeshCommand::Undo, &ctx, vp).unwrap();
+        ws.execute(MeshCommand::SendPlacement(ids[1]), &ctx, vp).unwrap();
+        assert!(ws.take_placement_for_segmentation().unwrap().1.abs_diff_eq(pose, 1e-9));
+        // A plain object has none; a mesh sent to Segmentation goes in the file's coordinates.
+        let plain = ws.scene.add("cube", mm_core::primitives::cube(1.0, 1));
+        assert!(ws.execute(MeshCommand::SendPlacement(plain), &ctx, vp).is_err());
+        ws.execute(MeshCommand::SendToSegmentation(ids[0]), &ctx, vp).unwrap();
+        let back = ws.take_for_segmentation();
+        let (made, now) = (mesh(lps), &back[0].1);
+        assert!(made.vertex_ids().all(|v| (made.vertex(v) - now.vertex(v)).length() < 1e-9), "as Segmentation made it");
     }
 }

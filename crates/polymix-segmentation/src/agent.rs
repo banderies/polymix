@@ -588,6 +588,7 @@ pub fn actions() -> Vec<Action> {
                 "save_transform": arg::text("Absolute path of a .tfm to write the placement to"),
                 "overwrite": arg::boolean("Replace the .tfm if it exists"),
                 "load_transform": arg::text("Absolute path of a .tfm (scan 2 registered to scan 1) to place scan 2 by"),
+                "meshes_on_scan_1": arg::boolean("Make mesh from scan 2 places its surfaces on scan 1 as the scans are placed (default true), so both scans' meshes line up in the Mesh tab; false: scan 2's own space"),
             }),
         ),
         Action::new(

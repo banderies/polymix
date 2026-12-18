@@ -140,10 +140,11 @@ pub fn read_label_map(path: &Path, vol: &LoadedVolume) -> anyhow::Result<Importe
     Ok(Imported { labels, segments, notes })
 }
 
-/// The voxels of `vol`'s grid inside the closed `mesh` (by winding number), its coordinates
+/// The voxels of a `dims` grid placed by `geometry` (voxel → the mesh's world) inside the
+/// closed `mesh` (by winding number), its coordinates
 /// in LPS millimetres (as 3D Slicer's models and Polymix's Make mesh have them) or RAS:
 /// whichever overlaps the volume more, said in the note.
-pub fn voxelise(mesh: &Mesh, name: &str, vol: &LoadedVolume) -> anyhow::Result<Imported> {
+pub fn voxelise(mesh: &Mesh, name: &str, dims: [usize; 3], geometry: &Geometry) -> anyhow::Result<Imported> {
     if mesh.triangle_count() == 0 {
         anyhow::bail!("the mesh is empty");
     }
@@ -154,7 +155,7 @@ pub fn voxelise(mesh: &Mesh, name: &str, vol: &LoadedVolume) -> anyhow::Result<I
         (a.min(c), a.max(c))
     };
     // The volume's box in RAS.
-    let corners: Vec<DVec3> = (0..8).map(|c| vol.geometry.world(DVec3::new(if c & 1 == 0 { 0.0 } else { vol.dims[0] as f64 - 1.0 }, if c & 2 == 0 { 0.0 } else { vol.dims[1] as f64 - 1.0 }, if c & 4 == 0 { 0.0 } else { vol.dims[2] as f64 - 1.0 }))).collect();
+    let corners: Vec<DVec3> = (0..8).map(|c| geometry.world(DVec3::new(if c & 1 == 0 { 0.0 } else { dims[0] as f64 - 1.0 }, if c & 2 == 0 { 0.0 } else { dims[1] as f64 - 1.0 }, if c & 4 == 0 { 0.0 } else { dims[2] as f64 - 1.0 }))).collect();
     let (vlo, vhi) = corners.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, c), &p| (a.min(p), c.max(p)));
     let overlap = |(lo, hi): (DVec3, DVec3)| {
         let d = (hi.min(vhi) - lo.max(vlo)).max(DVec3::ZERO);
@@ -167,17 +168,17 @@ pub fn voxelise(mesh: &Mesh, name: &str, vol: &LoadedVolume) -> anyhow::Result<I
     let wn = mm_solid::WindingNumber::new(mesh);
     // Only voxels within the mesh's box.
     let (lo, hi) = ras_box(lps);
-    let inv = vol.geometry.matrix().inverse();
+    let inv = geometry.matrix().inverse();
     let box_corners: Vec<DVec3> = (0..8).map(|c| inv.transform_point3(DVec3::new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }))).collect();
     let (ilo, ihi) = box_corners.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, c), &p| (a.min(p), c.max(p)));
     let first = [0, 1, 2].map(|a| ilo[a].floor().max(0.0) as usize);
-    let last = [0, 1, 2].map(|a| (ihi[a].ceil().max(0.0) as usize).min(vol.dims[a] - 1));
-    let [nx, ny, _] = vol.dims;
-    let mut labels = vec![0u8; vol.voxel_count()];
+    let last = [0, 1, 2].map(|a| (ihi[a].ceil().max(0.0) as usize).min(dims[a] - 1));
+    let [nx, ny, _] = dims;
+    let mut labels = vec![0u8; dims.iter().product()];
     labels.par_chunks_mut(nx * ny).enumerate().filter(|(k, _)| (first[2]..=last[2]).contains(k)).for_each(|(k, plane)| {
         for j in first[1]..=last[1] {
             for i in first[0]..=last[0] {
-                let p = vol.geometry.world(DVec3::new(i as f64, j as f64, k as f64));
+                let p = geometry.world(DVec3::new(i as f64, j as f64, k as f64));
                 let q = if lps { DVec3::new(-p.x, -p.y, p.z) } else { p };
                 if wn.eval(q).abs() >= 0.5 {
                     plane[j * nx + i] = 1;
@@ -251,7 +252,7 @@ mod tests {
         for v in cube.vertex_ids().collect::<Vec<_>>() {
             cube.set_vertex(v, cube.vertex(v) + lps);
         }
-        let r = voxelise(&cube, "cube", &vol).unwrap();
+        let r = voxelise(&cube, "cube", vol.dims, &vol.geometry).unwrap();
         assert!(r.notes[0].contains("LPS"), "{:?}", r.notes);
         let n = r.labels.iter().filter(|&&l| l != 0).count();
         assert!((60..=130).contains(&n), "about 4³ voxels: {n}");
@@ -260,6 +261,6 @@ mod tests {
         for v in cube.vertex_ids().collect::<Vec<_>>() {
             cube.set_vertex(v, cube.vertex(v) + DVec3::splat(500.0));
         }
-        assert!(voxelise(&cube, "cube", &vol).is_err());
+        assert!(voxelise(&cube, "cube", vol.dims, &vol.geometry).is_err());
     }
 }

@@ -13,7 +13,7 @@
 use crate::renderer::Globals;
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DMat4, DVec3, Mat4, Vec3};
 use mm_core::Aabb;
 use mm_volume::load::LoadedVolume;
 use mm_volume::slice::{plane_axes, Plane, PlaneAxes};
@@ -42,6 +42,12 @@ pub struct PlaneSettings {
     pub lps: bool,
     /// Outline each plane in its view colour (axial red, sagittal yellow, coronal green).
     pub outline: bool,
+    /// The image's world (RAS) → the meshes' (e.g. a second scan placed on the first by its
+    /// registration, as its meshes are); applied before LPS.
+    pub placed: DMat4,
+    /// The meshes' file coordinates → the scene's (the import's Z-up → Y-up flip), applied
+    /// last, as to the meshes.
+    pub scene: DMat4,
 }
 
 impl PlaneSettings {
@@ -49,7 +55,7 @@ impl PlaneSettings {
     /// window, in LPS.
     pub fn new(vol: &LoadedVolume) -> Self {
         let mid = |a: usize| (vol.dims[a].saturating_sub(1) / 2) as f64;
-        Self { cursor: [mid(0), mid(1), mid(2)], window: vol.auto_window, show: [true; 3], opacity: 1.0, lps: true, outline: true }
+        Self { cursor: [mid(0), mid(1), mid(2)], window: vol.auto_window, show: [true; 3], opacity: 1.0, lps: true, outline: true, placed: DMat4::IDENTITY, scene: DMat4::IDENTITY }
     }
 }
 
@@ -87,16 +93,17 @@ fn cut(vol: &LoadedVolume, plane: Plane, cursor: [f64; 3]) -> (PlaneAxes, usize)
 
 /// World corners (mm) of `slice`: the outer corners of its voxels, in the image's order (top
 /// left, top right, bottom right, bottom left; the image runs along the voxel axes).
-fn corners(vol: &LoadedVolume, axes: PlaneAxes, slice: usize, lps: bool) -> [DVec3; 4] {
+fn corners(vol: &LoadedVolume, axes: PlaneAxes, slice: usize, s: &PlaneSettings) -> [DVec3; 4] {
     let (w, h) = (vol.dims[axes.across] as f64, vol.dims[axes.down] as f64);
     [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(a, d)| {
         let mut v = DVec3::ZERO;
         v[axes.across] = a - 0.5;
         v[axes.down] = d - 0.5;
         v[axes.slice] = slice as f64;
-        let p = vol.geometry.world(v);
+        let p = s.placed.transform_point3(vol.geometry.world(v));
         // RAS → LPS: x and y change sign.
-        if lps { DVec3::new(-p.x, -p.y, p.z) } else { p }
+        let p = if s.lps { DVec3::new(-p.x, -p.y, p.z) } else { p };
+        s.scene.transform_point3(p)
     })
 }
 
@@ -142,7 +149,7 @@ pub fn plane_image(vol: &LoadedVolume, plane: Plane, s: &PlaneSettings) -> Optio
     Some(PlaneImage {
         size,
         rgba,
-        corners: corners(vol, axes, slice, s.lps).map(|p| p.as_vec3()),
+        corners: corners(vol, axes, slice, s).map(|p| p.as_vec3()),
         uv_max: [w as f32 / (size[0] * step) as f32, h as f32 / (size[1] * step) as f32],
     })
 }
@@ -161,7 +168,7 @@ pub fn bounds(vol: &LoadedVolume, s: &PlaneSettings) -> Option<Aabb> {
     let shown = PLANES.iter().zip(s.show).filter(|&(_, on)| on);
     let b = Aabb::from_points(shown.flat_map(|(&p, _)| {
         let (axes, slice) = cut(vol, p, s.cursor);
-        corners(vol, axes, slice, s.lps)
+        corners(vol, axes, slice, s)
     }));
     (!b.is_empty()).then_some(b)
 }
@@ -335,7 +342,7 @@ impl ImagePlanesGpu {
                 uploaded = true;
             }
             let Some(gpu) = &mut self.planes[i] else { continue };
-            let [o, a, _, d] = corners(&vol, axes, slice, s.lps).map(|p| p.as_vec3());
+            let [o, a, _, d] = corners(&vol, axes, slice, &s).map(|p| p.as_vec3());
             let (across, down) = (a - o, d - o);
             // The other planes cut this one through the centres of the cursor's voxels.
             let split = |axis: usize| (nearest(s.cursor[axis], vol.dims[axis]) as f32 + 0.5) / vol.dims[axis] as f32;
@@ -481,6 +488,20 @@ mod tests {
             for (c, e) in img.corners.iter().zip(expected) {
                 let e = if lps { DVec3::new(-e.x, -e.y, e.z) } else { e };
                 assert!(close(*c, e), "lps {lps}: {c} != {e}");
+            }
+            // Placed (a second scan on the first): moved and turned in RAS, then LPS.
+            let placed = DMat4::from_translation(DVec3::new(1.0, 2.0, 3.0)) * DMat4::from_rotation_z(0.3);
+            let img = plane_image(&vol, Plane::Axial, &PlaneSettings { placed, ..s }).unwrap();
+            for (c, e) in img.corners.iter().zip(expected) {
+                let e = placed.transform_point3(e);
+                let e = if lps { DVec3::new(-e.x, -e.y, e.z) } else { e };
+                assert!(close(*c, e), "placed, lps {lps}: {c} != {e}");
+            }
+            // In a Y-up scene, flipped as the meshes are on import.
+            let img = plane_image(&vol, Plane::Axial, &PlaneSettings { scene: crate::scan_place::flip_zy_matrix(), ..s }).unwrap();
+            for (c, e) in img.corners.iter().zip(expected) {
+                let e = if lps { DVec3::new(-e.x, -e.y, e.z) } else { e };
+                assert!(close(*c, crate::app::flip_zy_in(e)), "flipped, lps {lps}: {c} != {e}");
             }
         }
     }

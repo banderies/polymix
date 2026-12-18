@@ -326,12 +326,10 @@ impl Palette<'_> {
     fn colour(&self, p: usize, x: usize, v: f32) -> Color32 {
         let a = self.lut[self.level.grey(v) as usize];
         let Some(f) = &self.second else { return a };
-        // Where the second image has nothing (outside a placed image), the first alone.
+        // Where the second image has nothing (outside a placed image) it is black, so that
+        // fading to it fades the first image out everywhere.
         let second = f.values[p];
-        if second.is_nan() {
-            return a;
-        }
-        let b = f.lut[f.level.grey(second) as usize];
+        let b = if second.is_nan() { Color32::BLACK } else { f.lut[f.level.grey(second) as usize] };
         match f.compare {
             Compare::Blend => a.lerp_to_gamma(b, f.opacity),
             Compare::Wipe => {
@@ -1177,16 +1175,22 @@ mod tests {
                 }
             }
         }
-        // Where the second image has nothing, the first shows alone; elsewhere the blend.
+        // Where the second image has nothing it is black: the slider fades the first image out
+        // there too, so its far end shows the second image alone.
         let v = &layouts()[0];
         let second = std::sync::Arc::new(LoadedVolume::from_values("second", v.dims, vec![1000.0; v.values.len()], v.geometry.clone()));
-        let f = Fusion { opacity: 0.5, window: (500.0, 1000.0), ..Fusion::placed("second", second, glam::DMat4::IDENTITY, ColourMap::Grey) };
-        let values = [f32::NAN, 1000.0];
-        let palette = Palette { level: Level::new((0.0, 2.0), false), lut: ColourMap::Grey.lut(), second: Some(Second { values: &values, level: Level::new(f.window, false), lut: f.colour_map.lut(), compare: f.compare, opacity: f.opacity, divider: 0, showing: false }) };
-        let mut out = [Color32::TRANSPARENT; 2];
-        palette.row(0, &[-5.0, -5.0], &mut out);
-        assert_eq!(out[0], Color32::BLACK);
-        assert_eq!(out[1], Color32::BLACK.lerp_to_gamma(Color32::WHITE, 0.5));
+        let f = Fusion { window: (500.0, 1000.0), ..Fusion::placed("second", second, glam::DMat4::IDENTITY, ColourMap::Grey) };
+        let values = [f32::NAN, 0.0];
+        let row = |opacity: f32| {
+            let palette = Palette { level: Level::new((0.0, 2.0), false), lut: ColourMap::Grey.lut(), second: Some(Second { values: &values, level: Level::new(f.window, false), lut: f.colour_map.lut(), compare: f.compare, opacity, divider: 0, showing: false }) };
+            let mut out = [Color32::TRANSPARENT; 2];
+            // The first image white, the second black where it is and nothing past its edge.
+            palette.row(0, &[5.0, 5.0], &mut out);
+            out
+        };
+        assert_eq!(row(0.0), [Color32::WHITE; 2], "the first alone");
+        assert_eq!(row(0.5), [Color32::WHITE.lerp_to_gamma(Color32::BLACK, 0.5); 2]);
+        assert_eq!(row(1.0), [Color32::BLACK; 2], "the second alone: nothing of the first, past its edge too");
     }
 
     #[test]
@@ -1457,10 +1461,8 @@ mod tests {
                     .zip(fusion_values)
                     .enumerate()
                     .map(|(p, (&x, &y))| {
-                        let (a, b) = (lut[grey(x) as usize], flut[fgrey(y) as usize]);
-                        if y.is_nan() {
-                            return a;
-                        }
+                        let a = lut[grey(x) as usize];
+                        let b = if y.is_nan() { Color32::BLACK } else { flut[fgrey(y) as usize] };
                         match f.compare {
                             Compare::Blend => a.lerp_to_gamma(b, f.opacity.clamp(0.0, 1.0)),
                             Compare::Wipe => {

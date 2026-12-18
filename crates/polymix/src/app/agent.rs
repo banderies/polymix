@@ -108,8 +108,8 @@ pub fn tools() -> Vec<AgentTool> {
             "mesh_edit",
             "Edit the scene: discard_selection (delete the selected triangles), separate_selection (the selection becomes a new object; `keep_original` keeps it in the old one too), flip_normals (of the selection), new_face_group (the selection becomes a face group), duplicate, delete_object, separate_shells (one object per shell), combine_visible, add_shape (`shape`), clear_scene. send_to_assembly / send_visible_to_assembly (Mesh tab): a copy of the object (every visible object) becomes a part in the Assembly tab, posed there on its own while shape edits made here reach it; send_posed_to_mesh (Assembly tab): copies of the visible parts, as posed, become new Mesh objects (to join with Boolean / Make Solid). Acts on the active object or `object`. Undoable (mesh_history).",
             json!({
-                "action": choice(&["discard_selection", "separate_selection", "flip_normals", "new_face_group", "duplicate", "delete_object", "separate_shells", "combine_visible", "add_shape", "clear_scene", "send_to_segmentation", "send_to_assembly", "send_visible_to_assembly", "send_posed_to_mesh", "set_texture", "remove_texture", "make_reference", "make_editable"], "What to do (send_to_segmentation: the object's inside becomes a segment of the volume in the Segmentation workspace; set_texture: show the image at `path` on the object through its UVs)"),
-                "path": {"type": "string", "description": "set_texture: absolute path of a PNG, JPEG, BMP or TGA image"},
+                "action": choice(&["discard_selection", "separate_selection", "flip_normals", "new_face_group", "duplicate", "delete_object", "separate_shells", "combine_visible", "add_shape", "clear_scene", "send_to_segmentation", "send_placement_to_segmentation", "save_placement", "send_to_assembly", "send_visible_to_assembly", "send_posed_to_mesh", "set_texture", "remove_texture", "make_reference", "make_editable"], "What to do (send_to_segmentation: the object's inside becomes a segment of the volume in the Segmentation workspace; send_placement_to_segmentation / save_placement: for a mesh made in Segmentation from one of two scans, scan 2's placement on scan 1 as the two scans' meshes lie here, with the moves made to them in this tab, goes to Segmentation's Two scans / is saved as an ITK .tfm at `path`; set_texture: show the image at `path` on the object through its UVs)"),
+                "path": {"type": "string", "description": "set_texture: absolute path of a PNG, JPEG, BMP or TGA image; save_placement: absolute path ending in .tfm"},
                 "object": object["object"],
                 "keep_original": {"type": "boolean", "description": "separate_selection: keep the triangles in the original object too"},
                 "shape": choice(&shapes, "Shape to add (action add_shape)")
@@ -381,6 +381,14 @@ fn parse(ws: &MeshWorkspace, tool: &str, args: &Value) -> Result<Vec<MeshCommand
                 Some("new_face_group") => on_active(C::CreateFaceGroup)?,
                 Some("duplicate") => on_active(C::Duplicate)?,
                 Some("send_to_segmentation") => vec![C::SendToSegmentation(object()?)],
+                Some("send_placement_to_segmentation") => vec![C::SendPlacement(object()?)],
+                Some("save_placement") => {
+                    let path = std::path::PathBuf::from(arg_str(args, "path").ok_or("save_placement needs `path`")?);
+                    if !path.is_absolute() || path.extension().is_none_or(|e| e != "tfm") {
+                        return Err("`path` must be absolute and end in .tfm".into());
+                    }
+                    vec![C::SavePlacement(object()?, path)]
+                }
                 Some("send_to_assembly") => vec![C::SendToAssembly(vec![object()?])],
                 Some("send_visible_to_assembly") => vec![C::SendToAssembly(ws.scene.objects.iter().filter(|o| o.visible && !o.reference).map(|o| o.id).collect())],
                 Some("send_posed_to_mesh") => vec![C::SendPosedToMesh],

@@ -12,6 +12,8 @@ pub struct SliceSource {
     pub name: String,
     pub cursor: [f64; 3],
     pub window: (f64, f64),
+    /// The image's world → the meshes' (Segmentation's second scan placed on the first).
+    pub placed: glam::DMat4,
 }
 
 #[derive(Default)]
@@ -42,6 +44,10 @@ impl ImageSlices {
         if let (Some(s), Some(src), true) = (&mut self.settings, &source, self.follow) {
             s.cursor = src.cursor;
             s.window = src.window;
+        }
+        // Where the image lies among the meshes follows Segmentation always.
+        if let (Some(s), Some(src)) = (&mut self.settings, &source) {
+            s.placed = src.placed;
         }
         self.source = source;
     }
@@ -113,7 +119,7 @@ mod tests {
     fn source(cursor: [f64; 3]) -> SliceSource {
         let g = Geometry::from_axes([4, 4, 4, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
         let volume = Arc::new(LoadedVolume::from_values("t", [4, 4, 4], vec![0.0; 64], g));
-        SliceSource { volume, name: "t".into(), cursor, window: (1.0, 2.0) }
+        SliceSource { volume, name: "t".into(), cursor, window: (1.0, 2.0), placed: glam::DMat4::IDENTITY }
     }
 
     #[test]

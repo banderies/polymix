@@ -64,6 +64,9 @@ pub struct SceneObject {
     /// A Mesh tab object sent to the Assembly tab: the moves made to it since (see
     /// [`crate::link`]). Part of the history, with the mesh it goes with.
     pub placed: Option<crate::link::Placed>,
+    /// Made in Segmentation from one of two scans: where it came from and the moves made to
+    /// it here (see [`crate::scan_place`]). Part of the history, with the mesh it goes with.
+    pub from_scan: Option<crate::scan_place::FromScan>,
     bvh: Option<Arc<Bvh>>,
 }
 
@@ -166,6 +169,7 @@ impl SceneObject {
             texture: None,
             link: None,
             placed: None,
+            from_scan: None,
             bvh: None,
         }
     }

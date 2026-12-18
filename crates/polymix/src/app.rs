@@ -258,6 +258,8 @@ struct ImportLook {
     texture: Option<std::sync::Arc<crate::scene::TextureImage>>,
     /// Imported as a reference (File → Import reference…).
     reference: bool,
+    /// Made in Segmentation from one of two scans (Make mesh).
+    origin: Option<polymix_segmentation::MeshOrigin>,
 }
 
 struct PendingImport {
@@ -303,7 +305,7 @@ fn import_file(f: &std::path::Path, obj_groups: bool, reference: bool) -> anyhow
         notes += " — as a reference";
     }
     let diagonal = imported.mesh.bounds().diagonal();
-    Ok((imported.name, imported.mesh, notes, diagonal, ImportLook { uvs: imported.uvs, texture, reference }))
+    Ok((imported.name, imported.mesh, notes, diagonal, ImportLook { uvs: imported.uvs, texture, reference, origin: None }))
 }
 
 /// Read the files of an import in an import job, up to `workers` at once: `progress` follows
@@ -597,6 +599,7 @@ const IMPORT: &str = "mesh.import";
 const IMPORT_REFERENCE: &str = "mesh.import_reference";
 const EXPORT: &str = "mesh.export";
 const TEXTURE: &str = "mesh.texture";
+const SAVE_PLACEMENT: &str = "mesh.save_placement";
 /// The object browser's width range (drag its left edge).
 const OBJECTS_WIDTH: (f32, f32) = (170.0, 520.0);
 /// The Preferences window's 3D mouse tab (also `prefs:4` in scripts).
@@ -701,6 +704,7 @@ pub(crate) fn make_tool(name: &str, cx: &mut ToolCx) -> Option<Box<dyn Tool>> {
         "softtransform" => Box::new(tools::transform::TransformTool::new_soft(cx)),
         "warp" => Box::new(tools::warp::WarpTool::new(cx)),
         "align" => Box::new(tools::align::AlignTool::new(cx)),
+        "pointpairs" => Box::new(tools::point_pairs::PointPairsTool::new(cx)),
         "attracttotarget" => Box::new(tools::ops::AttractToTargetTool::new(cx)),
         "aligntotarget" => Box::new(tools::ops::AlignToTargetTool::new(cx)),
         "fitprimitive" => Box::new(tools::ops::FitPrimitiveTool::new(cx)),
@@ -947,6 +951,11 @@ pub struct MeshWorkspace {
     objects_folded: bool,
     /// Meshes for the Segmentation workspace (Send to Segmentation), taken by the shell.
     pub(crate) to_segmentation: Vec<(String, Mesh)>,
+    /// Scan 2's placement for Segmentation (Send placement to Segmentation): the two scans'
+    /// names and scan 2's world → scan 1's. Taken by the shell.
+    pub(crate) to_segmentation_placement: Option<([String; 2], glam::DMat4)>,
+    /// The object whose placement Save placement… writes when its file panel answers.
+    placement_for: Option<ObjectId>,
     /// The Segmentation tab's image as slices among the meshes.
     pub(crate) slices: slices::ImageSlices,
     /// Width of the object browser (drag its left edge).
@@ -1061,6 +1070,8 @@ impl MeshWorkspace {
             show_objects: true,
             objects_folded: false,
             to_segmentation: Vec::new(),
+            to_segmentation_placement: None,
+            placement_for: None,
             slices: slices::ImageSlices::new(),
             objects_width: 230.0,
             objects_row_h: None,
@@ -1335,7 +1346,7 @@ impl MeshWorkspace {
         let ((mesh, _), _) = self.desks();
         let objects = mesh.objects.iter().map(|o| save_object(o, o.group_names.iter().map(|(g, n)| (*g, n.clone())).collect())).collect();
         let view = if self.assembly_mode { &self.other.camera } else { &self.camera }.view_state();
-        crate::project::SaveProject { objects, active: None, target: None, view: Some(view), assembly_tab: self.save_assembly(false) }
+        crate::project::SaveProject { objects, active: None, target: None, view: Some(view), assembly_tab: self.save_assembly(false), scans: crate::scan_place::to_text(mesh.objects.iter()) }
     }
 
     /// The Assembly tab's scene for a project (`None` without parts), sharing its meshes.
@@ -1458,26 +1469,57 @@ impl MeshWorkspace {
         std::mem::take(&mut self.to_segmentation)
     }
 
+    /// The image slices to draw, in the scene's coordinates (flipped to Y up as meshes are on
+    /// import, when they are).
+    fn planes_frame(&self) -> Option<crate::image_planes::PlanesFrame> {
+        let mut f = self.slices.frame()?;
+        f.settings.scene = if self.prefs.flip_zy { crate::scan_place::flip_zy_matrix() } else { glam::DMat4::IDENTITY };
+        Some(f)
+    }
+
+    /// Scan 2's placement sent to the Segmentation workspace (Send placement to
+    /// Segmentation), taken by the shell.
+    pub fn take_placement_for_segmentation(&mut self) -> Option<([String; 2], glam::DMat4)> {
+        self.to_segmentation_placement.take()
+    }
+
+    /// Ask where to save the placement read from object `id` (Save placement as .tfm…): by
+    /// default as "<scan 2> to <scan 1>.tfm" in the folder of that mesh's scan.
+    fn save_placement_dialog(&mut self, id: ObjectId, ctx: &egui::Context) {
+        crate::scan_place::track(&mut self.scene);
+        match crate::scan_place::placement(&self.scene, id) {
+            Ok(p) => {
+                let mut dlg = file_dialog::FileDialog::new().set_title("Save scan 2's placement").set_file_name(p.file_name).add_filter("ITK transform (.tfm)", &["tfm"]);
+                if let Some(d) = p.save_dir.filter(|d| d.is_dir()) {
+                    dlg = dlg.set_directory(d);
+                }
+                self.placement_for = Some(id);
+                file_dialog::save_file(ctx, SAVE_PLACEMENT, dlg);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     /// Add meshes made in another workspace (Segmentation's Make mesh), in file coordinates
     /// (LPS, Z up, like 3D Slicer's model files): they go through the import prompts like
     /// imported files, unless they were made for an agent.
-    pub fn add_meshes(&mut self, meshes: Vec<(String, Mesh)>, by_agent: bool) {
+    pub fn add_meshes(&mut self, meshes: Vec<(String, Mesh, Option<polymix_segmentation::MeshOrigin>)>, by_agent: bool) {
         if by_agent {
             // Added without prompts, labelled as the agent's.
             self.agent_import = true;
             self.history.by_agent = true;
             self.agent_quiet_frames = 0;
         }
-        let mut meshes: Vec<(String, Mesh, String, f64)> = meshes
+        let (mut meshes, mut looks): (Vec<_>, Vec<_>) = meshes
             .into_iter()
-            .map(|(name, mesh)| {
+            .map(|(name, mesh, origin)| {
                 let note = format!("{name}: {} triangles from Segmentation", mesh.triangle_count());
                 let diagonal = mesh.bounds().diagonal();
-                (name, mesh, note, diagonal)
+                ((name, mesh, note, diagonal), ImportLook { origin, ..Default::default() })
             })
-            .collect();
+            .unzip();
         if let Some(p) = &mut self.pending_import {
-            p.looks.extend(meshes.iter().map(|_| ImportLook::default()));
+            p.looks.append(&mut looks);
             p.meshes.append(&mut meshes);
             return;
         }
@@ -1487,7 +1529,6 @@ impl MeshWorkspace {
             ImportMode::Append => Some(false),
             ImportMode::Replace => Some(true),
         };
-        let looks = meshes.iter().map(|_| ImportLook::default()).collect();
         self.pending_import = Some(PendingImport { meshes, looks, placement, remember: false });
     }
 
@@ -1651,16 +1692,23 @@ impl MeshWorkspace {
         let mut notes = Vec::new();
         let mut looks = pending.looks.into_iter();
         for (name, mut mesh, mut note, _) in pending.meshes {
+            // The file's coordinates → the scene's, as done to the mesh here.
+            let mut to_scene = glam::DMat4::IDENTITY;
             if self.prefs.flip_zy {
                 mesh.transform(flip_zy_in);
+                to_scene = crate::scan_place::flip_zy_matrix();
             }
             if factor != 1.0 && odd_size(&mesh) {
                 mesh.transform(|p| p * factor);
                 note += &format!(" — scaled × {factor}");
+                to_scene = glam::DMat4::from_scale(glam::DVec3::splat(factor)) * to_scene;
             }
             let look = looks.next().unwrap_or_default();
             let id = self.scene.add(name, mesh);
             if let Some(o) = self.scene.get_mut(id) {
+                if let Some(origin) = look.origin {
+                    o.from_scan = Some(crate::scan_place::FromScan::new(origin, to_scene, o.mesh.clone()));
+                }
                 if let Some(uvs) = look.uvs {
                     o.uvs = Some(std::sync::Arc::new(crate::scene::UvSet::new(&o.mesh, uvs)));
                 }
@@ -1706,7 +1754,7 @@ impl MeshWorkspace {
     }
 
     fn apply_project(&mut self, (p, textures): OpenedProject, path: PathBuf) {
-        let crate::project::Project { objects, active, target, view, assembly, assembly_tab } = p;
+        let crate::project::Project { objects, active, target, view, assembly, assembly_tab, scans } = p;
         let (n, mut textures) = (objects.len(), textures.into_iter());
         let mesh_textures: Vec<_> = textures.by_ref().take(n).collect();
         // The Mesh tab's objects.
@@ -1714,6 +1762,9 @@ impl MeshWorkspace {
             ws.history.push("Open project", &ws.scene);
             ws.scene = Scene::default();
             let ids = add_project_objects(&mut ws.scene, objects, mesh_textures);
+            if let Some(t) = &scans {
+                crate::scan_place::apply_text(&mut ws.scene, &ids, t);
+            }
             ws.scene.active = active.and_then(|i| ids.get(i).copied()).or(ids.last().copied());
             ws.scene.target = target.and_then(|i| ids.get(i).copied());
             match view {
@@ -1808,6 +1859,12 @@ impl MeshWorkspace {
                 self.run(MeshCommand::SetTexture(id, Some(path)), ctx, vp);
             }
         }
+        if let Some(path) = file_dialog::take(ctx, SAVE_PLACEMENT) {
+            if let Some(id) = self.placement_for.take() {
+                let vp = self.vp_prev(ctx);
+                self.run(MeshCommand::SavePlacement(id, path), ctx, vp);
+            }
+        }
     }
 
     /// Save the scene as a project (asking for a file when there is none yet or `save_as`; the
@@ -1856,7 +1913,7 @@ impl MeshWorkspace {
             })
             .collect();
         let view = if self.assembly_mode { &self.other.camera } else { &self.camera }.view_state();
-        let project = crate::project::SaveProject { objects, active: index(mesh.active), target: index(mesh.target), view: Some(view), assembly_tab: self.save_assembly(true) };
+        let project = crate::project::SaveProject { objects, active: index(mesh.active), target: index(mesh.target), view: Some(view), assembly_tab: self.save_assembly(true), scans: crate::scan_place::to_text(mesh.objects.iter()) };
         self.project_path = Some(path.clone());
         let msg = format!("Saving the project to {}", path.display());
         self.export_job = Some(Job::spawn("Saving", ctx.clone(), move |_| {
@@ -2557,6 +2614,8 @@ impl MeshWorkspace {
         }
         self.links_synced = generations;
         let (mesh, asm) = self.scenes_mut();
+        // Moves made to meshes from two scans (their placement can go back to Segmentation).
+        crate::scan_place::track(mesh);
         let edited = crate::link::sync(mesh, asm);
         if !edited.is_empty() {
             log::info!("{} Assembly part(s) took edits made in the Mesh tab", edited.len());
@@ -2833,6 +2892,9 @@ impl MeshWorkspace {
                     }
                     if ui.button("Align").on_hover_text("Put a picked face on the ground / world origin or against another object").clicked() {
                         open = Some("align");
+                    }
+                    if ui.button("Point Pairs").on_hover_text("Move and turn the object so points clicked on it land on the same places Shift+clicked on another object (three pairs or more)").clicked() {
+                        open = Some("pointpairs");
                     }
                     if ui.button("Align To Target").on_hover_text("Register the object to the target surface (iterative closest point)").clicked() {
                         open = Some("aligntotarget");
@@ -3176,6 +3238,7 @@ impl MeshWorkspace {
         let mut show_all = false;
         let mut duplicate = None;
         let mut send = None;
+        let (mut send_placement, mut save_placement) = (None, None);
         let mut to_assembly: Option<Vec<ObjectId>> = None;
         let (mut texture, mut untexture, mut toggle_reference) = (None, None, None);
         let mut new_target: Option<Option<ObjectId>> = None;
@@ -3356,6 +3419,16 @@ impl MeshWorkspace {
                                     send = Some(o.id);
                                     ui.close();
                                 }
+                                if o.from_scan.is_some() {
+                                    if ui.button("Send placement to Segmentation").on_hover_text("Made from one of two scans: place scan 2 on scan 1 in Segmentation (Two scans) as the two scans' meshes lie here, with every move, turn and scale made to them in this tab (undoable there)").clicked() {
+                                        send_placement = Some(o.id);
+                                        ui.close();
+                                    }
+                                    if ui.button("Save placement as .tfm…").on_hover_text("The same placement as an ITK transform with scan 1 fixed, for Segmentation's Two scans → Load…, 3D Slicer or Compare").clicked() {
+                                        save_placement = Some(o.id);
+                                        ui.close();
+                                    }
+                                }
                                 if ui.button("Send to Assembly").on_hover_text("A copy of it becomes a part in the Assembly tab, to pose. Edits of its shape here reach the part; moving, turning or scaling either one leaves the other where it is.").clicked() {
                                     to_assembly = Some(vec![o.id]);
                                     ui.close();
@@ -3443,6 +3516,13 @@ impl MeshWorkspace {
         if let Some(id) = send {
             let vp = self.vp_prev(&ctx);
             self.run(MeshCommand::SendToSegmentation(id), &ctx, vp);
+        }
+        if let Some(id) = send_placement {
+            let vp = self.vp_prev(&ctx);
+            self.run(MeshCommand::SendPlacement(id), &ctx, vp);
+        }
+        if let Some(id) = save_placement {
+            self.save_placement_dialog(id, &ctx);
         }
         if let Some(mut ids) = to_assembly {
             if ids.is_empty() {
@@ -3795,7 +3875,7 @@ impl MeshWorkspace {
         self.remember_view();
         let mut b = self.scene.bounds();
         // Image slices shown count too.
-        if let Some(planes) = self.slices.frame().and_then(|f| crate::image_planes::bounds(&f.volume, &f.settings)) {
+        if let Some(planes) = self.planes_frame().and_then(|f| crate::image_planes::bounds(&f.volume, &f.settings)) {
             b = if self.scene.objects.iter().any(|o| o.visible) { b.union(&planes) } else { planes };
         }
         self.camera.fit(&b, self.vp_aspect);
@@ -4600,7 +4680,7 @@ impl MeshWorkspace {
                 }
             }
             let input = renderer::FrameInput { globals, objects: objs, lines: &lines, overlay_tris: &overlay.tris };
-            let planes = self.slices.frame();
+            let planes = self.planes_frame();
             let r = self.renderer.as_mut().unwrap();
             r.set_image_planes(planes);
             let tex = r.render(rs, size, &input);
@@ -5005,6 +5085,12 @@ impl MeshWorkspace {
             }
             "undo" => self.run(MeshCommand::Undo, ctx, vp),
             "redo" => self.run(MeshCommand::Redo, ctx, vp),
+            // send_placement:<index in the object list> (Send placement to Segmentation)
+            "send_placement" => {
+                if let Some(id) = arg.parse::<usize>().ok().and_then(|i| self.scene.objects.get(i)).map(|o| o.id) {
+                    self.run(MeshCommand::SendPlacement(id), ctx, vp);
+                }
+            }
             "log" => {
                 // Print scene statistics to stdout (automated checks).
                 println!("[polymix] {} camera distance={:.3} tool={}", arg, self.camera.distance, self.tools.last().map(|t| t.name()).unwrap_or("none"));

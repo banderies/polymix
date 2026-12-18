@@ -349,10 +349,16 @@ pub fn duplicate_object(cx: &mut CmdCx) {
     let (name, mesh, frame) = (format!("{} copy", o.name), (*o.mesh).clone(), o.frame);
     // A copy of an Assembly part is sent from the same Mesh object: its edits reach both.
     let link = o.link.clone();
+    // A copy of a mesh made from a scan comes from that scan, where the object is.
+    let from_scan = o.from_scan.clone();
     let id = cx.scene.add(name, mesh);
     if let Some(o) = cx.scene.get_mut(id) {
         o.frame = frame;
         o.link = link;
+        if let Some(mut f) = from_scan {
+            crate::scan_place::track_onto(&mut f, &o.mesh);
+            o.from_scan = Some(f);
+        }
     }
 }
 
