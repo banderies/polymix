@@ -321,6 +321,35 @@ impl VolumeWorkspace {
         out.into_iter().map(|(_, v, label)| (v, label)).collect()
     }
 
+    /// Images that can be opened as Segmentation's second scan beside the catalog's volume
+    /// `current`: every image, overlapping it in space or not (scanners place a patient each in
+    /// their own way), with its label (names masked as the browser shows them), the folder
+    /// images made from it are saved in, and whether it is `current`'s patient's. That
+    /// patient's come first, each part in catalog order.
+    pub fn scan_choices(&self, current: Option<usize>) -> Vec<(Volume, String, Option<PathBuf>, bool)> {
+        let Some(c) = &self.catalog else { return Vec::new() };
+        // Who each volume belongs to: its DICOM patient, or the identifiers its file carries.
+        let mut patient: Vec<Option<&mm_volume::model::PatientKey>> = c.volumes.iter().map(|v| v.patient.as_ref()).collect();
+        for p in &c.patients {
+            for k in p.studies.iter().flat_map(|s| &s.series).flat_map(|s| &s.volumes) {
+                if let Some(slot) = patient.get_mut(*k) {
+                    *slot = Some(&p.key);
+                }
+            }
+        }
+        let theirs = current.and_then(|k| patient.get(k).copied().flatten());
+        let mut out: Vec<(Volume, String, Option<PathBuf>, bool)> = c
+            .volumes
+            .iter()
+            .enumerate()
+            .filter(|(k, v)| Some(*k) != current && matches!(v.kind, Kind::Image | Kind::Derived) && v.geometry.is_some())
+            .map(|(k, v)| (v.clone(), self.privacy.path(&v.name), self.derived_dir_for(v), theirs.is_some() && patient[k] == theirs))
+            .take(500)
+            .collect();
+        out.sort_by_key(|(_, _, _, same)| !same);
+        out
+    }
+
     /// Whether *Hide identifiers* is on (the shell lets agents take screenshots of the image
     /// tabs only then).
     pub fn hides_identifiers(&self) -> bool {

@@ -27,21 +27,37 @@ use rayon::prelude::*;
 pub enum Motion {
     /// Rotation and translation.
     Rigid,
+    /// Also one scale, the same along every axis (a scanner's magnification).
+    Similarity,
     /// Also scaling and shearing.
     Affine,
 }
 
 impl Motion {
+    pub const ALL: [Motion; 3] = [Motion::Rigid, Motion::Similarity, Motion::Affine];
+
     pub fn label(self) -> &'static str {
         match self {
             Motion::Rigid => "Rigid",
+            Motion::Similarity => "Rigid + scale",
             Motion::Affine => "Affine",
         }
     }
 
-    fn params(self) -> usize {
+    pub fn key(self) -> &'static str {
+        match self {
+            Motion::Rigid => "rigid",
+            Motion::Similarity => "rigid_scale",
+            Motion::Affine => "affine",
+        }
+    }
+
+    /// Parameters of [`affine_from_params`]: rotations and translation, then one scale, or
+    /// three scales and three shears.
+    pub fn params(self) -> usize {
         match self {
             Motion::Rigid => 6,
+            Motion::Similarity => 7,
             Motion::Affine => 12,
         }
     }
@@ -157,10 +173,10 @@ impl<'a> Level<'a> {
 }
 
 /// Deterministic random numbers (SplitMix64).
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -379,6 +395,107 @@ impl Problem<'_> {
     }
 }
 
+/// Gradient ascent of `score` from `x`, in scaled coordinates (a unit step moves parameter `k`
+/// by `1 / scales[k]`), along conjugate directions (Polak–Ribière), the step growing after a
+/// success and halving after a failure: at most `iterations` steps, until the step is a small
+/// part of `voxel` (mm). `tick` gets every fourth iteration's number and may stop the work.
+/// Returns the iterations run and the best score (`x` is left at it).
+pub(crate) fn ascend(score: &(dyn Fn(&[f64]) -> f64 + Sync), x: &mut Vec<f64>, scales: &[f64], voxel: f64, iterations: usize, tick: &mut dyn FnMut(usize) -> Result<()>) -> Result<(usize, f64)> {
+    let np = x.len();
+    let mut step = 2.0 * voxel;
+    let min_step = 0.0005 * voxel.max(0.05);
+    let h = (0.25 * voxel).max(0.05);
+    let mut best = score(x);
+    let mut it = 0;
+    let mut prev_grad: Option<Vec<f64>> = None;
+    let mut dir = vec![0.0; np];
+    while it < iterations && step > min_step {
+        it += 1;
+        // Gradient with respect to the scaled parameters.
+        // Its 2·np scores at once (each is the same however the work is shared).
+        let grad: Vec<f64> = (0..np)
+            .into_par_iter()
+            .map(|k| {
+                let mut a = x.clone();
+                let mut b = x.clone();
+                a[k] += h / scales[k];
+                b[k] -= h / scales[k];
+                (score(&a) - score(&b)) / (2.0 * h)
+            })
+            .collect();
+        let gg: f64 = grad.iter().map(|g| g * g).sum();
+        if gg <= 0.0 || !gg.is_finite() {
+            break;
+        }
+        let beta = match &prev_grad {
+            Some(pg) => {
+                let pgg: f64 = pg.iter().map(|g| g * g).sum();
+                (grad.iter().zip(pg).map(|(g, q)| g * (g - q)).sum::<f64>() / pgg).max(0.0)
+            }
+            None => 0.0,
+        };
+        for k in 0..np {
+            dir[k] = grad[k] + beta * dir[k];
+        }
+        // Not an ascent direction any more: restart along the gradient.
+        if dir.iter().zip(&grad).map(|(d, g)| d * g).sum::<f64>() <= 0.0 {
+            dir.clone_from(&grad);
+        }
+        prev_grad = Some(grad);
+        let norm = dir.iter().map(|d| d * d).sum::<f64>().sqrt();
+        let cand: Vec<f64> = (0..np).map(|k| x[k] + step * dir[k] / norm / scales[k]).collect();
+        let s = score(&cand);
+        if s > best {
+            *x = cand;
+            best = s;
+            step = (step * 1.5).min(4.0 * voxel);
+        } else {
+            step *= 0.5;
+            // Start the conjugate directions over from the gradient.
+            prev_grad = None;
+            dir.iter_mut().for_each(|d| *d = 0.0);
+        }
+        if it % 4 == 0 {
+            tick(it)?;
+        }
+    }
+    Ok((it, best))
+}
+
+/// The affine map of parameters `x` (6 for a rigid motion, 7 with a scale, or 12), acting
+/// about `centre`: p ↦ A (p − centre) + centre + t, where A = Rz(x₂) Ry(x₁) Rx(x₀) ·
+/// shear(x₉, x₁₀, x₁₁) · diag(exp x₆, exp x₇, exp x₈) (angles in radians, about the R, A and S
+/// axes; with 7, A = R · exp x₆) and t = (x₃, x₄, x₅) mm.
+pub fn affine_from_params(x: &[f64], centre: DVec3) -> DMat4 {
+    transform_of(x, centre, DVec3::ZERO)
+}
+
+/// The parameters of [`affine_from_params`] that give `m` (a map without a mirror: its 3 × 3
+/// part has a positive determinant), about `centre`: A is split into a rotation and an upper
+/// triangular part (QR), whose diagonal gives the scales and the rest the shears.
+pub fn params_of_affine(m: DMat4, centre: DVec3) -> [f64; 12] {
+    let a = DMat3::from_mat4(m);
+    let t = m.transform_point3(centre) - centre;
+    // Gram–Schmidt on A's columns: A = Q U.
+    let (c0, c1, c2) = (a.x_axis, a.y_axis, a.z_axis);
+    let u00 = c0.length().max(1e-300);
+    let q0 = c0 / u00;
+    let u01 = q0.dot(c1);
+    let r1 = c1 - q0 * u01;
+    let u11 = r1.length().max(1e-300);
+    let q1 = r1 / u11;
+    let (u02, u12) = (q0.dot(c2), q1.dot(c2));
+    let r2 = c2 - q0 * u02 - q1 * u12;
+    let u22 = r2.length().max(1e-300);
+    let q2 = r2 / u22;
+    // Q = Rz(γ) Ry(β) Rx(α): Q₂₀ = −sin β, Q₂₁ = cos β sin α, Q₂₂ = cos β cos α,
+    // Q₁₀ = sin γ cos β, Q₀₀ = cos γ cos β.
+    let beta = (-q0.z).clamp(-1.0, 1.0).asin();
+    let alpha = q1.z.atan2(q2.z);
+    let gamma = q0.y.atan2(q0.x);
+    [alpha, beta, gamma, t.x, t.y, t.z, u00.ln(), u11.ln(), u22.ln(), u01 / u11, u02 / u22, u12 / u22]
+}
+
 /// The transform for parameters `x` (actual units): rotations (rad), translation (mm), log
 /// scales and shears, acting about `centre`, after the initial shift `shift`.
 fn transform_of(x: &[f64], centre: DVec3, shift: DVec3) -> DMat4 {
@@ -387,6 +504,8 @@ fn transform_of(x: &[f64], centre: DVec3, shift: DVec3) -> DMat4 {
         let s = DMat3::from_diagonal(DVec3::new(x[6].exp(), x[7].exp(), x[8].exp()));
         let shear = DMat3::from_cols(DVec3::X, DVec3::new(x[9], 1.0, 0.0), DVec3::new(x[10], x[11], 1.0));
         r * shear * s
+    } else if x.len() == 7 {
+        r * x[6].exp()
     } else {
         r
     };
@@ -449,66 +568,8 @@ pub fn register(fixed: &LoadedVolume, moving: &LoadedVolume, p: &RegisterParams,
         if level + 1 == levels {
             before = problem.score(&DMat4::IDENTITY);
         }
-        // Gradient ascent in scaled coordinates along conjugate directions (Polak–Ribière),
-        // the step growing after a success and halving after a failure.
         let voxel = fl.to_world.x_axis.truncate().length().min(fl.to_world.y_axis.truncate().length()).min(fl.to_world.z_axis.truncate().length());
-        let mut step = 2.0 * voxel;
-        let min_step = 0.0005 * voxel.max(0.05);
-        let h = (0.25 * voxel).max(0.05);
-        let mut best = score(&x);
-        let mut it = 0;
-        let mut prev_grad: Option<Vec<f64>> = None;
-        let mut dir = vec![0.0; np];
-        while it < p.iterations && step > min_step {
-            it += 1;
-            // Gradient with respect to the scaled parameters.
-            // Its 2·np scores at once (each is the same however the work is shared).
-            let grad: Vec<f64> = (0..np)
-                .into_par_iter()
-                .map(|k| {
-                    let mut a = x.clone();
-                    let mut b = x.clone();
-                    a[k] += h / scales[k];
-                    b[k] -= h / scales[k];
-                    (score(&a) - score(&b)) / (2.0 * h)
-                })
-                .collect();
-            let gg: f64 = grad.iter().map(|g| g * g).sum();
-            if gg <= 0.0 || !gg.is_finite() {
-                break;
-            }
-            let beta = match &prev_grad {
-                Some(pg) => {
-                    let pgg: f64 = pg.iter().map(|g| g * g).sum();
-                    (grad.iter().zip(pg).map(|(g, q)| g * (g - q)).sum::<f64>() / pgg).max(0.0)
-                }
-                None => 0.0,
-            };
-            for k in 0..np {
-                dir[k] = grad[k] + beta * dir[k];
-            }
-            // Not an ascent direction any more: restart along the gradient.
-            if dir.iter().zip(&grad).map(|(d, g)| d * g).sum::<f64>() <= 0.0 {
-                dir.clone_from(&grad);
-            }
-            prev_grad = Some(grad);
-            let norm = dir.iter().map(|d| d * d).sum::<f64>().sqrt();
-            let cand: Vec<f64> = (0..np).map(|k| x[k] + step * dir[k] / norm / scales[k]).collect();
-            let s = score(&cand);
-            if s > best {
-                x = cand;
-                best = s;
-                step = (step * 1.5).min(4.0 * voxel);
-            } else {
-                step *= 0.5;
-                // Start the conjugate directions over from the gradient.
-                prev_grad = None;
-                dir.iter_mut().for_each(|d| *d = 0.0);
-            }
-            if it % 4 == 0 {
-                check(progress, (level as f32 + 0.1 + 0.9 * it as f32 / p.iterations as f32) / levels as f32)?;
-            }
-        }
+        let (it, best) = ascend(&score, &mut x, &scales, voxel, p.iterations, &mut |it| check(progress, (level as f32 + 0.1 + 0.9 * it as f32 / p.iterations as f32) / levels as f32))?;
         runs.push(it);
         if level + 1 == levels {
             after = best;

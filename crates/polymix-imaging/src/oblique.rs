@@ -143,6 +143,22 @@ impl ObliqueGrid {
             .collect()
     }
 
+    /// A placed second image's values at the pixels, as [`Self::sample`] gives the first
+    /// image's: `to_voxel` takes the first image's voxel coordinates to `second`'s. NaN where
+    /// the second image has nothing (outside it).
+    pub fn sample_placed(&self, second: &LoadedVolume, to_voxel: DMat4, smooth: bool, half_mm: f64, mode: SlabMode) -> Vec<f32> {
+        let [w, h] = self.size;
+        let steps = self.slab_steps(half_mm, mode);
+        let m = to_voxel * self.to_voxel;
+        (0..w * h)
+            .into_par_iter()
+            .map(|p| {
+                let base = self.world((p % w) as f64 + 0.5, (p / w) as f64 + 0.5);
+                combine((-steps..=steps).map(|s| placed_value(second, m.transform_point3(base + self.frame[2] * (s as f64 * self.px)), smooth)), mode)
+            })
+            .collect()
+    }
+
     /// Samples along the normal on each side of the plane that [`Self::sample`] combines for a
     /// slab of `half_mm` on each side (0 or less: the plane alone). The values depend on the
     /// slab through this alone.
@@ -182,6 +198,39 @@ impl ObliqueGrid {
             return 0;
         }
         labels[(i[2] as usize * dims[1] + i[1] as usize) * dims[0] + i[0] as usize]
+    }
+}
+
+/// A placed second image's value at its voxel coordinates `v`: trilinear (`smooth`) or the
+/// nearest voxel's; NaN outside it.
+pub(crate) fn placed_value(vol: &LoadedVolume, v: DVec3, smooth: bool) -> f32 {
+    if (0..3).any(|a| !(v[a] >= -0.5 && v[a] <= vol.dims[a] as f64 - 0.5)) {
+        return f32::NAN;
+    }
+    if smooth {
+        trilinear(vol.dims, &vol.values, v)
+    } else {
+        nearest(vol.dims, &vol.values, v)
+    }
+}
+
+/// A slab's samples combined as `mode` (Off: the one sample), leaving out NaN samples (outside
+/// the image); NaN when every one is.
+pub(crate) fn combine(samples: impl Iterator<Item = f32>, mode: SlabMode) -> f32 {
+    let (mut acc, mut n) = (f32::NAN, 0usize);
+    for x in samples.filter(|x| !x.is_nan()) {
+        acc = match (n, mode) {
+            (0, _) => x,
+            (_, SlabMode::Max) => acc.max(x),
+            (_, SlabMode::Min) => acc.min(x),
+            _ => acc + x,
+        };
+        n += 1;
+    }
+    if mode == SlabMode::Mean && n > 1 {
+        acc / n as f32
+    } else {
+        acc
     }
 }
 

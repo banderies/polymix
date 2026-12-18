@@ -705,6 +705,13 @@ impl eframe::App for PolymixApp {
                 self.segmentation.call(|w| w.set_overlay_choices(choices));
             }
         }
+        // Images that can be opened as Segmentation's second scan (its Two scans menu): every
+        // image, the same patient's first, listed when asked.
+        if self.segmentation.call(|w| w.wants_scan_choices()) == Some(true) {
+            let current = self.volume.call(|w| w.current_volume()).flatten().map(|(_, k, _)| k);
+            let choices = self.volume.call(|w| w.scan_choices(current)).unwrap_or_default();
+            self.segmentation.call(|w| w.set_scan_choices(choices));
+        }
         // The Segmentation tab's image, for the image slices in Mesh.
         if active.is_mesh() {
             let source = self.segmentation.call(|w| w.view_for_mesh()).flatten().map(|i| crate::app::slices::SliceSource { volume: i.volume, name: i.name, cursor: i.cursor, window: i.window });

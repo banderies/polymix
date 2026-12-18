@@ -140,6 +140,45 @@ impl<T> Drop for Job<T> {
     }
 }
 
+/// Run `f` (which reports progress from any thread) on its own thread, forwarding its
+/// progress to `progress` as `lo + span · fraction` and cancelling when `progress` says so.
+/// `f`'s parallel loops run in a job pool, out of the way of the UI thread's (rayon's global
+/// pool), and this thread goes on as soon as `f` ends, not at its next 50 ms look.
+pub fn with_progress<T: Send>(progress: ProgressFn, lo: f32, span: f32, f: impl FnOnce(&(dyn Fn(f32) -> bool + Sync)) -> T + Send) -> T {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    /// Marks the work done and wakes the thread waiting for it, also when the work panics.
+    struct Done<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.unpark();
+        }
+    }
+    let frac = AtomicU32::new(0f32.to_bits());
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let waiting = std::thread::current();
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let _done = Done(&done, waiting);
+            in_job_pool(|| {
+                f(&|x: f32| {
+                    frac.store(x.to_bits(), Ordering::Relaxed);
+                    !stop.load(Ordering::Relaxed)
+                })
+            })
+        });
+        // (A wake-up without the work done, early or stray, only reports progress once more.)
+        while !done.load(Ordering::Acquire) && !worker.is_finished() {
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
+            if !progress(lo + span * f32::from_bits(frac.load(Ordering::Relaxed))) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        worker.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

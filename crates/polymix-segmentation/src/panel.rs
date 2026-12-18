@@ -20,6 +20,7 @@ impl SegmentationWorkspace {
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.history_row(ui);
+            self.scans_section(ui);
             self.segments_section(ui, &vol);
             self.effects_section(ui, &vol);
             self.statistics_section(ui);

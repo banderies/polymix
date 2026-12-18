@@ -51,6 +51,12 @@ pub fn call(ws: &mut SegmentationWorkspace, tool: &str, args: &Value, _ctx: &egu
     }
 }
 
+/// The state an agent reads (for tests elsewhere in the crate).
+#[cfg(test)]
+pub(crate) fn tests_state(ws: &mut SegmentationWorkspace) -> Value {
+    state(ws)
+}
+
 fn state(ws: &mut SegmentationWorkspace) -> Value {
     let volume = ws.volume.as_ref().map(|v| {
         let g = &v.geometry;
@@ -142,6 +148,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "window": {"centre": round(f.window.0, 3), "width": round(f.window.1, 3)},
         })),
         "overlay_loading": ws.fusion_job.is_some(),
+        "two_scans": ws.volume.is_some().then(|| ws.scans_json()),
         "centerline": ws.vessels.result.as_ref().map(|r| json!({
             "branches": r.tree.branches.len(),
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
@@ -459,10 +466,10 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "compare",
-            "Compare the last centerline's segment (the reference) with another lumen cut by the same planes, at every cross-section station of every branch (in the background: app_wait, then segmentation_compare). `with`: segment (`other`, of this image: a second operator, a repeat), label_map (`path` of a .seg.nrrd / .nrrd / .nii(.gz) of another scan, its segment `file_segment`, default one named as the reference, else the first) or mesh (`path` of an STL / OBJ / PLY / OFF / 3MF, `mesh_coordinates` LPS (default; as Make mesh and 3D Slicer write) or RAS). A file of another scan needs `transform`: the .tfm of the registration between the two scans, `registered` test_to_this (the test's scan was registered, i.e. moved, onto this one; default) or this_to_test. Differences are test − reference",
+            "Compare the last centerline's segment (the reference) with another lumen cut by the same planes, at every cross-section station of every branch (in the background: app_wait, then segmentation_compare). `with`: segment (`other`, of this image: a second operator, a repeat), other_scan (`other`: a segment of the other scan open in two_scans, placed as the placement there has it), label_map (`path` of a .seg.nrrd / .nrrd / .nii(.gz) of another scan, its segment `file_segment`, default one named as the reference, else the first) or mesh (`path` of an STL / OBJ / PLY / OFF / 3MF, `mesh_coordinates` LPS (default; as Make mesh and 3D Slicer write) or RAS). A file of another scan needs `transform`: the .tfm of the registration between the two scans, `registered` test_to_this (the test's scan was registered, i.e. moved, onto this one; default) or this_to_test. Differences are test − reference",
             json!({
-                "with": arg::choice(&["segment", "label_map", "mesh"], "What to compare with"),
-                "other": segment("The other segment (with: segment)"),
+                "with": arg::choice(&["segment", "other_scan", "label_map", "mesh"], "What to compare with"),
+                "other": segment("The other segment (with: segment, or other_scan: of the other scan)"),
                 "path": arg::text("Absolute path of the label map or mesh file"),
                 "file_segment": segment("The label map's segment (label or name)"),
                 "mesh_coordinates": arg::choice(&["LPS", "RAS"], "The mesh file's coordinates (default LPS)"),
@@ -555,6 +562,35 @@ pub fn actions() -> Vec<Action> {
             }),
         ),
         Action::new(
+            "two_scans",
+            "A second scan beside this one (e.g. a cone-beam CT beside an MRI), each with its own segmentation: open it (`open`: a name or number from segmentation_state two_scans.scan_2_choices; read in the background: app_wait), bring one or the other into the views (`switch_to`: every other action then works on that scan), place scan 2 on scan 1 by hand (turn_deg, shift_mm, scale_percent: about scan 2's centre, R A S; or reset, centre, invert, undo) or by registering the segments segmented in each (`register`; scan_1_segments / scan_2_segments: visible, or a segment; motion; search_mm for a rough start; then app_wait and segmentation_state two_scans.registration.fit), measure how well they fit (`measure_fit`), show the other scan over this one (`show`; fade 0 = scan 1 alone … 1 = scan 2 alone; compare), save or load the placement as an ITK .tfm (fixed: scan 1), or close scan 2. Compare along the centerline can then compare with the other scan's segment (compare source other_scan)",
+            json!({
+                "open": {"description": "Name or index in scan_2_choices: opened as scan 2 (replacing one open)"},
+                "switch_to": arg::integer("1 or 2: the scan in the views (its segmentation is the one edited)"),
+                "close": arg::boolean("Close scan 2"),
+                "discard_edits": arg::boolean("With open or close: discard scan 2's unsaved segments"),
+                "show": arg::boolean("Show the other scan over the one in the views"),
+                "fade": arg::number("0: scan 1 alone … 1: scan 2 alone (blend)"),
+                "compare": arg::choice(&polymix_imaging::Compare::ALL.map(|c| c.key()), "How the scans are shown together"),
+                "turn_deg": arg::point("Scan 2's turns about R, A, S (degrees), about its centre"),
+                "shift_mm": arg::point("Scan 2's centre's shift along R, A, S (mm)"),
+                "scale_percent": arg::point("Scan 2's scale along its axes (%, 0: none)"),
+                "reset": arg::boolean("No placement: where the scanners put the scans"),
+                "centre": arg::boolean("Scan 2's centre on scan 1's"),
+                "invert": arg::boolean("Invert the placement (a transform loaded the other way round)"),
+                "undo": arg::boolean("The placement before"),
+                "motion": arg::choice(&mm_image::Motion::ALL.map(|m| m.key()), "Register with: rigid (default), rigid_scale (one scale too), affine"),
+                "search_mm": arg::number("Shifts tried around the placement first, ± mm (0: refine only)"),
+                "scan_1_segments": {"description": "visible, or a segment of scan 1 (name or label) to register with"},
+                "scan_2_segments": {"description": "visible, or a segment of scan 2 (name or label) to register with"},
+                "register": arg::boolean("Register scan 2's segment to scan 1's (in the background)"),
+                "measure_fit": arg::boolean("Measure how far apart the segments' surfaces lie as placed"),
+                "save_transform": arg::text("Absolute path of a .tfm to write the placement to"),
+                "overwrite": arg::boolean("Replace the .tfm if it exists"),
+                "load_transform": arg::text("Absolute path of a .tfm (scan 2 registered to scan 1) to place scan 2 by"),
+            }),
+        ),
+        Action::new(
             "answer_volume_switch",
             "Answer the prompt shown when a volume on another voxel grid is selected in the Volume workspace (segmentation_state volume_switch_prompt): discard (open it, discarding the segmentation) or keep (keep segmenting this one)",
             json!({"choice": arg::choice(&["discard", "keep"], "The answer")}),
@@ -606,6 +642,9 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     }
     if action == "overlay" {
         return overlay(ws, a, vol, ctx);
+    }
+    if action == "two_scans" {
+        return ws.scans_act(a, ctx);
     }
     let seg = ws.seg.as_mut().ok_or("No segmentation")?;
     if a.has("segment") && !matches!(action, "select_segment" | "set_segment" | "remove_segment") {
@@ -899,7 +938,7 @@ fn loaded(ws: &SegmentationWorkspace) -> Result<Arc<LoadedVolume>, String> {
 }
 
 /// A segment's index, from its label number or name.
-fn find(seg: &Segmentation, v: &Value) -> Result<usize, String> {
+pub(crate) fn find(seg: &Segmentation, v: &Value) -> Result<usize, String> {
     let k = match v {
         Value::Number(n) => n.as_u64().and_then(|l| u8::try_from(l).ok()).and_then(|l| seg.index_of(l)),
         Value::String(name) => seg.segments.iter().position(|s| s.name == *name).or_else(|| seg.segments.iter().position(|s| s.name.eq_ignore_ascii_case(name))),
@@ -958,6 +997,13 @@ fn compare(ws: &mut SegmentationWorkspace, a: &Args, ctx: &egui::Context) -> Res
             let k = find(seg, a.0.get("other").ok_or("compare with a segment needs `other`")?)?;
             c.source = Source::Segment;
             c.segment = Some(seg.segments[k].label);
+            ws.start_compare(ctx, None, None);
+        }
+        "other_scan" => {
+            let seg = ws.scans.other.as_ref().and_then(|o| o.seg.as_ref()).ok_or("No second scan: two_scans open first")?;
+            let k = find(seg, a.0.get("other").ok_or("compare with other_scan needs `other`: a segment of the other scan")?)?;
+            c.source = Source::OtherScan;
+            c.other_segment = Some(seg.segments[k].label);
             ws.start_compare(ctx, None, None);
         }
         with => {

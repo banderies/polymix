@@ -3,6 +3,7 @@
 //! tabs share.
 
 use egui::Color32;
+use glam::DMat4;
 use mm_volume::load::LoadedVolume;
 use std::sync::Arc;
 
@@ -184,11 +185,29 @@ impl Compare {
     }
 }
 
-/// A second image on the first one's voxel grid, and how it is shown.
+/// A second image on a grid of its own, placed over the first by an affine map (two scans
+/// registered to each other): the views sample it where each of their pixels lies, so moving
+/// it costs a slice's worth of samples, not the volume's.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub volume: Arc<LoadedVolume>,
+    /// The first image's voxel coordinates → the second image's.
+    pub to_voxel: DMat4,
+}
+
+impl PartialEq for Placed {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.volume, &o.volume) && self.to_voxel == o.to_voxel
+    }
+}
+
+/// A second image over the first, and how it is shown: on the first one's voxel grid
+/// (`values`), or on its own grid, placed (`placed`; `values` is then empty). Where the second
+/// image has no value (outside a placed image) the first shows alone.
 #[derive(Clone, Debug)]
 pub struct Fusion {
     pub name: String,
-    /// One per voxel of the first image, in its voxel order.
+    /// One per voxel of the first image, in its voxel order (empty when `placed`).
     pub values: Arc<Vec<f32>>,
     pub range: (f32, f32),
     pub auto_window: (f64, f64),
@@ -200,11 +219,13 @@ pub struct Fusion {
     pub wipe: f32,
     /// Toggle: the second image is the one shown.
     pub showing: bool,
+    /// The second image on its own grid, placed over the first.
+    pub placed: Option<Placed>,
 }
 
 impl PartialEq for Fusion {
     fn eq(&self, o: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &o.values) && self.window == o.window && self.colour_map == o.colour_map && self.opacity == o.opacity && self.compare == o.compare && self.wipe == o.wipe && self.showing == o.showing
+        Arc::ptr_eq(&self.values, &o.values) && self.window == o.window && self.colour_map == o.colour_map && self.opacity == o.opacity && self.compare == o.compare && self.wipe == o.wipe && self.showing == o.showing && self.placed == o.placed
     }
 }
 
@@ -219,7 +240,19 @@ impl Fusion {
     /// As [`Self::new`], for values already shared (with their range and automatic window,
     /// as `new` finds them).
     pub fn from_shared(name: impl Into<String>, values: Arc<Vec<f32>>, range: (f32, f32), auto_window: (f64, f64), colour_map: ColourMap) -> Self {
-        Self { name: name.into(), values, range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false }
+        Self { name: name.into(), values, range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false, placed: None }
+    }
+
+    /// `volume` on its own grid, placed over the first image by `to_voxel` (the first image's
+    /// voxel coordinates → `volume`'s), shown as [`Self::new`] shows an image.
+    pub fn placed(name: impl Into<String>, volume: Arc<LoadedVolume>, to_voxel: DMat4, colour_map: ColourMap) -> Self {
+        let (range, auto_window) = (volume.range, volume.auto_window);
+        Self { placed: Some(Placed { volume, to_voxel }), ..Self::from_shared(name, Arc::new(Vec::new()), range, auto_window, colour_map) }
+    }
+
+    /// Its values are on the first image's grid, one per voxel of `vol` (not placed).
+    pub fn on_grid_of(&self, vol: &LoadedVolume) -> bool {
+        self.placed.is_none() && self.values.len() == vol.values.len()
     }
 
     /// The image `load` gives (once, here) on `vol`'s voxel grid, as [`Self::new`] shows it.
@@ -486,6 +519,50 @@ pub fn fusion_controls(ui: &mut egui::Ui, id: &str, f: &mut Fusion) -> bool {
         }
     });
     keep
+}
+
+/// A wide slider between two images, filling `rect`: `value` 0 shows the first alone (named
+/// on the left), 1 the second alone (named on the right). A click or drag on the track sets it,
+/// the wheel slides it (a notch about a tenth), a double-click centres it. Returns whether it
+/// changed.
+pub fn fader(ui: &mut egui::Ui, rect: egui::Rect, value: &mut f32, left: &str, right: &str) -> bool {
+    use egui::{Align2, FontId, Sense, Stroke};
+    let id = ui.scope_id().with("fader");
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let font = FontId::proportional(12.0);
+    let weak = ui.visuals().weak_text_color();
+    let strong = ui.visuals().strong_text_color();
+    // The names at the ends, each brighter as more of its image shows.
+    let mix = |a: Color32, b: Color32, t: f32| a.lerp_to_gamma(b, t.clamp(0.0, 1.0));
+    // (A little above the middle: the value is written under the knob.)
+    let y = rect.center().y - 4.0;
+    let l = painter.text(egui::pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, left, font.clone(), mix(weak, strong, 1.0 - *value));
+    let r = painter.text(egui::pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, right, font, mix(weak, strong, *value));
+    let track = egui::Rect::from_min_max(egui::pos2(l.right() + 12.0, y - 3.0), egui::pos2((r.left() - 12.0).max(l.right() + 40.0), y + 3.0));
+    let before = *value;
+    if let Some(p) = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on() || response.clicked()) {
+        *value = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+    }
+    if response.double_clicked() {
+        *value = 0.5;
+    }
+    if response.hovered() {
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y - i.smooth_scroll_delta.x);
+        if wheel != 0.0 {
+            *value = (*value + wheel / 500.0).clamp(0.0, 1.0);
+        }
+    }
+    let accent = Color32::from_rgb(255, 230, 120);
+    painter.rect_filled(track, 3.0, Color32::from_gray(60));
+    let x = track.left() + track.width() * *value;
+    painter.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.max.y)), 3.0, accent.gamma_multiply(0.45));
+    // A tick at the middle.
+    painter.vline(track.center().x, track.y_range().expand(3.0), Stroke::new(1.0, Color32::from_gray(110)));
+    painter.circle(egui::pos2(x, track.center().y), 7.0, accent, Stroke::new(1.0, Color32::BLACK));
+    painter.text(egui::pos2(x, track.bottom() + 6.0), Align2::CENTER_TOP, format!("{:.0} %", *value * 100.0), egui::FontId::proportional(10.0), weak);
+    response.on_hover_text("Slide between the two scans: left shows the first alone, right the second alone · wheel: slide · double-click: half and half · T: one end or the other");
+    *value != before
 }
 
 #[cfg(test)]

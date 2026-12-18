@@ -14,7 +14,7 @@ use mm_volume::load::{volume_count, LoadedVolume};
 use mm_volume::model::{Catalog, Kind, Volume, Voxels};
 use mm_volume::slice::Plane;
 use polymix_workspace::file_dialog;
-use polymix_workspace::jobs::{Job, ProgressFn};
+use polymix_workspace::jobs::{with_progress, Job, ProgressFn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,45 +27,6 @@ const WARN: egui::Color32 = egui::Color32::from_rgb(240, 170, 90);
 /// Whether image operations apply to this volume (readable intensity images).
 pub fn applies_to(v: &Volume) -> bool {
     matches!(v.kind, Kind::Image | Kind::Derived | Kind::TimeSeries | Kind::Cine | Kind::Localizer) && !matches!(v.voxels, Voxels::Unsupported(_))
-}
-
-/// Run `f` (which reports progress from any thread) on its own thread, forwarding its
-/// progress to `progress` as `lo + span · fraction` and cancelling when `progress` says so.
-/// `f`'s parallel loops run in a job pool, out of the way of the UI thread's (rayon's global
-/// pool), and this thread goes on as soon as `f` ends, not at its next 50 ms look.
-fn with_progress<T: Send>(progress: ProgressFn, lo: f32, span: f32, f: impl FnOnce(&(dyn Fn(f32) -> bool + Sync)) -> T + Send) -> T {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    /// Marks the work done and wakes the thread waiting for it, also when the work panics.
-    struct Done<'a>(&'a AtomicBool, std::thread::Thread);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-            self.1.unpark();
-        }
-    }
-    let frac = AtomicU32::new(0f32.to_bits());
-    let stop = AtomicBool::new(false);
-    let done = AtomicBool::new(false);
-    let waiting = std::thread::current();
-    std::thread::scope(|s| {
-        let worker = s.spawn(|| {
-            let _done = Done(&done, waiting);
-            polymix_workspace::in_job_pool(|| {
-                f(&|x: f32| {
-                    frac.store(x.to_bits(), Ordering::Relaxed);
-                    !stop.load(Ordering::Relaxed)
-                })
-            })
-        });
-        // (A wake-up without the work done, early or stray, only reports progress once more.)
-        while !done.load(Ordering::Acquire) && !worker.is_finished() {
-            std::thread::park_timeout(std::time::Duration::from_millis(50));
-            if !progress(lo + span * f32::from_bits(frac.load(Ordering::Relaxed))) {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
-        worker.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
-    })
 }
 
 /// A file name for a derived image: the source's name made safe, with a suffix, not taken yet.

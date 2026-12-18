@@ -9,7 +9,7 @@
 //! and `geometry.world(cursor)` gives its position in the patient.
 
 use crate::histogram;
-use crate::layers::{ColourMap, Compare, Fusion, Slab, SlabMode};
+use crate::layers::{ColourMap, Compare, Fusion, Placed, Slab, SlabMode};
 use crate::nav::{drag_window, Nav};
 use crate::oblique::{direction_letter, rotated, standard_frame, Frame, ObliqueGrid};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
@@ -326,7 +326,12 @@ impl Palette<'_> {
     fn colour(&self, p: usize, x: usize, v: f32) -> Color32 {
         let a = self.lut[self.level.grey(v) as usize];
         let Some(f) = &self.second else { return a };
-        let b = f.lut[f.level.grey(f.values[p]) as usize];
+        // Where the second image has nothing (outside a placed image), the first alone.
+        let second = f.values[p];
+        if second.is_nan() {
+            return a;
+        }
+        let b = f.lut[f.level.grey(second) as usize];
         match f.compare {
             Compare::Blend => a.lerp_to_gamma(b, f.opacity),
             Compare::Wipe => {
@@ -534,6 +539,32 @@ impl Grid {
         out
     }
 
+    /// A placed second image's values at the pixels of slice `s` (a slab of `half` slices on
+    /// each side combined as `mode`), row by row from the top left as `extract_slab` gives the
+    /// first image's: trilinear (`smooth`) or nearest, NaN where the second image has nothing.
+    fn sample_placed(&self, dims: [usize; 3], s: usize, half: usize, mode: SlabMode, p: &Placed, smooth: bool) -> Vec<f32> {
+        let [w, h] = self.size;
+        let n = dims[self.axes.slice];
+        let (from, to) = if half == 0 || mode == SlabMode::Off { (s, s) } else { (s.saturating_sub(half), (s + half).min(n - 1)) };
+        let m = p.to_voxel;
+        let along = |a: usize| {
+            let mut v = DVec3::ZERO;
+            v[a] = 1.0;
+            m.transform_vector3(v)
+        };
+        let (ea, ed, es, origin) = (along(self.axes.across), along(self.axes.down), along(self.axes.slice), m.transform_point3(DVec3::ZERO));
+        let mut out = vec![0.0f32; w * h];
+        for_rows(&mut out, w, 8 * (to - from + 1), |y, row| {
+            let d = if self.axes.flip_down { h - 1 - y } else { y } as f64;
+            for (x, o) in row.iter_mut().enumerate() {
+                let a = if self.axes.flip_across { w - 1 - x } else { x } as f64;
+                let at = origin + ea * a + ed * d;
+                *o = crate::oblique::combine((from..=to).map(|k| crate::oblique::placed_value(&p.volume, at + es * k as f64, smooth)), mode);
+            }
+        });
+        out
+    }
+
     /// Re-read pixels `x` × `y` of slice `s` into `out` (the whole slice, as `extract` makes
     /// it), leaving the other pixels as they are.
     fn extract_in<T: Copy>(&self, values: &[T], dims: [usize; 3], s: usize, out: &mut [T], x: Range<usize>, y: Range<usize>) {
@@ -636,8 +667,9 @@ pub struct SliceView {
     /// Slice values for (volume, slice, slab).
     values_of: Option<SliceKey>,
     values: Vec<f32>,
-    /// The second image's slice values, for (its values, slice, slab).
-    fusion_of: Option<(usize, At, usize, SlabMode, bool)>,
+    /// The second image's slice values, for (its values or placed volume, how it is placed,
+    /// slice, slab, interpolated).
+    fusion_of: Option<(VolumeId, [u64; 16], At, usize, SlabMode, bool)>,
     fusion_values: Vec<f32>,
     /// Slice labels for (volume, slice, version).
     labels_of: Option<(VolumeId, At, u64)>,
@@ -795,11 +827,20 @@ impl SliceView {
             self.values = take(&vol.values);
             self.values_of = Some((volume, at, half, mode, interpolated));
         }
-        let fusion = state.fusion.as_ref().filter(|f| f.values.len() == vol.values.len());
+        let fusion = state.fusion.as_ref().filter(|f| f.placed.is_some() || f.on_grid_of(vol));
         if let Some(f) = fusion {
-            let key = (f.values.as_ptr() as usize, at, half, mode, interpolated);
+            // A placed image is sampled at the pixels (interpolated when smooth, on the grid
+            // too); one on this grid is read as this image is.
+            let key = match &f.placed {
+                Some(p) => (volume_id(&p.volume), p.to_voxel.to_cols_array().map(f64::to_bits), at, half, mode, smooth),
+                None => ((f.values.as_ptr() as usize, f.values.len(), vol.dims), [0; 16], at, half, mode, interpolated),
+            };
             if self.fusion_of != Some(key) {
-                self.fusion_values = take(&f.values);
+                self.fusion_values = match (&f.placed, &map.oblique) {
+                    (Some(p), Some(g)) => g.sample_placed(&p.volume, p.to_voxel, smooth, half_mm, mode),
+                    (Some(p), None) => grid.sample_placed(vol.dims, slice, half, mode, p, smooth),
+                    (None, _) => take(&f.values),
+                };
                 self.fusion_of = Some(key);
             }
         }
@@ -1101,6 +1142,54 @@ mod tests {
     }
 
     #[test]
+    fn a_placed_image_is_sampled_where_the_pixels_lie() {
+        for v in layouts() {
+            let second = std::sync::Arc::new(LoadedVolume::from_values("second", v.dims, v.values.iter().map(|x| x * 0.5 + 3.0).collect(), v.geometry.clone()));
+            for plane in Plane::ALL {
+                let g = Grid::new(&v, plane);
+                for s in [0, v.dims[g.axes.slice] / 2] {
+                    // Placed where it is (the same grid): the values as read on the grid, every
+                    // slab mode alike.
+                    let same = Placed { volume: second.clone(), to_voxel: glam::DMat4::IDENTITY };
+                    for smooth in [false, true] {
+                        assert_eq!(g.sample_placed(v.dims, s, 0, SlabMode::Off, &same, smooth), g.extract(&second.values, v.dims, s), "{plane:?} {s}");
+                    }
+                    for mode in [SlabMode::Max, SlabMode::Min] {
+                        assert_eq!(g.sample_placed(v.dims, s, 1, mode, &same, true), g.extract_slab(&second.values, v.dims, s, 1, mode), "{plane:?} {s} {mode:?}");
+                    }
+                    // Moved a voxel along i: a voxel on in i, and nothing past its edge.
+                    let shifted = Placed { volume: second.clone(), to_voxel: glam::DMat4::from_translation(DVec3::X) };
+                    let got = g.sample_placed(v.dims, s, 0, SlabMode::Off, &shifted, true);
+                    let mut index = vec![0usize; v.values.len()];
+                    let n = v.dims[0];
+                    for (k, x) in index.iter_mut().enumerate() {
+                        *x = k;
+                    }
+                    let at = g.extract(&index.iter().map(|&k| k as f32).collect::<Vec<_>>(), v.dims, s);
+                    for (p, &k) in got.iter().zip(&at) {
+                        let k = k as usize;
+                        if k % n + 1 < n {
+                            assert_eq!(*p, second.values[k + 1], "{plane:?} {s}");
+                        } else {
+                            assert!(p.is_nan(), "past the edge: {p}");
+                        }
+                    }
+                }
+            }
+        }
+        // Where the second image has nothing, the first shows alone; elsewhere the blend.
+        let v = &layouts()[0];
+        let second = std::sync::Arc::new(LoadedVolume::from_values("second", v.dims, vec![1000.0; v.values.len()], v.geometry.clone()));
+        let f = Fusion { opacity: 0.5, window: (500.0, 1000.0), ..Fusion::placed("second", second, glam::DMat4::IDENTITY, ColourMap::Grey) };
+        let values = [f32::NAN, 1000.0];
+        let palette = Palette { level: Level::new((0.0, 2.0), false), lut: ColourMap::Grey.lut(), second: Some(Second { values: &values, level: Level::new(f.window, false), lut: f.colour_map.lut(), compare: f.compare, opacity: f.opacity, divider: 0, showing: false }) };
+        let mut out = [Color32::TRANSPARENT; 2];
+        palette.row(0, &[-5.0, -5.0], &mut out);
+        assert_eq!(out[0], Color32::BLACK);
+        assert_eq!(out[1], Color32::BLACK.lerp_to_gamma(Color32::WHITE, 0.5));
+    }
+
+    #[test]
     fn edge_letters_match_the_image() {
         // Radiological convention: patient right on the left of axial and coronal views,
         // anterior on the left of sagittal ones, anterior or superior up.
@@ -1369,6 +1458,9 @@ mod tests {
                     .enumerate()
                     .map(|(p, (&x, &y))| {
                         let (a, b) = (lut[grey(x) as usize], flut[fgrey(y) as usize]);
+                        if y.is_nan() {
+                            return a;
+                        }
                         match f.compare {
                             Compare::Blend => a.lerp_to_gamma(b, f.opacity.clamp(0.0, 1.0)),
                             Compare::Wipe => {

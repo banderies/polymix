@@ -1027,6 +1027,10 @@ pub enum Outcome {
     CompareFile(Box<crate::compare::TestFile>),
     /// The centerline's segment compared with another lumen (and the file read for it, kept).
     Compared { result: Box<crate::compare::CompareResult>, file: Option<Box<crate::compare::TestFile>> },
+    /// The two scans' segments registered: scan 2's new placement on scan 1.
+    Registered(Box<mm_image::SegmentRegistration>),
+    /// How far apart the two scans' segment surfaces lie with scan 2 placed by `pose`.
+    Fitted { fit: mm_image::SurfaceFit, pose: glam::DMat4 },
 }
 
 /// One whole-volume operation on segment `label` (its voxels in `segment`).

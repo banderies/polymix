@@ -1,0 +1,1412 @@
+//! Two scans in Segmentation: a second scan (e.g. a cone-beam CT beside a T1 post-contrast MRI)
+//! opened beside the first, each with its own segmentation, views and centerline. One is in the
+//! views and edited at a time; the other is shown over it where the placement puts it, and a
+//! fader under the views slides from one scan to the other.
+//!
+//! The placement is scan 2's world → scan 1's (RAS mm). It is set by hand (turns and shifts in
+//! the panel, or the Move tool's drags in the slice views) and by registering the scans'
+//! segments to each other ([`mm_image::register_segments`]): scans of different modalities
+//! look too different to register by their values, but the lumen segmented in each is the
+//! same shape. Save writes it as an ITK transform (fixed: scan 1), as Volume → Register does.
+
+use crate::effects::{Histogram, Outcome, Settings};
+use crate::segmentation::{Masking, Segmentation};
+use crate::{compare, vessels, Loading, OverlayKey, Running, SegmentationWorkspace, Source, PLANES};
+use egui::{Color32, RichText};
+use glam::{DMat3, DMat4, DVec3};
+use mm_image::{Motion, ScanSegment, SegmentParams, SegmentRegistration, SurfaceFit};
+use mm_segment::Mask;
+use mm_volume::load::LoadedVolume;
+use mm_volume::model::Volume;
+use polymix_imaging::{ColourMap, Compare, Fusion, SliceView, ViewState, VolumeView3d};
+use polymix_workspace::file_dialog;
+use polymix_workspace::jobs::{with_progress, Job};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const SAVE_TFM: &str = "segmentation.scans.save";
+const LOAD_TFM: &str = "segmentation.scans.load";
+/// Placements kept for Undo.
+const HISTORY: usize = 100;
+/// Height of the fader under the views.
+pub(crate) const FADER_HEIGHT: f32 = 38.0;
+
+/// What a scan has of its own: swapped with the workspace's fields when the other scan is
+/// brought into the views ([`SegmentationWorkspace::switch_scan`]).
+pub(crate) struct Scan {
+    pub source: Option<Source>,
+    pub volume: Option<Arc<LoadedVolume>>,
+    pub error: Option<String>,
+    pub state: Option<ViewState>,
+    pub views: [SliceView; 3],
+    pub view3d: VolumeView3d,
+    pub seg: Option<Segmentation>,
+    pub hist: Option<Histogram>,
+    pub settings: Option<Settings>,
+    pub masking: Masking,
+    pub overlay: (Option<OverlayKey>, u64),
+    pub stats: Option<(u64, Vec<(u8, mm_segment::SegmentStats)>)>,
+    pub vessels: vessels::Vessels,
+    pub compare: compare::Compare,
+    pub measure: polymix_imaging::Measurements,
+    pub overlay_choices: Vec<(Volume, String)>,
+}
+
+impl Scan {
+    fn empty() -> Self {
+        Self {
+            source: None,
+            volume: None,
+            error: None,
+            state: None,
+            views: PLANES.map(SliceView::new),
+            view3d: VolumeView3d::new(),
+            seg: None,
+            hist: None,
+            settings: None,
+            masking: Masking::default(),
+            overlay: (None, 0),
+            stats: None,
+            vessels: vessels::Vessels::default(),
+            compare: compare::Compare::default(),
+            measure: polymix_imaging::Measurements::default(),
+            overlay_choices: Vec::new(),
+        }
+    }
+
+    /// A scan just read, with an empty segmentation.
+    fn loaded(vol: LoadedVolume, source: Source) -> Self {
+        let hist = Histogram::of(&vol, 256);
+        Self {
+            source: Some(source),
+            seg: Some(Segmentation::new(vol.dims)),
+            settings: Some(Settings::for_volume(&vol, &hist)),
+            hist: Some(hist),
+            state: Some(ViewState::new(&vol)),
+            volume: Some(Arc::new(vol)),
+            ..Self::empty()
+        }
+    }
+
+    fn label(&self) -> String {
+        self.source.as_ref().map_or_else(|| "the other scan".into(), |s| s.label.clone())
+    }
+}
+
+/// Which of a scan's segments its registration uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Pick {
+    /// Every visible segment together.
+    #[default]
+    Visible,
+    Label(u8),
+}
+
+impl Pick {
+    pub fn key(self) -> String {
+        match self {
+            Pick::Visible => "visible".into(),
+            Pick::Label(l) => l.to_string(),
+        }
+    }
+
+    /// The voxels it takes from `seg`.
+    fn mask(self, seg: &Segmentation) -> Mask {
+        let mut take = [false; 256];
+        match self {
+            Pick::Visible => seg.segments.iter().filter(|s| s.visible).for_each(|s| take[s.label as usize] = true),
+            Pick::Label(l) => take[l as usize] = true,
+        }
+        Mask { dims: seg.dims, data: seg.labels.par_iter().map(|&l| take[l as usize] as u8).collect() }
+    }
+
+    fn label(self, seg: Option<&Segmentation>) -> String {
+        match self {
+            Pick::Visible => "Visible segments".into(),
+            Pick::Label(l) => seg.and_then(|s| s.index_of(l).map(|k| s.segments[k].name.clone())).unwrap_or_else(|| format!("label {l} (gone)")),
+        }
+    }
+}
+
+/// How the other scan is shown over the one in the views (kept while the overlay is rebuilt
+/// each frame), in terms of the scans: `fade` 0 is scan 1 alone, 1 scan 2 alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub fade: f32,
+    pub compare: Compare,
+    pub wipe: f32,
+    /// Toggle: scan 2 is the one shown.
+    pub showing_second: bool,
+    pub colour_map: ColourMap,
+}
+
+/// The second scan, where it lies on the first, and how the two are shown.
+pub(crate) struct Scans {
+    /// The scan not in the views (scan 2 while scan 1 is edited, and the other way round).
+    pub other: Option<Box<Scan>>,
+    /// Scan 2 is the one in the views.
+    pub editing_second: bool,
+    /// Scan 2 being read.
+    pub loading: Option<(Loading, Source)>,
+    /// Scan 2's world → scan 1's (RAS mm).
+    pub pose: DMat4,
+    pub undo: Vec<DMat4>,
+    pub redo: Vec<DMat4>,
+    /// A drag or a field of the panel is changing the placement (one undo step for it).
+    pub adjusting: bool,
+    /// The other scan is shown over this one.
+    pub show: bool,
+    pub look: Look,
+    /// The slice views' left button moves the other scan (⇧: turns it about the crosshair).
+    pub move_tool: bool,
+    /// The Move tool's drag: the view and where the pointer was (world mm of the scan in the
+    /// views).
+    pub drag: Option<(usize, DVec3)>,
+    pub motion: Motion,
+    /// Translations tried first: ± this many mm (0: refine from the placement as it is).
+    pub search_mm: f64,
+    /// The segments each scan registers with (scan 1, scan 2).
+    pub pick: [Pick; 2],
+    /// The last registration's surface fits (before, after) and the placement measured at.
+    pub fit: Option<(Option<SurfaceFit>, SurfaceFit, DMat4)>,
+    /// Images that can be opened as scan 2 (asked of the Volume workspace as the menu opens):
+    /// the volume, its label, where images made from it are saved, and whether it is scan 1's
+    /// patient's.
+    pub choices: Vec<(Volume, String, Option<PathBuf>, bool)>,
+    pub wants_choices: bool,
+    pub menu_open: bool,
+    /// Close was clicked once with scan 2's segments edited (a second click closes).
+    pub close_armed: bool,
+}
+
+impl Default for Scans {
+    fn default() -> Self {
+        Self {
+            other: None,
+            editing_second: false,
+            loading: None,
+            pose: DMat4::IDENTITY,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            adjusting: false,
+            show: true,
+            look: Look { fade: 0.5, compare: Compare::Blend, wipe: 0.5, showing_second: true, colour_map: ColourMap::Grey },
+            move_tool: false,
+            drag: None,
+            motion: Motion::Rigid,
+            search_mm: 0.0,
+            pick: [Pick::Visible; 2],
+            fit: None,
+            choices: Vec::new(),
+            wants_choices: false,
+            menu_open: false,
+            close_armed: false,
+        }
+    }
+}
+
+impl Scans {
+    /// Change the placement (one undo step).
+    pub fn set_pose(&mut self, pose: DMat4) {
+        if pose == self.pose || !pose.is_finite() || DMat3::from_mat4(pose).determinant().abs() < 1e-9 {
+            return;
+        }
+        self.undo.push(self.pose);
+        if self.undo.len() > HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.pose = pose;
+    }
+
+    /// Change the placement as part of a gesture: the first change of it makes the undo step.
+    fn adjust(&mut self, pose: DMat4) {
+        if !pose.is_finite() || DMat3::from_mat4(pose).determinant().abs() < 1e-9 {
+            return;
+        }
+        if !self.adjusting {
+            self.undo.push(self.pose);
+            if self.undo.len() > HISTORY {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.adjusting = true;
+        }
+        self.pose = pose;
+    }
+
+    pub fn undo_pose(&mut self) -> bool {
+        let Some(p) = self.undo.pop() else { return false };
+        self.redo.push(std::mem::replace(&mut self.pose, p));
+        true
+    }
+
+    pub fn redo_pose(&mut self) -> bool {
+        let Some(p) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::replace(&mut self.pose, p));
+        true
+    }
+
+    /// The scan in the views' world → the other's.
+    pub fn to_other_world(&self) -> DMat4 {
+        if self.editing_second {
+            self.pose
+        } else {
+            self.pose.inverse()
+        }
+    }
+
+    /// The other scan's volume, when it is loaded.
+    pub fn other_volume(&self) -> Option<&Arc<LoadedVolume>> {
+        self.other.as_ref()?.volume.as_ref()
+    }
+
+    /// Whether `f` is the other scan shown over this one.
+    pub fn is_ours(&self, f: &Fusion) -> bool {
+        match (self.other_volume(), &f.placed) {
+            (Some(v), Some(p)) => Arc::ptr_eq(v, &p.volume),
+            _ => false,
+        }
+    }
+}
+
+/// The voxel at the centre of `vol`'s grid, in its world (mm).
+fn centre_of(vol: &LoadedVolume) -> DVec3 {
+    vol.geometry.world(DVec3::from_array(vol.dims.map(|n| (n as f64 - 1.0) * 0.5)))
+}
+
+/// Whether world point `p` lies in `vol`'s grid.
+fn inside(vol: &LoadedVolume, p: DVec3) -> bool {
+    let v = vol.geometry.matrix().inverse().transform_point3(p);
+    (0..3).all(|a| v[a] >= -0.5 && v[a] <= vol.dims[a] as f64 - 0.5)
+}
+
+/// The placement as the panel shows it: turns about R, A, S (degrees), shifts (mm) of scan 2's
+/// centre, scales (%) and shears, about scan 2's centre `c`.
+pub(crate) fn pose_params(pose: DMat4, c: DVec3) -> [f64; 12] {
+    let mut x = mm_image::params_of_affine(pose, c);
+    for a in &mut x[..3] {
+        *a = a.to_degrees();
+    }
+    for s in &mut x[6..9] {
+        *s = (s.exp() - 1.0) * 100.0;
+    }
+    x
+}
+
+pub(crate) fn pose_of_params(p: &[f64; 12], c: DVec3) -> DMat4 {
+    let mut x = *p;
+    for a in &mut x[..3] {
+        *a = a.to_radians();
+    }
+    for s in &mut x[6..9] {
+        *s = (1.0 + *s / 100.0).max(0.01).ln();
+    }
+    mm_image::affine_from_params(&x, c)
+}
+
+impl SegmentationWorkspace {
+    /// Scan 1 and scan 2 (whichever is in the views), when both are loaded.
+    pub(crate) fn scan_pair(&self) -> Option<(&Arc<LoadedVolume>, &Arc<LoadedVolume>)> {
+        let (this, other) = (self.volume.as_ref()?, self.scans.other_volume()?);
+        Some(if self.scans.editing_second { (other, this) } else { (this, other) })
+    }
+
+    /// Scan 1's and scan 2's segmentations.
+    pub(crate) fn seg_pair(&self) -> (Option<&Segmentation>, Option<&Segmentation>) {
+        let (this, other) = (self.seg.as_ref(), self.scans.other.as_ref().and_then(|o| o.seg.as_ref()));
+        if self.scans.editing_second {
+            (other, this)
+        } else {
+            (this, other)
+        }
+    }
+
+    /// The two scans' labels (scan 1, scan 2).
+    pub(crate) fn scan_labels(&self) -> (String, String) {
+        let this = self.source.as_ref().map_or_else(String::new, |s| s.label.clone());
+        let other = self.scans.other.as_ref().map(|o| o.label()).or_else(|| self.scans.loading.as_ref().map(|(_, s)| s.label.clone())).unwrap_or_default();
+        if self.scans.editing_second {
+            (other, this)
+        } else {
+            (this, other)
+        }
+    }
+
+    /// Open `v` as scan 2 (read in the background), replacing the one open. Scan 1 is brought
+    /// into the views first.
+    pub(crate) fn open_second(&mut self, v: &Volume, label: &str, save_dir: Option<PathBuf>, ctx: &egui::Context) -> Result<String, String> {
+        if self.volume.is_none() {
+            return Err("Open the first scan first (select it in the Volume tab)".into());
+        }
+        if self.scans.editing_second {
+            self.switch_scan()?;
+        }
+        if self.source.as_ref().is_some_and(|s| s.is(v)) {
+            return Err("That is the scan in the views already: choose another".into());
+        }
+        let source = Source::new(v, label, save_dir);
+        self.scans.loading = Some((Loading::start(v, false, ctx), source));
+        self.scans.close_armed = false;
+        Ok(format!("Opening {label} as scan 2"))
+    }
+
+    /// Scan 2 read: kept beside scan 1, placed as it was (the same grid again) or where its
+    /// scanner put it, or centre on centre when the two do not overlap there.
+    pub(crate) fn finish_second(&mut self, result: anyhow::Result<LoadedVolume>, source: Source) {
+        let vol = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg != "cancelled" {
+                    self.say(format!("Scan 2: {msg}"), true);
+                }
+                return;
+            }
+        };
+        let Some(first) = self.volume.clone() else { return };
+        let same_grid = self.scans.other_volume().is_some_and(|o| crate::same_grid(&o.geometry, Some(&vol.geometry)));
+        self.drop_ours();
+        let scan = Scan::loaded(vol, source);
+        let second = scan.volume.clone().expect("loaded");
+        let name = scan.label();
+        self.scans.other = Some(Box::new(scan));
+        self.scans.fit = None;
+        self.scans.pick[1] = Pick::Visible;
+        self.scans.show = true;
+        let note = if same_grid {
+            " (on the same grid as before: placed as before)".to_string()
+        } else {
+            self.scans.undo.clear();
+            self.scans.redo.clear();
+            self.scans.pose = DMat4::IDENTITY;
+            if inside(&first, centre_of(&second)) || inside(&second, centre_of(&first)) {
+                " where its scanner put it".into()
+            } else {
+                // Scanners place a patient each in their own way: start centre on centre.
+                self.scans.pose = DMat4::from_translation(centre_of(&first) - centre_of(&second));
+                " centre on centre (the scanners' spaces do not overlap): segment both, then Register".into()
+            }
+        };
+        self.say(format!("Opened {name} as scan 2,{note}"), false);
+    }
+
+    /// Bring the other scan into the views (its segmentation, centerline and views come with
+    /// it); the crosshair stays on the same anatomy, as the placement has it.
+    pub(crate) fn switch_scan(&mut self) -> Result<String, String> {
+        if let Some(r) = &self.running {
+            return Err(format!("{} is running: wait for it, or cancel it", r.what));
+        }
+        if self.loading.is_some() {
+            return Err("Wait for the scan to load".into());
+        }
+        let Some(mut other) = self.scans.other.take() else { return Err("There is no second scan: open one under Two scans".into()) };
+        let to_other = self.scans.to_other_world();
+        let at = match (&self.volume, &self.state) {
+            (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),
+            _ => None,
+        };
+        self.drop_ours();
+        let pending = self.pending.take();
+        self.exchange(&mut other);
+        self.pending = pending;
+        self.scans.other = Some(other);
+        self.scans.editing_second = !self.scans.editing_second;
+        self.scans.drag = None;
+        // What belonged to the scan in the views before.
+        self.hover = None;
+        self.stroke = None;
+        self.last_dab = None;
+        self.preview = None;
+        self.sketch = None;
+        self.traced = None;
+        self.markers.clear();
+        self.seeded = None;
+        self.local = None;
+        self.grow = None;
+        self.part = None;
+        self.renaming = None;
+        self.stroke_3d = false;
+        self.scissors_3d = None;
+        self.fusion_job = None;
+        self.wants_choices = true;
+        if let (Some(v), Some(s), Some(p)) = (&self.volume, &mut self.state, at) {
+            let ijk = v.geometry.matrix().inverse().transform_point3(p);
+            if (0..3).all(|a| ijk[a] >= -0.5 && ijk[a] <= v.dims[a] as f64 - 0.5) {
+                s.cursor = DVec3::from_array([0, 1, 2].map(|a| ijk[a].clamp(0.0, v.dims[a] as f64 - 1.0)));
+            }
+        }
+        let n = if self.scans.editing_second { 2 } else { 1 };
+        Ok(format!("Scan {n} ({}) is in the views", self.source.as_ref().map_or("", |s| s.label.as_str())))
+    }
+
+    /// Swap the scan in the views with `s`.
+    fn exchange(&mut self, s: &mut Scan) {
+        use std::mem::swap;
+        swap(&mut self.source, &mut s.source);
+        swap(&mut self.volume, &mut s.volume);
+        swap(&mut self.error, &mut s.error);
+        swap(&mut self.state, &mut s.state);
+        swap(&mut self.views, &mut s.views);
+        swap(&mut self.view3d, &mut s.view3d);
+        swap(&mut self.seg, &mut s.seg);
+        swap(&mut self.hist, &mut s.hist);
+        swap(&mut self.settings, &mut s.settings);
+        swap(&mut self.masking, &mut s.masking);
+        swap(&mut self.overlay, &mut s.overlay);
+        swap(&mut self.stats, &mut s.stats);
+        swap(&mut self.vessels, &mut s.vessels);
+        swap(&mut self.compare, &mut s.compare);
+        swap(&mut self.measure, &mut s.measure);
+        swap(&mut self.overlay_choices, &mut s.overlay_choices);
+    }
+
+    /// Close scan 2 (scan 1 comes back into the views).
+    pub(crate) fn close_second(&mut self) -> Result<String, String> {
+        if self.scans.other.is_none() && self.scans.loading.is_none() {
+            return Err("There is no second scan".into());
+        }
+        if self.scans.editing_second {
+            self.switch_scan()?;
+        }
+        self.drop_ours();
+        self.scans.loading = None;
+        self.scans.other = None;
+        self.scans.fit = None;
+        self.scans.move_tool = false;
+        self.scans.close_armed = false;
+        Ok("Closed scan 2".into())
+    }
+
+    /// The other scan is to be shown: in place of the Overlay menu's image, if one is shown.
+    fn show_over_overlay(&mut self) {
+        let theirs = self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| !self.scans.is_ours(f));
+        if theirs {
+            self.state.as_mut().expect("checked").fusion = None;
+            self.fusion_job = None;
+        }
+    }
+
+    /// Stop showing the other scan over this one (it is shown again by the next frame's
+    /// [`Self::place_other`] while `show` holds).
+    fn drop_ours(&mut self) {
+        let ours = self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| self.scans.is_ours(f));
+        if ours {
+            self.state.as_mut().expect("checked").fusion = None;
+        }
+    }
+
+    /// Show the other scan over the one in the views, where the placement puts it (each frame,
+    /// before the toolbar and the views); not while the Overlay menu's image is shown.
+    pub(crate) fn place_other(&mut self) {
+        let sc = &self.scans;
+        let (Some(other), Some(vol), Some(state)) = (sc.other.as_ref(), &self.volume, self.state.as_mut()) else { return };
+        let (Some(ov), Some(os)) = (&other.volume, &other.state) else { return };
+        let ours = state.fusion.as_ref().map(|f| sc.is_ours(f));
+        if !sc.show {
+            if ours == Some(true) {
+                state.fusion = None;
+            }
+            return;
+        }
+        if ours == Some(false) {
+            return;
+        }
+        let to_voxel = ov.geometry.matrix().inverse() * sc.to_other_world() * vol.geometry.matrix();
+        let l = sc.look;
+        let f = Fusion {
+            opacity: if sc.editing_second { 1.0 - l.fade } else { l.fade },
+            compare: l.compare,
+            wipe: l.wipe,
+            showing: l.showing_second != sc.editing_second,
+            window: os.window,
+            ..Fusion::placed(other.label(), ov.clone(), to_voxel, l.colour_map)
+        };
+        if state.fusion.as_ref() != Some(&f) {
+            state.fusion = Some(f);
+        }
+    }
+
+    /// Keep what the overlay's controls (and T) changed (after the toolbar and the keys): the
+    /// fade, how the scans are compared, and the other scan's window. Closing it, or showing
+    /// the Overlay menu's image instead, hides the other scan.
+    pub(crate) fn read_back(&mut self) {
+        let Some(other) = self.scans.other.as_mut() else { return };
+        if other.volume.is_none() || !self.scans.show {
+            return;
+        }
+        let f = self.state.as_ref().and_then(|s| s.fusion.as_ref());
+        let Some(f) = f.filter(|f| matches!((&other.volume, &f.placed), (Some(v), Some(p)) if Arc::ptr_eq(v, &p.volume))) else {
+            if self.state.is_some() {
+                self.scans.show = false;
+            }
+            return;
+        };
+        let second = self.scans.editing_second;
+        let l = &mut self.scans.look;
+        l.fade = if second { 1.0 - f.opacity } else { f.opacity };
+        l.compare = f.compare;
+        l.wipe = f.wipe;
+        l.showing_second = f.showing != second;
+        l.colour_map = f.colour_map;
+        if let Some(s) = &mut other.state {
+            s.window = f.window;
+        }
+    }
+
+    /// The fader under the views, in `rect` (while the other scan is blended over this one):
+    /// sliding it fades from scan 1 to scan 2.
+    pub(crate) fn fader(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let (first, second) = self.scan_labels();
+        let mut fade = self.scans.look.fade;
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(22, 22, 26));
+        let changed = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| polymix_imaging::layers::fader(ui, rect, &mut fade, &format!("1 · {first}"), &format!("2 · {second}"))).inner;
+        if changed {
+            self.scans.look.fade = fade;
+            let opacity = if self.scans.editing_second { 1.0 - fade } else { fade };
+            if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
+                f.opacity = opacity;
+            }
+        }
+    }
+
+    /// Whether the fader is shown: the other scan blended over this one.
+    pub(crate) fn fader_shown(&self) -> bool {
+        self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| f.compare == Compare::Blend && self.scans.is_ours(f))
+    }
+
+    /// The Move tool's drags in the slice views: a left drag moves the other scan over this
+    /// one; ⇧ + drag turns it about the crosshair, around the view's normal.
+    pub(crate) fn move_input(&mut self, vol: &LoadedVolume, responses: &[(mm_volume::slice::Plane, polymix_imaging::SliceResponse)], shift: bool) {
+        let dragging = responses.iter().enumerate().find_map(|(k, (_, r))| r.left_drag_voxel.map(|v| (k, v, r.map)));
+        let Some((k, v, map)) = dragging else {
+            self.scans.drag = None;
+            self.scans.adjusting = false;
+            return;
+        };
+        let g = &vol.geometry;
+        let at = g.world(v);
+        let Some((view, from)) = self.scans.drag.filter(|d| d.0 == k) else {
+            self.scans.drag = Some((k, at));
+            return;
+        };
+        let _ = view;
+        // The motion in this scan's world.
+        let step = if shift {
+            let centre = self.state.as_ref().map_or(at, |s| g.world(s.cursor));
+            let normal = match &map.oblique {
+                Some(o) => o.frame[2],
+                None => {
+                    let mut e = DVec3::ZERO;
+                    e[map.axes.slice] = 1.0;
+                    g.matrix().transform_vector3(e).normalize_or_zero()
+                }
+            };
+            let Some(turn) = turn_step(centre, normal, from, at) else {
+                self.scans.drag = Some((k, at));
+                return;
+            };
+            turn
+        } else {
+            DMat4::from_translation(at - from)
+        };
+        self.scans.drag = Some((k, at));
+        let pose = moved(self.scans.pose, step, self.scans.editing_second);
+        self.scans.adjust(pose);
+    }
+
+    /// Register the scans' segments (scan 2 onto scan 1, from the placement as it is), or only
+    /// measure how far apart their surfaces lie (`measure`), in the background.
+    pub(crate) fn start_registration(&mut self, measure: bool, ctx: &egui::Context) -> Result<String, String> {
+        if let Some(r) = &self.running {
+            return Err(format!("{} is running: wait for it", r.what));
+        }
+        let Some((v1, v2)) = self.scan_pair().map(|(a, b)| (a.clone(), b.clone())) else { return Err("Open a second scan first".into()) };
+        let (s1, s2) = self.seg_pair();
+        let masks = [(s1, self.scans.pick[0]), (s2, self.scans.pick[1])].map(|(s, p)| s.map(|s| p.mask(s)));
+        let [Some(m1), Some(m2)] = masks else { return Err("Both scans need a segmentation".into()) };
+        for (n, m) in [(1, &m1), (2, &m2)] {
+            if m.count() == 0 {
+                let which = self.scans.pick[n - 1].label(if n == 1 { s1 } else { s2 });
+                return Err(format!("Scan {n}'s {} has no voxels: segment the same structure (e.g. the lumen) in both scans first", which.to_lowercase()));
+            }
+        }
+        let (pose, params) = (self.scans.pose, SegmentParams { motion: self.scans.motion, search_mm: self.scans.search_mm.max(0.0), ..Default::default() });
+        let what = if measure { "Measuring the fit" } else { "Registering the scans" };
+        let job = Job::spawn(what, ctx.clone(), move |progress| {
+            with_progress(progress, 0.0, 1.0, |p| {
+                let (a, b) = (ScanSegment { mask: &m1, geometry: &v1.geometry }, ScanSegment { mask: &m2, geometry: &v2.geometry });
+                if measure {
+                    mm_image::surface_fit(a, b, pose, p).map(|fit| Outcome::Fitted { fit, pose })
+                } else {
+                    mm_image::register_segments(a, b, pose, &params, p).map(|r| Outcome::Registered(Box::new(r)))
+                }
+            })
+        });
+        self.running = Some(Running { what: what.into(), job, bypass: false });
+        Ok(format!("{what}…"))
+    }
+
+    /// A registration's result: the new placement (one undo step).
+    pub(crate) fn registered(&mut self, r: SegmentRegistration) -> String {
+        self.scans.set_pose(r.pose);
+        let msg = format!("Registered: the surfaces lie {} → {} apart (median), {:.0} % within 1 mm", mm(r.before.median_mm), mm(r.after.median_mm), r.after.within_1mm * 100.0);
+        self.scans.fit = Some((Some(r.before), r.after, r.pose));
+        msg
+    }
+
+    pub(crate) fn fitted(&mut self, fit: SurfaceFit, pose: DMat4) -> String {
+        let msg = format!("The surfaces lie {} apart (median; mean {}), {:.0} % within 1 mm", mm(fit.median_mm), mm(fit.mean_mm), fit.within_1mm * 100.0);
+        self.scans.fit = Some((None, fit, pose));
+        msg
+    }
+
+    /// Write the placement as an ITK transform: scan 1 is the fixed image (the file maps scan
+    /// 1's world to scan 2's, as Volume → Register writes it).
+    pub(crate) fn save_transform(&mut self, path: &std::path::Path) -> Result<String, String> {
+        if self.scans.other.is_none() {
+            return Err("There is no second scan".into());
+        }
+        mm_image::write_itk_transform(path, &mm_image::Transform { matrix: self.scans.pose.inverse() }).map_err(|e| format!("Saving the transform: {e:#}"))?;
+        Ok(format!("Saved the placement as {}", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_string())))
+    }
+
+    /// Read an ITK transform made with scan 1 fixed (scan 2 registered to it) as the placement.
+    pub(crate) fn load_transform(&mut self, path: &std::path::Path) -> Result<String, String> {
+        if self.scans.other.is_none() {
+            return Err("Open the second scan first".into());
+        }
+        let t = mm_image::read_itk_transform(path).map_err(|e| format!("{e:#}"))?;
+        self.scans.set_pose(t.matrix.inverse());
+        Ok(format!("Placed scan 2 by {} (if it was made the other way round, scan 1 registered to scan 2, click Invert)", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_string())))
+    }
+
+    /// The answers of the transform file panels (every frame).
+    pub(crate) fn scans_dialog_answers(&mut self, ctx: &egui::Context) {
+        if let Some(p) = file_dialog::take(ctx, SAVE_TFM) {
+            let r = self.save_transform(&p);
+            self.say_result(r);
+        }
+        if let Some(p) = file_dialog::take(ctx, LOAD_TFM) {
+            let r = self.load_transform(&p);
+            self.say_result(r);
+        }
+    }
+
+    pub(crate) fn say_result(&mut self, r: Result<String, String>) {
+        match r {
+            Ok(m) => self.say(m, false),
+            Err(e) => self.say(e, true),
+        }
+    }
+
+    /// The panel's Two scans section.
+    pub(crate) fn scans_section(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let idle = self.running.is_none() && self.loading.is_none();
+        let (first, second) = self.scan_labels();
+        let open = self.scans.other.is_some();
+        let title = if open { "Two scans".to_string() } else { "Two scans (open a second)".to_string() };
+        let mut act: Option<Result<String, String>> = None;
+        egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.scans").default_open(open).show(ui, |ui| {
+            if !open && self.scans.loading.is_none() {
+                ui.weak("Open a second scan of the patient beside this one (e.g. a cone-beam CT beside an MRI): segment the same vessels in each, register the segments to place one on the other, then slide between them under the views.");
+            }
+            // Which scan is in the views.
+            ui.horizontal(|ui| {
+                let second_in = self.scans.editing_second;
+                for (n, label, here) in [(1, &first, !second_in), (2, &second, second_in)] {
+                    let text = RichText::new(format!("{n} · {}", if label.is_empty() { "—" } else { label.as_str() }));
+                    let r = ui.add_enabled(idle && open, egui::Button::selectable(here, text)).on_hover_text("Edit this scan: its segmentation, centerline and views; the other is shown over it");
+                    if r.clicked() && !here {
+                        act = Some(self.switch_scan());
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let was_open = std::mem::take(&mut self.scans.menu_open);
+                let mut pick = None;
+                let menu = ui.add_enabled_ui(idle, |ui| {
+                    ui.menu_button(if open { "Replace scan 2 ▾" } else { "Open scan 2 ▾" }, |ui| {
+                        if self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).is_some_and(|s| s.modified) {
+                            ui.colored_label(crate::WARN, "Scan 2's segments are not saved: replacing it discards them");
+                        }
+                        if self.scans.choices.is_empty() {
+                            ui.weak("No other image (add folders in the Volume tab)");
+                        }
+                        let mut header = None;
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (k, (_, label, _, same)) in self.scans.choices.iter().enumerate() {
+                                if header != Some(*same) {
+                                    ui.weak(if *same { "This patient" } else { "Other images" });
+                                    header = Some(*same);
+                                }
+                                if ui.button(label).clicked() {
+                                    pick = Some(k);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    })
+                });
+                if menu.inner.inner.is_some() {
+                    self.scans.menu_open = true;
+                    if !was_open {
+                        self.scans.wants_choices = true;
+                    }
+                }
+                if let Some((v, label, dir, _)) = pick.and_then(|k| self.scans.choices.get(k).cloned()) {
+                    act = Some(self.open_second(&v, &label, dir, &ctx));
+                }
+                if let Some((l, _)) = &self.scans.loading {
+                    ui.add(egui::ProgressBar::new(l.progress()).desired_width(110.0).text("Loading…"));
+                    if ui.small_button("Cancel").clicked() {
+                        self.scans.loading = None;
+                    }
+                }
+                if open {
+                    let edited = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).is_some_and(|s| s.modified) || (self.scans.editing_second && self.seg.as_ref().is_some_and(|s| s.modified));
+                    let text = if self.scans.close_armed { "Discard scan 2's edits and close" } else { "Close scan 2" };
+                    if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                        if edited && !self.scans.close_armed {
+                            self.scans.close_armed = true;
+                        } else {
+                            act = Some(self.close_second());
+                        }
+                    }
+                }
+            });
+            if !open {
+                return;
+            }
+            let other_n = if self.scans.editing_second { 1 } else { 2 };
+            ui.horizontal(|ui| {
+                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the fader under the views), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
+                if r.changed() && self.scans.show {
+                    self.show_over_overlay();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.toggle_value(&mut self.scans.move_tool, "Move").on_hover_text(format!("Drag in a slice view to move scan {other_n} over this one; ⇧ + drag turns it about the crosshair. Esc: put the tool away"));
+                if ui.add_enabled(!self.scans.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("The placement before").clicked() {
+                    self.scans.undo_pose();
+                }
+                if ui.add_enabled(!self.scans.redo.is_empty(), egui::Button::new("Redo")).clicked() {
+                    self.scans.redo_pose();
+                }
+                if ui.button("Reset").on_hover_text("Where the scanners put the scans (no transform)").clicked() {
+                    self.scans.set_pose(DMat4::IDENTITY);
+                }
+                if ui.button("Centre").on_hover_text("Scan 2's centre on scan 1's, unturned").clicked() {
+                    if let Some((a, b)) = self.scan_pair() {
+                        let p = DMat4::from_translation(centre_of(a) - centre_of(b));
+                        self.scans.set_pose(p);
+                    }
+                }
+            });
+            self.placement_fields(ui);
+            ui.add_space(4.0);
+            ui.label(RichText::new("Register the segments").strong());
+            ui.weak("Segment the same vessels in both scans (they need not show the same length of them), then place scan 2 on scan 1 by their surfaces. Start from a rough placement (drag with Move), or search around it.");
+            let (s1, s2) = self.seg_pair();
+            let lists = [s1, s2].map(|s| s.map(|s| (s.segments.iter().map(|x| (x.label, x.name.clone())).collect::<Vec<_>>(), s.segments.iter().any(|x| x.visible))));
+            let labels = [0, 1].map(|n| self.scans.pick[n].label([s1, s2][n]));
+            egui::Grid::new("segmentation.scans.picks").num_columns(2).show(ui, |ui| {
+                for n in 0..2 {
+                    ui.label(format!("Scan {}", n + 1));
+                    egui::ComboBox::from_id_salt(("segmentation.scans.pick", n)).selected_text(&labels[n]).width(170.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.scans.pick[n], Pick::Visible, "Visible segments");
+                        for (l, name) in lists[n].as_ref().map(|x| x.0.as_slice()).unwrap_or(&[]) {
+                            ui.selectable_value(&mut self.scans.pick[n], Pick::Label(*l), name);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("segmentation.scans.motion").selected_text(self.scans.motion.label()).width(110.0).show_ui(ui, |ui| {
+                    for m in Motion::ALL {
+                        ui.selectable_value(&mut self.scans.motion, m, m.label());
+                    }
+                })
+                .response
+                .on_hover_text("Rigid: turns and shifts (the same patient, so the default). Rigid + scale: also one scale, for a cone-beam CT whose magnification is off. Affine: scales and shears too; vessels alone rarely pin those down");
+                ui.label("search ±");
+                ui.add(egui::DragValue::new(&mut self.scans.search_mm).speed(0.5).range(0.0..=60.0).suffix(" mm")).on_hover_text("Shifts tried around the placement before refining it: for a rough start. 0: refine the placement as it is");
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(idle, egui::Button::new("Register")).on_hover_text("Place scan 2 on scan 1 by the segments' surfaces (Undo takes it back)").clicked() {
+                    act = Some(self.start_registration(false, &ctx));
+                }
+                if ui.add_enabled(idle, egui::Button::new("Measure fit")).on_hover_text("How far apart the segments' surfaces lie as placed now").clicked() {
+                    act = Some(self.start_registration(true, &ctx));
+                }
+            });
+            if let Some((before, after, at)) = &self.scans.fit {
+                let text = match before {
+                    Some(b) => format!("Surfaces {} → {} apart (median), {:.0} % within 1 mm", mm(b.median_mm), mm(after.median_mm), after.within_1mm * 100.0),
+                    None => format!("Surfaces {} apart (median; mean {}), {:.0} % within 1 mm", mm(after.median_mm), mm(after.mean_mm), after.within_1mm * 100.0),
+                };
+                ui.label(RichText::new(text).small());
+                if *at != self.scans.pose {
+                    ui.weak("(the placement has changed since)");
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save transform…").on_hover_text("An ITK .tfm with scan 1 fixed, as Volume → Register writes it (also for 3D Slicer, and Compare's Transform)").clicked() {
+                    let name = format!("{} to {}.tfm", safe(&second), safe(&first));
+                    let mut dialog = file_dialog::FileDialog::new().set_title("Save the placement").set_file_name(name).add_filter("ITK transform (.tfm)", &["tfm"]);
+                    let dir = if self.scans.editing_second { self.scans.other.as_ref().and_then(|o| o.source.as_ref()) } else { self.source.as_ref() }.and_then(|s| s.save_dir.clone());
+                    if let Some(d) = dir {
+                        dialog = dialog.set_directory(d);
+                    }
+                    file_dialog::save_file(&ctx, SAVE_TFM, dialog);
+                }
+                if ui.button("Load…").on_hover_text("A .tfm that registered scan 2 to scan 1 (fixed: scan 1)").clicked() {
+                    file_dialog::pick_file(&ctx, LOAD_TFM, file_dialog::FileDialog::new().set_title("Placement of scan 2").add_filter("ITK transform (.tfm)", &["tfm", "txt"]));
+                }
+                if ui.button("Invert").on_hover_text("For a transform made the other way round (scan 1 registered to scan 2)").clicked() {
+                    let p = self.scans.pose.inverse();
+                    self.scans.set_pose(p);
+                }
+            });
+        });
+        if let Some(r) = act {
+            self.say_result(r);
+        }
+    }
+
+    /// Turns, shifts (and scales, shears) of scan 2 about its centre, to type or drag.
+    fn placement_fields(&mut self, ui: &mut egui::Ui) {
+        let Some(c) = self.scan_pair().map(|(_, b)| centre_of(b)) else { return };
+        let mut p = pose_params(self.scans.pose, c);
+        if p.iter().any(|x| !x.is_finite()) {
+            ui.colored_label(crate::WARN, "This placement mirrors scan 2 (a transform with a flip): it cannot be adjusted here. Reset, Invert or Load another");
+            return;
+        }
+        let scaled = self.scans.motion != Motion::Rigid || p[6..9].iter().any(|s| s.abs() > 0.005);
+        let sheared = self.scans.motion == Motion::Affine || p[9..12].iter().any(|s| s.abs() > 1e-5);
+        let (mut changed, mut active) = (false, false);
+        let mut field = |ui: &mut egui::Ui, x: &mut f64, speed: f64, suffix: &str, decimals: usize| {
+            let r = ui.add(egui::DragValue::new(x).speed(speed).suffix(suffix).fixed_decimals(decimals));
+            changed |= r.changed();
+            active |= r.dragged() || r.has_focus();
+        };
+        egui::Grid::new("segmentation.scans.placement").num_columns(4).spacing([6.0, 3.0]).show(ui, |ui| {
+            ui.weak("Scan 2");
+            for a in ["R", "A", "S"] {
+                ui.weak(a);
+            }
+            ui.end_row();
+            ui.label("Turn").on_hover_text("About scan 2's centre, around the R, A and S axes (degrees)");
+            for x in &mut p[0..3] {
+                field(ui, x, 0.1, "°", 2);
+            }
+            ui.end_row();
+            ui.label("Shift").on_hover_text("Of scan 2's centre (mm)");
+            for x in &mut p[3..6] {
+                field(ui, x, 0.1, " mm", 2);
+            }
+            ui.end_row();
+            if scaled {
+                ui.label("Scale").on_hover_text("Along scan 2's axes, about its centre (%)");
+                for x in &mut p[6..9] {
+                    field(ui, x, 0.05, " %", 2);
+                }
+                ui.end_row();
+            }
+            if sheared {
+                ui.label("Shear");
+                for x in &mut p[9..12] {
+                    field(ui, x, 0.001, "", 4);
+                }
+                ui.end_row();
+            }
+        });
+        if changed {
+            // Rigid + scale keeps one scale for the three axes.
+            if self.scans.motion == Motion::Similarity && !sheared {
+                let old = pose_params(self.scans.pose, c);
+                if let Some(k) = (6..9).find(|&k| (p[k] - old[k]).abs() > 1e-9) {
+                    let s = p[k];
+                    p[6..9].fill(s);
+                }
+            }
+            let pose = pose_of_params(&p, c);
+            self.scans.adjust(pose);
+        }
+        if !active && self.scans.drag.is_none() {
+            self.scans.adjusting = false;
+        }
+    }
+
+    /// For the Volume workspace's list of images: whether the panel's menu asked for it.
+    pub fn wants_scan_choices(&mut self) -> bool {
+        std::mem::take(&mut self.scans.wants_choices)
+    }
+
+    /// The images that can be opened as scan 2: the volume, its label, where images made from
+    /// it are saved, and whether it is scan 1's patient's.
+    pub fn set_scan_choices(&mut self, choices: Vec<(Volume, String, Option<PathBuf>, bool)>) {
+        self.scans.choices = choices;
+    }
+
+    /// Whether `v` is the scan not in the views (the shell's selection is then left alone).
+    pub(crate) fn is_other_scan(&self, v: &Volume) -> bool {
+        self.scans.other.as_ref().and_then(|o| o.source.as_ref()).is_some_and(|s| s.is(v)) || self.scans.loading.as_ref().is_some_and(|(_, s)| s.is(v))
+    }
+
+    /// Scan 1 in the views: the Volume tab's selection is scan 1's.
+    pub(crate) fn editing_first(&self) -> bool {
+        !self.scans.editing_second
+    }
+
+    /// The registration's state, for agents and scripts.
+    pub(crate) fn scans_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let (first, second) = self.scan_labels();
+        let scrub = |s: &str| polymix_workspace::guard::scrub_paths(s);
+        let c = self.scan_pair().map(|(_, b)| centre_of(b)).unwrap_or_default();
+        let p = pose_params(self.scans.pose, c);
+        let round = |x: f64, d: i32| (x * 10f64.powi(d)).round() / 10f64.powi(d);
+        let (s1, s2) = self.seg_pair();
+        json!({
+            "scan_1": scrub(&first),
+            "scan_2": (self.scans.other.is_some() || self.scans.loading.is_some()).then(|| scrub(&second)),
+            "scan_2_loading": self.scans.loading.is_some(),
+            "in_views": if self.scans.editing_second { 2 } else { 1 },
+            "placement": {
+                "turn_deg": [round(p[0], 3), round(p[1], 3), round(p[2], 3)],
+                "shift_mm": [round(p[3], 3), round(p[4], 3), round(p[5], 3)],
+                "scale_percent": [round(p[6], 3), round(p[7], 3), round(p[8], 3)],
+                "shear": [round(p[9], 5), round(p[10], 5), round(p[11], 5)],
+                "about": "scan 2's centre; scan 2's world → scan 1's",
+                "matrix_rows": (0..3).map(|r| (0..4).map(|k| round(self.scans.pose.col(k)[r], 5)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                "can_undo": !self.scans.undo.is_empty(),
+            },
+            "show_other": self.scans.show,
+            "fade": round(self.scans.look.fade as f64, 3),
+            "compare": self.scans.look.compare.key(),
+            "move_tool": self.scans.move_tool,
+            "registration": {
+                "motion": self.scans.motion.key(),
+                "search_mm": self.scans.search_mm,
+                "scan_1_segments": self.scans.pick[0].key(),
+                "scan_1_segment_name": self.scans.pick[0].label(s1),
+                "scan_2_segments": self.scans.pick[1].key(),
+                "scan_2_segment_name": self.scans.pick[1].label(s2),
+                "fit": self.scans.fit.as_ref().map(|(b, a, at)| json!({
+                    "before_median_mm": b.as_ref().map(|b| round(b.median_mm, 3)),
+                    "median_mm": round(a.median_mm, 3),
+                    "mean_mm": round(a.mean_mm, 3),
+                    "within_1mm_percent": round(a.within_1mm * 100.0, 1),
+                    "placement_changed_since": *at != self.scans.pose,
+                })),
+            },
+            "scan_2_choices": self.scans.choices.iter().map(|(_, l, _, same)| json!({"name": scrub(l), "same_patient": same})).collect::<Vec<_>>(),
+        })
+    }
+}
+
+impl SegmentationWorkspace {
+    /// The agent's `two_scans` action: open, switch or close first (alone), then the settings
+    /// given, then Register, Measure fit, Save or Load.
+    pub(crate) fn scans_act(&mut self, a: &polymix_workspace::agent::Args, ctx: &egui::Context) -> Result<String, String> {
+        use serde_json::Value;
+        if let Some(c) = a.0.get("open").filter(|v| !v.is_null()) {
+            if self.scans.choices.is_empty() {
+                self.scans.wants_choices = true;
+                return Err("The list of images is being made: app_wait, then try again (segmentation_state two_scans.scan_2_choices)".into());
+            }
+            let names: Vec<String> = self.scans.choices.iter().map(|(_, l, _, _)| polymix_workspace::guard::scrub_paths(l)).collect();
+            let k = match c {
+                Value::Number(n) => n.as_u64().map(|k| k as usize).filter(|&k| k < names.len()),
+                Value::String(t) => names.iter().position(|n| n == t).or_else(|| names.iter().position(|n| n.to_lowercase().contains(&t.to_lowercase()))),
+                _ => None,
+            }
+            .ok_or_else(|| format!("No such image: choose from {}", names.join(" | ")))?;
+            let (v, label, dir, _) = self.scans.choices[k].clone();
+            if a.opt_bool("discard_edits") != Some(true) && self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).is_some_and(|s| s.modified) {
+                return Err("Scan 2's segments are edited and not saved: save them (switch_to 2, then save) or pass discard_edits".into());
+            }
+            return self.open_second(&v, &label, dir, ctx);
+        }
+        if a.opt_bool("close") == Some(true) {
+            let edited = self.seg_pair().1.is_some_and(|s| s.modified);
+            if edited && a.opt_bool("discard_edits") != Some(true) {
+                return Err("Scan 2's segments are edited and not saved: save them first or pass discard_edits".into());
+            }
+            return self.close_second();
+        }
+        if self.scans.other.is_none() {
+            return Err(if self.scans.loading.is_some() { "Scan 2 is loading: app_wait".into() } else { "There is no second scan: open one first (open)".into() });
+        }
+        if let Some(n) = a.opt_usize("switch_to") {
+            let now = if self.scans.editing_second { 2 } else { 1 };
+            if n != 1 && n != 2 {
+                return Err("switch_to must be 1 or 2".into());
+            }
+            if n != now {
+                return self.switch_scan();
+            }
+            return Ok(format!("Scan {n} is in the views already"));
+        }
+        let mut done = Vec::new();
+        if let Some(b) = a.opt_bool("show") {
+            self.scans.show = b;
+            if b {
+                self.show_over_overlay();
+            }
+            done.push(if b { "showing the other scan over this one" } else { "not showing the other scan" }.to_string());
+        }
+        if let Some(f) = a.opt_f64("fade") {
+            self.scans.look.fade = f.clamp(0.0, 1.0) as f32;
+            done.push(format!("fade {:.2}", self.scans.look.fade));
+        }
+        if let Some(c) = a.opt_str("compare") {
+            self.scans.look.compare = Compare::ALL.into_iter().find(|x| x.key() == c).ok_or("compare must be blend, wipe or toggle")?;
+            done.push(format!("compare by {c}"));
+        }
+        if let Some(m) = a.opt_str("motion") {
+            self.scans.motion = Motion::ALL.into_iter().find(|x| x.key() == m).ok_or("motion must be rigid, rigid_scale or affine")?;
+            done.push(format!("motion {m}"));
+        }
+        if let Some(mm) = a.opt_f64("search_mm") {
+            self.scans.search_mm = mm.clamp(0.0, 60.0);
+            done.push(format!("search ± {:.1} mm", self.scans.search_mm));
+        }
+        for (n, key) in [(0, "scan_1_segments"), (1, "scan_2_segments")] {
+            let Some(v) = a.0.get(key).filter(|v| !v.is_null()) else { continue };
+            let seg = [self.seg_pair().0, self.seg_pair().1][n].ok_or("No segmentation")?;
+            let pick = match v {
+                Value::String(t) if t == "visible" => Pick::Visible,
+                v => {
+                    let k = crate::agent::find(seg, v)?;
+                    Pick::Label(seg.segments[k].label)
+                }
+            };
+            let what = pick.label(Some(seg)).to_lowercase();
+            self.scans.pick[n] = pick;
+            done.push(format!("scan {} registers with {what}", n + 1));
+        }
+        let pose_before = self.scans.pose;
+        if a.opt_bool("undo") == Some(true) && !self.scans.undo_pose() {
+            return Err("No placement to go back to".into());
+        }
+        if a.opt_bool("reset") == Some(true) {
+            self.scans.set_pose(DMat4::IDENTITY);
+        }
+        if a.opt_bool("centre") == Some(true) {
+            if let Some((x, y)) = self.scan_pair() {
+                let p = DMat4::from_translation(centre_of(x) - centre_of(y));
+                self.scans.set_pose(p);
+            }
+        }
+        if a.opt_bool("invert") == Some(true) {
+            let p = self.scans.pose.inverse();
+            self.scans.set_pose(p);
+        }
+        let triple = |k: &str| a.opt_point(k);
+        let (turn, shift, scale) = (triple("turn_deg"), triple("shift_mm"), triple("scale_percent"));
+        if turn.is_some() || shift.is_some() || scale.is_some() {
+            let c = self.scan_pair().map(|(_, y)| centre_of(y)).ok_or("Scan 2 is not loaded")?;
+            let mut p = pose_params(self.scans.pose, c);
+            for (range, v) in [(0..3, turn), (3..6, shift), (6..9, scale)] {
+                if let Some(v) = v {
+                    p[range].copy_from_slice(&v);
+                }
+            }
+            self.scans.set_pose(pose_of_params(&p, c));
+        }
+        if self.scans.pose != pose_before {
+            done.push("placement changed".into());
+        }
+        if let Some(path) = a.opt_str("save_transform") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() || path.extension().is_none_or(|e| e != "tfm") {
+                return Err("save_transform must be an absolute path ending in .tfm".into());
+            }
+            if path.exists() && a.opt_bool("overwrite") != Some(true) {
+                return Err("That file exists: pass overwrite to replace it".into());
+            }
+            done.push(self.save_transform(&path)?);
+        }
+        if let Some(path) = a.opt_str("load_transform") {
+            done.push(self.load_transform(std::path::Path::new(path))?);
+        }
+        if a.opt_bool("register") == Some(true) {
+            done.push(self.start_registration(false, ctx)?);
+        } else if a.opt_bool("measure_fit") == Some(true) {
+            done.push(self.start_registration(true, ctx)?);
+        }
+        if done.is_empty() {
+            return Err("Nothing to do: see the action's arguments".into());
+        }
+        Ok(done.join("; "))
+    }
+}
+
+/// The turn about `centre`, around `normal`, that takes the pointer from `from` to `at` (world
+/// mm); none within a millimetre of the centre, where the angle means little.
+fn turn_step(centre: DVec3, normal: DVec3, from: DVec3, at: DVec3) -> Option<DMat4> {
+    let (a, b) = (from - centre, at - centre);
+    let (a, b) = (a - normal * a.dot(normal), b - normal * b.dot(normal));
+    if a.length() < 1.0 || b.length() < 1.0 {
+        return None;
+    }
+    let angle = normal.dot(a.cross(b)).atan2(a.dot(b));
+    Some(DMat4::from_translation(centre) * DMat4::from_axis_angle(normal, angle) * DMat4::from_translation(-centre))
+}
+
+/// The placement (scan 2's world → scan 1's) once the other scan has moved by `step` in the
+/// world of the scan in the views (scan 2's when `editing_second`).
+fn moved(pose: DMat4, step: DMat4, editing_second: bool) -> DMat4 {
+    if editing_second {
+        // Scan 1 moves in scan 2's world: its world → scan 2's becomes step ∘ pose⁻¹.
+        pose * step.inverse()
+    } else {
+        step * pose
+    }
+}
+
+/// Millimetres for the panel.
+fn mm(x: f64) -> String {
+    if x < 10.0 {
+        format!("{x:.2} mm")
+    } else {
+        format!("{x:.0} mm")
+    }
+}
+
+/// A label made safe for a file name.
+fn safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_volume::geometry::Geometry;
+    use polymix_workspace::agent::AgentReply;
+    use serde_json::{json, Value};
+
+    /// Vessels in scan 1's world (mm): a trunk, two branches and a sac, enough to pin down a
+    /// turn about every axis.
+    fn vessels(p: DVec3) -> bool {
+        let tubes = [
+            (DVec3::new(-16.0, -6.0, -10.0), DVec3::new(-2.0, 0.0, -2.0), 2.4),
+            (DVec3::new(-2.0, 0.0, -2.0), DVec3::new(14.0, 8.0, 4.0), 1.8),
+            (DVec3::new(-2.0, 0.0, -2.0), DVec3::new(6.0, -12.0, 9.0), 1.5),
+            (DVec3::new(6.0, -12.0, 9.0), DVec3::new(-6.0, -15.0, 12.0), 1.2),
+        ];
+        let near = |a: DVec3, b: DVec3, r: f64| {
+            let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+            (p - (a + (b - a) * t)).length() <= r
+        };
+        tubes.iter().any(|&(a, b, r)| near(a, b, r)) || (p - DVec3::new(14.0, 8.0, 7.5)).length() <= 3.5
+    }
+
+    /// A scan of the vessels: `world_to_vessels` takes the scan's world to scan 1's.
+    fn scan(name: &str, dims: [usize; 3], spacing: f64, axes: [DVec3; 3], centre: DVec3, world_to_vessels: DMat4) -> LoadedVolume {
+        let half = |a: usize| (dims[a] as f64 - 1.0) * 0.5 * spacing;
+        let origin = centre - (axes[0] * half(0) + axes[1] * half(1) + axes[2] * half(2));
+        let g = Geometry::from_axes([dims[0], dims[1], dims[2], 1], [spacing; 3], axes, origin);
+        let n = dims.iter().product::<usize>();
+        let values = (0..n)
+            .into_par_iter()
+            .map(|k| {
+                let v = DVec3::new((k % dims[0]) as f64, ((k / dims[0]) % dims[1]) as f64, (k / (dims[0] * dims[1])) as f64);
+                if vessels(world_to_vessels.transform_point3(g.world(v))) { 300.0 } else { 20.0 }
+            })
+            .collect();
+        LoadedVolume::from_values(name, dims, values, g)
+    }
+
+    fn source(name: &str) -> Source {
+        Source { name: name.into(), first_file: None, files: 0, label: name.into(), volumes: 1, save_dir: None }
+    }
+
+    /// Segment the bright voxels of the scan in the views as one segment.
+    fn segment_vessels(ws: &mut SegmentationWorkspace) {
+        let vol = ws.volume.clone().unwrap();
+        let seg = ws.seg.as_mut().unwrap();
+        let k = seg.add_segment(Some("lumen".into())).unwrap();
+        let label = seg.segments[k].label;
+        for (l, &v) in seg.labels.iter_mut().zip(vol.values.iter()) {
+            if v > 100.0 {
+                *l = label;
+            }
+        }
+        seg.changed(true);
+    }
+
+    fn act(ws: &mut SegmentationWorkspace, ctx: &egui::Context, action: &str, args: Value) -> Result<Value, String> {
+        let a = crate::agent::actions().into_iter().find(|a| a.name == action).expect("listed");
+        a.check(&args)?;
+        let AgentReply::Now(r) = crate::agent::act(ws, action, &args, ctx) else { panic!("answered now") };
+        for _ in 0..4000 {
+            polymix_workspace::Workspace::tick(ws, ctx, true);
+            if ws.running.is_none() && ws.scans.loading.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        r
+    }
+
+    /// The largest distance between where `pose` and `truth` put scan 2's points on the vessels.
+    fn error_mm(pose: DMat4, truth: DMat4, vol: &LoadedVolume) -> f64 {
+        let mut worst = 0.0f64;
+        for k in (0..vol.values.len()).step_by(7).filter(|&k| vol.values[k] > 100.0) {
+            let d = vol.dims;
+            let q = vol.geometry.world(DVec3::new((k % d[0]) as f64, ((k / d[0]) % d[1]) as f64, (k / (d[0] * d[1])) as f64));
+            worst = worst.max((pose.transform_point3(q) - truth.transform_point3(q)).length());
+        }
+        worst
+    }
+
+    #[test]
+    fn two_scans_are_registered_switched_shown_and_compared() {
+        let ctx = egui::Context::default();
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        // Scan 1: an MRI-like grid; scan 2: finer, on turned axes, placed by its scanner a little
+        // off (truth: scan 2's world → scan 1's).
+        let first = scan("mri", [56, 52, 40], 0.8, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::new(0.0, -2.0, 0.0), DMat4::IDENTITY);
+        let truth = DMat4::from_translation(DVec3::new(2.5, -1.5, 1.0)) * DMat4::from_axis_angle(DVec3::new(0.3, -0.5, 1.0).normalize(), 0.09);
+        let r = DMat3::from_axis_angle(DVec3::new(1.0, 1.0, 0.2).normalize(), 0.5);
+        let second = scan("cbct", [72, 72, 60], 0.5, [r.x_axis, r.y_axis, r.z_axis], DVec3::new(1.0, -3.0, 2.0), truth);
+        ws.finish_loading(Ok(first), false);
+        ws.source = Some(source("mri"));
+        segment_vessels(&mut ws);
+        assert!(act(&mut ws, &ctx, "two_scans", json!({"switch_to": 2})).is_err(), "no second scan yet");
+        ws.finish_second(Ok(second), source("cbct"));
+        assert_eq!(ws.scans.pose, DMat4::IDENTITY, "the scans overlap where their scanners put them");
+        // Segment scan 2: in the views, then back to scan 1, the crosshair on the same anatomy.
+        let cursor_world = ws.volume.as_ref().unwrap().geometry.world(ws.state.as_ref().unwrap().cursor);
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 2})).unwrap();
+        assert_eq!(ws.source.as_ref().unwrap().label, "cbct");
+        assert_eq!(ws.seg.as_ref().unwrap().dims, [72, 72, 60]);
+        let there = ws.volume.as_ref().unwrap().geometry.world(ws.state.as_ref().unwrap().cursor);
+        assert!((there - cursor_world).length() < 0.5, "crosshair {there} vs {cursor_world}");
+        segment_vessels(&mut ws);
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
+        assert_eq!(ws.source.as_ref().unwrap().label, "mri");
+        let before = error_mm(ws.scans.pose, truth, ws.scans.other_volume().unwrap());
+        // Register the segments.
+        act(&mut ws, &ctx, "two_scans", json!({"register": true, "search_mm": 4})).unwrap();
+        let (_, fit, _) = ws.scans.fit.expect("registered");
+        let after = error_mm(ws.scans.pose, truth, ws.scans.other_volume().unwrap());
+        eprintln!("two scans: {before:.2} → {after:.3} mm; surfaces {:.3} mm apart (median), {:.0} % within 1 mm", fit.median_mm, fit.within_1mm * 100.0);
+        assert!(after < 0.4, "{after}");
+        assert!(fit.median_mm < 0.3);
+        let state = crate::agent::tests_state(&mut ws);
+        assert_eq!(state["two_scans"]["in_views"], 2 - 1);
+        assert!(state["two_scans"]["registration"]["fit"]["median_mm"].as_f64().unwrap() < 0.3);
+        // Undo takes it back; redo again.
+        assert!(ws.scans.undo_pose() && ws.scans.pose == DMat4::IDENTITY);
+        assert!(ws.scans.redo_pose());
+
+        // Shown over scan 1 where it is placed, half and half; the fade is kept across switches.
+        ws.place_other();
+        let f = ws.state.as_ref().unwrap().fusion.clone().expect("shown");
+        assert!(ws.scans.is_ours(&f) && (f.opacity - 0.5).abs() < 1e-6);
+        let (v1, v2) = ws.scan_pair().map(|(a, b)| (a.clone(), b.clone())).unwrap();
+        let expect = v2.geometry.matrix().inverse() * ws.scans.pose.inverse() * v1.geometry.matrix();
+        assert!(f.placed.as_ref().unwrap().to_voxel.abs_diff_eq(expect, 1e-9));
+        act(&mut ws, &ctx, "two_scans", json!({"fade": 0.2})).unwrap();
+        ws.place_other();
+        assert!((ws.state.as_ref().unwrap().fusion.as_ref().unwrap().opacity - 0.2).abs() < 1e-6);
+        ws.switch_scan().unwrap();
+        ws.place_other();
+        let f = ws.state.as_ref().unwrap().fusion.clone().expect("shown");
+        assert!((f.opacity - 0.8).abs() < 1e-6, "scan 1 over scan 2: 1 − fade");
+        assert!(f.placed.as_ref().unwrap().to_voxel.abs_diff_eq(v1.geometry.matrix().inverse() * ws.scans.pose * v2.geometry.matrix(), 1e-9));
+        // T (or the overlay's controls) changing the opacity is read back as the fade.
+        ws.state.as_mut().unwrap().fusion.as_mut().unwrap().opacity = 1.0;
+        ws.read_back();
+        assert_eq!(ws.scans.look.fade, 0.0);
+        // Closing the overlay hides the other scan.
+        ws.state.as_mut().unwrap().fusion = None;
+        ws.read_back();
+        assert!(!ws.scans.show);
+        ws.switch_scan().unwrap();
+
+        // Save and load the placement (ITK, fixed: scan 1); invert.
+        let dir = std::env::temp_dir().join(format!("polymix-two-scans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cbct to mri.tfm");
+        let pose = ws.scans.pose;
+        act(&mut ws, &ctx, "two_scans", json!({"save_transform": path.to_string_lossy(), "overwrite": true})).unwrap();
+        act(&mut ws, &ctx, "two_scans", json!({"reset": true})).unwrap();
+        act(&mut ws, &ctx, "two_scans", json!({"load_transform": path.to_string_lossy()})).unwrap();
+        assert!(ws.scans.pose.abs_diff_eq(pose, 1e-6));
+        let t = mm_image::read_itk_transform(&path).unwrap();
+        assert!(t.matrix.abs_diff_eq(pose.inverse(), 1e-6), "the file maps scan 1's world to scan 2's");
+        std::fs::remove_dir_all(&dir).ok();
+        act(&mut ws, &ctx, "two_scans", json!({"invert": true})).unwrap();
+        assert!(ws.scans.pose.abs_diff_eq(pose.inverse(), 1e-9));
+        act(&mut ws, &ctx, "two_scans", json!({"undo": true})).unwrap();
+        // By hand: turns and shifts about scan 2's centre.
+        act(&mut ws, &ctx, "two_scans", json!({"shift_mm": [1.0, 2.0, 3.0], "turn_deg": [0.0, 0.0, 0.0]})).unwrap();
+        let c = centre_of(&v2);
+        assert!((ws.scans.pose.transform_point3(c) - (c + DVec3::new(1.0, 2.0, 3.0))).length() < 1e-6);
+        act(&mut ws, &ctx, "two_scans", json!({"undo": true})).unwrap();
+        assert!(ws.scans.pose.abs_diff_eq(pose, 1e-6));
+
+        // Compare the centerline's lumen with scan 2's, placed by the registration.
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen"})).unwrap();
+        assert!(ws.vessels.result.is_some(), "{:?}", ws.message);
+        act(&mut ws, &ctx, "compare", json!({"with": "other_scan", "other": "lumen"})).unwrap();
+        let s = ws.compare.summary(0).expect("compared");
+        let d = s.diameter.expect("diameters");
+        eprintln!("compared at {} stations: ⌀ test − reference {:+.3} ± {:.3} mm, off the test {}", s.compared, d.mean, d.sd, s.off_test);
+        assert!(s.compared > 10 && s.off_test * 10 < s.compared);
+        assert!(d.mean.abs() < 0.4, "{d:?}");
+        assert!(ws.compare.result.as_ref().unwrap().settings["transform"]["two_scans"].is_string());
+
+        // Closing scan 2 with its segments edited asks first.
+        assert!(act(&mut ws, &ctx, "two_scans", json!({"close": true})).is_err());
+        act(&mut ws, &ctx, "two_scans", json!({"close": true, "discard_edits": true})).unwrap();
+        assert!(ws.scans.other.is_none() && ws.state.as_ref().unwrap().fusion.is_none());
+    }
+
+    #[test]
+    fn a_shift_drag_turns_about_the_crosshair() {
+        let (c, n) = (DVec3::new(1.0, 2.0, 3.0), DVec3::Z);
+        // A quarter turn of the pointer about the crosshair (off the plane too: only the turn in
+        // it counts).
+        let t = turn_step(c, n, c + DVec3::new(5.0, 0.0, 0.0), c + DVec3::new(0.0, 8.0, 2.0)).unwrap();
+        assert!(t.transform_point3(c).abs_diff_eq(c, 1e-12), "the crosshair stays");
+        assert!(t.transform_point3(c + DVec3::X * 3.0).abs_diff_eq(c + DVec3::Y * 3.0, 1e-12));
+        assert!(t.transform_point3(c + DVec3::Z).abs_diff_eq(c + DVec3::Z, 1e-12), "around the normal");
+        assert!(turn_step(c, n, c + DVec3::new(0.5, 0.0, 0.0), c + DVec3::Y * 4.0).is_none());
+    }
+
+    #[test]
+    fn dragging_moves_the_other_scan_over_the_one_in_the_views() {
+        let pose = DMat4::from_translation(DVec3::new(5.0, 0.0, 0.0)) * DMat4::from_rotation_z(0.2);
+        let step = DMat4::from_translation(DVec3::new(0.0, 1.0, 0.0));
+        let q = DVec3::new(3.0, 4.0, 5.0);
+        // Scan 1 in the views: scan 2's points move by the step in scan 1's world.
+        assert!(moved(pose, step, false).transform_point3(q).abs_diff_eq(pose.transform_point3(q) + DVec3::Y, 1e-12));
+        // Scan 2 in the views: scan 1's points move by the step in scan 2's world.
+        let p = DVec3::new(-1.0, 2.0, 0.5);
+        let m = moved(pose, step, true);
+        assert!(m.inverse().transform_point3(p).abs_diff_eq(pose.inverse().transform_point3(p) + DVec3::Y, 1e-12));
+    }
+
+    #[test]
+    fn placement_fields_round_trip() {
+        let c = DVec3::new(10.0, -20.0, 5.0);
+        let p = [3.0, -2.0, 15.0, 1.5, -4.0, 2.0, 4.0, 4.0, 4.0, 0.0, 0.0, 0.0];
+        let back = pose_params(pose_of_params(&p, c), c);
+        for (a, b) in p.iter().zip(back) {
+            assert!((a - b).abs() < 1e-9, "{p:?} → {back:?}");
+        }
+        // The shift is of the centre.
+        let m = pose_of_params(&[0.0, 0.0, 30.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], c);
+        assert!((m.transform_point3(c) - (c + DVec3::new(1.0, 2.0, 3.0))).length() < 1e-9);
+    }
+}

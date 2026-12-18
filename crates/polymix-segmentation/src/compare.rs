@@ -39,20 +39,24 @@ const TEST: Color32 = Color32::from_rgb(90, 170, 255);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Source {
     Segment,
+    /// A segment of the other scan open (Two scans), placed by its placement there.
+    OtherScan,
     LabelMap,
     Mesh,
 }
 
 impl Source {
-    pub const ALL: [Source; 3] = [Source::Segment, Source::LabelMap, Source::Mesh];
+    pub const ALL: [Source; 4] = [Source::Segment, Source::OtherScan, Source::LabelMap, Source::Mesh];
 
     pub fn label(self) -> &'static str {
         match self {
             Source::Segment => "Another segment here",
+            Source::OtherScan => "The other scan's segment",
             Source::LabelMap => "A segmentation file",
             Source::Mesh => "A mesh file",
         }
     }
+
 }
 
 /// A file read to compare with (one is kept at a time; boxed when sent between threads).
@@ -97,6 +101,8 @@ pub(crate) struct Compare {
     pub source: Source,
     /// The other segment (Source::Segment).
     pub segment: Option<u8>,
+    /// The other scan's segment (Source::OtherScan).
+    pub other_segment: Option<u8>,
     pub file: Option<TestFile>,
     /// The label map file's segment compared.
     pub file_label: u8,
@@ -121,6 +127,7 @@ impl Default for Compare {
         Self {
             source: Source::Segment,
             segment: None,
+            other_segment: None,
             file: None,
             file_label: 0,
             mesh_lps: true,
@@ -264,11 +271,14 @@ impl SegmentationWorkspace {
         let version = seg.version;
         let c = &self.compare;
         let params = CompareParams { step_mm: self.vessels.step_mm.max(0.05), rays: c.rays.clamp(4, 360) };
-        let world = c.world();
-        let transform = c.transform.as_ref().map(|(p, _)| json!({"file": file_name(p), "registered": if c.this_moved { "this scan to the test's" } else { "the test's scan to this one" }}));
+        let mut world = c.world();
+        let mut transform = c.transform.as_ref().map(|(p, _)| json!({"file": file_name(p), "registered": if c.this_moved { "this scan to the test's" } else { "the test's scan to this one" }}));
         // What the worker compares with: a segment here, or a file (kept, or read first).
         enum Spec {
             Mask(Mask, Geometry, DMat4, String),
+            /// The other scan's segment: (mask, geometry, world, what it is, the same without
+            /// the scan's name).
+            Scan(Mask, Geometry, DMat4, String, String),
             Labels { geometry: Geometry, dims: [usize; 3], labels: Arc<Vec<u8>>, label: u8, name: String, segment: String },
             Mesh(Arc<Mesh>, bool, String),
             Read(PathBuf, Source, Option<String>),
@@ -284,6 +294,24 @@ impl SegmentationWorkspace {
                     };
                     let name = seg.segments[seg.index_of(other).unwrap()].name.clone();
                     Spec::Mask(seg.mask_of(other), vol.geometry.clone(), DMat4::IDENTITY, format!("segment “{name}”"))
+                }
+                Source::OtherScan => {
+                    let other = self.scans.other.as_ref().and_then(|o| Some((o.volume.as_ref()?, o.seg.as_ref()?, o.source.as_ref()?)));
+                    let Some((ov, os, src)) = other else {
+                        self.say("Compare: open a second scan (Two scans, above) and segment the vessel in it", true);
+                        return;
+                    };
+                    let Some(k) = c.other_segment.and_then(|l| os.index_of(l)) else {
+                        self.say("Compare: choose the other scan's segment", true);
+                        return;
+                    };
+                    // This scan's world → the other's, as the scans are placed.
+                    world = self.scans.to_other_world();
+                    let rows: Vec<Vec<f64>> = (0..3).map(|r| (0..4).map(|k| world.col(k)[r]).collect()).collect();
+                    transform = Some(json!({"two_scans": "the placement in Two scans (registered or set by hand)", "reference_world_to_test_world_rows": rows}));
+                    let name = os.segments[k].name.clone();
+                    let n = if self.scans.editing_second { 1 } else { 2 };
+                    Spec::Scan(os.mask_of(os.segments[k].label), ov.geometry.clone(), world, format!("segment “{name}” of scan {n} ({})", src.label), format!("segment “{name}” of the other scan (scan {n})"))
                 }
                 Source::LabelMap => match &c.file {
                     Some(TestFile::Labels { path, geometry, dims, labels, segments, .. }) => {
@@ -311,6 +339,7 @@ impl SegmentationWorkspace {
             let in_labels = |name: &str| format!("segment “{name}” of a label map file");
             let (input, test, test_kind) = match spec {
                 Spec::Mask(m, g, w, name) => (TestInput::Mask { mask: m, geometry: g, world: w }, name.clone(), name),
+                Spec::Scan(m, g, w, name, kind) => (TestInput::Mask { mask: m, geometry: g, world: w }, name, kind),
                 Spec::Labels { geometry, dims, labels, label, name, segment } => (TestInput::Mask { mask: Mask::from_labels(dims, &labels, label), geometry, world }, name, in_labels(&segment)),
                 Spec::Mesh(mesh, lps, name) => (TestInput::Mesh(placed_mesh(&mesh, lps, world)), name, "a mesh file".into()),
                 Spec::Read(path, source, wanted) => {
@@ -407,6 +436,8 @@ impl SegmentationWorkspace {
         let centerline_label = centerline.as_ref().map(|r| r.label);
         let reference = centerline.as_ref().and_then(|r| seg.index_of(r.label).map(|k| (r.label, seg.segments[k].name.clone())));
         let segments: Vec<(u8, String)> = seg.segments.iter().map(|s| (s.label, s.name.clone())).collect();
+        // The other scan open (Two scans): its number and segments.
+        let other_scan = self.scans.other.as_ref().filter(|o| o.volume.is_some()).map(|o| (if self.scans.editing_second { 1 } else { 2 }, o.seg.as_ref().map(|s| s.segments.iter().map(|x| (x.label, x.name.clone())).collect::<Vec<_>>()).unwrap_or_default()));
         let version = seg.version;
         let shown = self.vessels.branch;
         let title = if self.compare.result.is_some() { "Compare along the centerline (done)" } else { "Compare along the centerline" };
@@ -437,6 +468,26 @@ impl SegmentationWorkspace {
                         });
                     }
                 }
+                Source::OtherScan => match &other_scan {
+                    None => {
+                        ui.weak("Open a second scan under Two scans (above), segment the vessel in it and place it on this one (Register).");
+                    }
+                    Some((n, segs)) if segs.is_empty() => {
+                        ui.weak(format!("Scan {n} has no segments yet: switch to it and segment the vessel."));
+                    }
+                    Some((n, segs)) => {
+                        let text = c.other_segment.and_then(|l| segs.iter().find(|s| s.0 == l)).map_or("Choose…".into(), |s| s.1.clone());
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Scan {n}'s"));
+                            egui::ComboBox::from_id_salt("segmentation.compare.other_scan").selected_text(text).show_ui(ui, |ui| {
+                                for s in segs {
+                                    ui.selectable_value(&mut c.other_segment, Some(s.0), &s.1);
+                                }
+                            });
+                        });
+                        ui.weak("Placed on this scan as Two scans places it.");
+                    }
+                },
                 Source::LabelMap | Source::Mesh => {
                     let mesh = c.source == Source::Mesh;
                     ui.horizontal(|ui| {
