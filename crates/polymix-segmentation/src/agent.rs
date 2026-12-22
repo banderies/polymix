@@ -586,9 +586,17 @@ pub fn actions() -> Vec<Action> {
                 "scan_2_segments": {"description": "visible, or a segment of scan 2 (name or label) to register with"},
                 "register": arg::boolean("Register scan 2's segment to scan 1's (in the background)"),
                 "register_centerlines": arg::boolean("Register scan 2 to scan 1 by their centerlines instead (extract each scan's first: centerline, with that scan in the views); for scans too unlike for their surfaces, or lying anywhere. Then read two_scans.centerline_registration: its cautions, and the other fits"),
+                "try_every_method": arg::boolean("Register by every method that suits the scans (images; centerlines and segments where both scans have them) and place scan 2 where most agree (in the background: app_wait). Then read two_scans.image_registration.placements_found: a placement no other method agrees with needs checking"),
+                "register_images": arg::boolean("Register scan 2 to scan 1 by the images themselves, by `measure` (no segments needed; in the background)"),
+                "measure": arg::choice(&mm_image::Measure::ALL.map(|m| m.key()), "Images: edges (default; CT or cone-beam CT with MR), mutual_information (CT with MR), vessels (a DSA that shows only vessels), correlation (two scans of the same kind)"),
+                "choose_placement": arg::integer("Place scan 2 by another of placements_found (its number)"),
+                "add_point": arg::boolean("Add a matched point at the crosshair, on the scan in the views (the k-th of scan 1 goes with the k-th of scan 2)"),
+                "remove_point": arg::integer("Remove matched point number n from both scans"),
+                "clear_points": arg::boolean("Remove every matched point"),
+                "register_points": arg::boolean("Place scan 2 so its matched points lie on scan 1's (three or more to turn it too)"),
                 "choose_fit": arg::integer("Place scan 2 by another of the centerline fits found (1 = the best)"),
-                "search_everywhere": arg::boolean("Centerlines: look for the match wherever scan 2 lies (default); false: refine the placement as it is"),
-                "max_turn_deg": arg::number("Centerlines: how far scan 2 may be turned from how it lies (default 60; 180 for a scan whose patient orientation is unknown)"),
+                "search_everywhere": arg::boolean("Centerlines and images: look for the match wherever scan 2 lies (default); false: refine the placement as it is"),
+                "max_turn_deg": arg::number("Centerlines and images: how far scan 2 may be turned from how it lies (default 60; images 45; 180 for a scan whose patient orientation is unknown)"),
                 "agree_mm": arg::number("Centerlines: how closely they should agree, mm (default 1.5)"),
                 "measure_fit": arg::boolean("Measure how far apart the segments' surfaces lie as placed"),
                 "save_transform": arg::text("Absolute path of a .tfm to write the placement to"),
@@ -609,7 +617,13 @@ pub fn actions() -> Vec<Action> {
 
 pub fn act(ws: &mut SegmentationWorkspace, action: &str, args: &Value, ctx: &egui::Context) -> AgentReply {
     let was_running = ws.running.is_some();
+    // (A warning still standing is of what was done before: actions that read theirs from the
+    // message would take it for their own.)
+    let standing = ws.message.take_if(|m| m.1);
     let r = act_now(ws, action, &Args(args), ctx);
+    if r.is_err() && ws.message.is_none() {
+        ws.message = standing;
+    }
     if let Ok(done) = &r {
         ws.message = Some((format!("Agent: {done}"), false));
     }

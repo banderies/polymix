@@ -184,7 +184,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
@@ -498,7 +498,7 @@ pub fn params_of_affine(m: DMat4, centre: DVec3) -> [f64; 12] {
 
 /// The transform for parameters `x` (actual units): rotations (rad), translation (mm), log
 /// scales and shears, acting about `centre`, after the initial shift `shift`.
-fn transform_of(x: &[f64], centre: DVec3, shift: DVec3) -> DMat4 {
+pub(crate) fn transform_of(x: &[f64], centre: DVec3, shift: DVec3) -> DMat4 {
     let r = DMat3::from_rotation_z(x[2]) * DMat3::from_rotation_y(x[1]) * DMat3::from_rotation_x(x[0]);
     let a = if x.len() >= 12 {
         let s = DMat3::from_diagonal(DVec3::new(x[6].exp(), x[7].exp(), x[8].exp()));

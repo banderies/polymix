@@ -19,7 +19,7 @@ use crate::{SegmentationWorkspace, Source, MAX_VOXELS};
 use anyhow::{bail, Context, Result};
 use egui::Color32;
 use glam::{DMat4, DVec3};
-use mm_image::Motion;
+use mm_image::{Measure, Motion};
 use mm_volume::geometry::Geometry;
 use mm_volume::load::{load_volume, LoadedVolume};
 use mm_volume::model::Volume;
@@ -411,6 +411,8 @@ impl SegmentationWorkspace {
         let p = &s.line_params;
         (s.search_mm.to_bits(), p.search, p.max_turn_deg.to_bits(), p.scale, p.agree_mm.to_bits(), s.show, s.look.fade.to_bits()).hash(&mut h);
         s.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
+        (s.measure.key(), s.image_params.search, s.image_params.max_turn_deg.to_bits()).hash(&mut h);
+        s.points.iter().for_each(|p| hash_points(p, &mut h));
         Some(h.finish() | LIVE)
     }
 
@@ -423,6 +425,7 @@ impl SegmentationWorkspace {
         let mut h = std::hash::DefaultHasher::new();
         self.scan_refs().iter().for_each(|s| s.hash_content(&mut h));
         self.scans.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
+        self.scans.points.iter().for_each(|p| hash_points(p, &mut h));
         h.finish()
     }
 
@@ -433,7 +436,7 @@ impl SegmentationWorkspace {
             return r.work.unsaved;
         }
         let scans = self.scan_refs();
-        let placed = scans.len() == 2 && !self.scans.undo.is_empty();
+        let placed = scans.len() == 2 && (!self.scans.undo.is_empty() || self.scans.points.iter().any(|p| !p.is_empty()));
         (placed || scans.iter().any(|s| (s.seg.modified && !s.seg.segments.is_empty()) || !s.measure.items.is_empty())) && self.in_project != Some(self.content())
     }
 
@@ -463,6 +466,8 @@ impl SegmentationWorkspace {
                 "motion": s.motion.key(),
                 "search_mm": s.search_mm,
                 "centerlines": {"search_everywhere": p.search, "max_turn_deg": p.max_turn_deg, "scale": p.scale, "agree_mm": p.agree_mm},
+                "images": {"measure": s.measure.key(), "search_everywhere": s.image_params.search, "max_turn_deg": s.image_params.max_turn_deg},
+                "matched_points_ras": s.points.iter().map(|p| p.iter().map(|p| p.to_array()).collect::<Vec<_>>()).collect::<Vec<_>>(),
                 "show": s.show,
                 "fade": s.look.fade,
             })),
@@ -603,6 +608,13 @@ impl SegmentationWorkspace {
             p.scale = l["scale"].as_bool().unwrap_or(p.scale);
             p.max_turn_deg = l["max_turn_deg"].as_f64().unwrap_or(p.max_turn_deg).clamp(5.0, 180.0);
             p.agree_mm = l["agree_mm"].as_f64().unwrap_or(p.agree_mm).clamp(0.25, 5.0);
+            let i = &t["images"];
+            s.measure = Measure::ALL.into_iter().find(|m| i["measure"] == m.key()).unwrap_or(s.measure);
+            s.image_params.search = i["search_everywhere"].as_bool().unwrap_or(true);
+            s.image_params.max_turn_deg = i["max_turn_deg"].as_f64().unwrap_or(s.image_params.max_turn_deg).clamp(5.0, 180.0);
+            for (n, p) in s.points.iter_mut().enumerate() {
+                *p = t["matched_points_ras"][n].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from_array).filter(|p| p.is_finite()).collect();
+            }
             s.show = t["show"].as_bool().unwrap_or(true);
             s.look.fade = t["fade"].as_f64().map_or(0.5, |f| f.clamp(0.0, 1.0) as f32);
             if t["scan_in_views"] == 2 {
@@ -776,6 +788,11 @@ mod tests {
         let version = ws.work_version().unwrap();
         ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
         assert_ne!(ws.work_version(), Some(version));
+        let version = ws.work_version();
+        ws.scans.points = [vec![DVec3::new(1.0, -2.0, 3.5)], vec![DVec3::X, DVec3::Y]];
+        assert_ne!(ws.work_version(), version, "matched points are work");
+        ws.scans.measure = Measure::Vessels;
+        ws.scans.image_params.max_turn_deg = 90.0;
         let work = ws.work().unwrap();
         assert_eq!(Some(work.version), ws.work_version());
 
@@ -794,6 +811,7 @@ mod tests {
         assert_eq!(*back.volume.as_ref().unwrap().values, *ws.volume.as_ref().unwrap().values);
         assert!(back.scans.pose.abs_diff_eq(ws.scans.pose, 1e-12));
         assert_eq!(back.scans.meshes_on_first, ws.scans.meshes_on_first);
+        assert_eq!((&back.scans.points, back.scans.measure, back.scans.image_params), (&ws.scans.points, ws.scans.measure, ws.scans.image_params));
         let s = back.state.as_ref().unwrap();
         assert_eq!((s.cursor, s.window), (DVec3::new(10.0, 20.0, 30.0), (150.0, 333.0)));
         assert_eq!(back.masking.area, EditableArea::InsideVisible);
@@ -934,6 +952,9 @@ mod tests {
         settle(&mut ws, &ctx);
         ws.finish_second(Ok(second()), Source::new(&v, "CBCT", None));
         ws.scans.set_pose(DMat4::from_translation(DVec3::X));
+        ws.scans.points = [vec![DVec3::Y], vec![DVec3::Y]];
+        ws.register_points().unwrap();
+        ws.scans.set_pose(DMat4::from_translation(DVec3::X));
         ws.show_volume(&w, "gone", None, &ctx);
         for what in ["being read", "could not be read"] {
             assert!(ws.volume.is_none(), "{what}");
@@ -946,6 +967,12 @@ mod tests {
         ws.show_volume(&on_disk(&dir, "third.nii", &first()), "third", None, &ctx);
         settle(&mut ws, &ctx);
         assert!(ws.volume.is_some() && ws.work().unwrap().labels.len() == 2);
+        // The points marked and the placements found hold for the same grid, not for another.
+        assert_eq!((ws.scans.points[0].len(), ws.scans.tries.len()), (1, 1));
+        ws.show_volume(&on_disk(&dir, "other.nii", &second()), "other", None, &ctx);
+        settle(&mut ws, &ctx);
+        assert!(ws.volume.is_some() && ws.scans.other.is_some());
+        assert!(ws.scans.points.iter().all(Vec::is_empty) && ws.scans.tries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

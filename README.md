@@ -255,7 +255,12 @@ ParaView/VMTK), **Measure** (cross-section equivalent diameter, distances), **De
 (signed distance to a reference with colour map, mean/RMS/95th percentile/Hausdorff — handy for
 reporting how much a cleanup changed the geometry), **Units/Dimensions**.
 
-**Registering scans by their vessels.** Two scans may share nothing but the vessels, as a T1
+**Registering two scans.** Segmentation → *Two scans* → *Try every method* places one scan on another by every means that suits
+them and says which agree: by the images themselves (edges, mutual information, bright vessels,
+correlation; nothing needs segmenting), by centerlines and by segments. Each can be run alone, or
+scan 2 placed by matched points. Check the result with the fader: a computed match is a proposal.
+
+**By their vessels alone.** Two scans may share nothing but the vessels, as a T1
 post-contrast MRI and a cone-beam CT made from DSA share the dural venous sinuses. Segment them in
 both (Segmentation → *Two scans*), then either extract a centerline in each and press *Register by
 centerlines* there, or make meshes, clean them, and use *Edit → Register Centerlines* in Mesh and

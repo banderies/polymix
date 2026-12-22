@@ -14,6 +14,7 @@ mod card;
 mod compare;
 mod drag;
 mod effects;
+mod images;
 mod import;
 mod panel;
 mod lines;
@@ -424,9 +425,7 @@ impl SegmentationWorkspace {
             return;
         }
         let has_work = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
-        let grid = self.volume.as_ref().map(|cur| &cur.geometry).or(self.seg.as_ref().and_then(|s| s.grid.as_ref()));
-        let fits = grid.is_some_and(|g| same_grid(g, v.geometry.as_ref()));
-        if has_work && !fits {
+        if has_work && !self.fits_grid(v) {
             if self.pending.as_ref().is_none_or(|(p, _)| !p.is(v)) {
                 self.pending = Some((Source::new(v, label, save_dir), v.clone()));
             }
@@ -435,8 +434,20 @@ impl SegmentationWorkspace {
         self.open(v, Source::new(v, label, save_dir), has_work, ctx);
     }
 
+    /// Whether `v` has the grid of what is open.
+    fn fits_grid(&self, v: &Volume) -> bool {
+        let grid = self.volume.as_ref().map(|cur| &cur.geometry).or(self.seg.as_ref().and_then(|s| s.grid.as_ref()));
+        grid.is_some_and(|g| same_grid(g, v.geometry.as_ref()))
+    }
+
     /// Open `v`, known as `source`.
     fn open(&mut self, v: &Volume, source: Source, keep: bool, ctx: &egui::Context) {
+        if !self.fits_grid(v) {
+            // Placements on the scan 1 there was, and points marked in it, say nothing of this one.
+            self.scans.tries.clear();
+            self.scans.left_out.clear();
+            self.scans.points = Default::default();
+        }
         self.forget_volume(keep);
         if !keep && self.scans.other.is_some() {
             // Scan 2 is placed on this one: a project saved before it is read, or when it
@@ -810,6 +821,7 @@ impl SegmentationWorkspace {
             }
             Ok(Outcome::Registered(r)) => (self.registered(*r), false),
             Ok(Outcome::LinesRegistered(r)) => self.lines_registered(*r),
+            Ok(Outcome::Tried(r)) => self.tried(*r),
             Ok(Outcome::Fitted { fit, pose }) => (self.fitted(fit, pose), false),
             Ok(Outcome::Saved { path, version, style_version }) => {
                 if seg.version == version && seg.style_version == style_version {
@@ -1529,6 +1541,33 @@ impl SegmentationWorkspace {
                 let r = self.start_line_registration(ctx);
                 self.say_result(r);
             }
+            // seg.register_images[:<measure>[,near]]; seg.try_every; seg.place:<number in the
+            // list>; seg.point (at the crosshair); seg.register_points
+            "seg.register_images" => {
+                let mut parts = arg.split(',').map(str::trim);
+                if let Some(m) = parts.next().and_then(|m| mm_image::Measure::ALL.into_iter().find(|x| x.key() == m)) {
+                    self.scans.measure = m;
+                }
+                self.scans.image_params.search = parts.next() != Some("near");
+                let r = self.start_image_registration(ctx);
+                self.say_result(r);
+            }
+            "seg.try_every" => {
+                let r = self.start_every_method(ctx);
+                self.say_result(r);
+            }
+            "seg.place" => {
+                let r = self.choose_try(arg.parse::<usize>().unwrap_or(1).saturating_sub(1));
+                self.say_result(r);
+            }
+            "seg.point" => {
+                let r = self.add_match_point();
+                self.say_result(r);
+            }
+            "seg.register_points" => {
+                let r = self.register_points().map(|r| r.0);
+                self.say_result(r);
+            }
             // The banner's buttons for a volume on another grid.
             "seg.discard" => {
                 if let Some((p, v)) = self.pending.take() {
@@ -1908,6 +1947,7 @@ impl SegmentationWorkspace {
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.paint_sketches(ui, ctx.pointer_hover_pos(), &maps);
         self.measure.paint(ui, &vol, &maps, ctx.pointer_hover_pos());
+        self.paint_match_points(ui, &maps);
         // 3D: the finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|_| has_segments).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
