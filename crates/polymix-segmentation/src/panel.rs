@@ -35,7 +35,8 @@ impl SegmentationWorkspace {
     pub(crate) fn measurements_section(&mut self, ui: &mut egui::Ui) {
         let n = self.measure.items.len();
         fold(ui, "segmentation.measurements", if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }, false, |ui| {
-            if let (Some(at), Some(state)) = (self.measure.list(ui), &mut self.state) {
+            let dims = self.volume.as_ref().map_or([1; 3], |v| v.dims);
+            if let (Some(at), Some(state)) = (self.measure.list(ui, dims), &mut self.state) {
                 state.cursor = at;
             }
         });

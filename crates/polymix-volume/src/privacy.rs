@@ -33,6 +33,17 @@ impl Privacy {
         Self { hide, tokens }
     }
 
+    /// Mask what `o` masks too: a patient whose folder is no longer listed may still be open.
+    pub fn and(mut self, o: &Privacy) -> Self {
+        for t in &o.tokens {
+            if !self.tokens.contains(t) {
+                self.tokens.push(t.clone());
+            }
+        }
+        self.tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        self
+    }
+
     /// An identifying value: masked when hiding (empty stays empty).
     pub fn id(&self, s: &str) -> String {
         if self.hide && !s.trim().is_empty() { MASK.into() } else { s.to_string() }
@@ -86,5 +97,8 @@ mod tests {
         assert_eq!(p.field(&Field::new("Series", "Description", "T1 AX")), "T1 AX");
         let shown = Privacy::new(false, Some(&c));
         assert_eq!(shown.path("Doe_Jane.IMA"), "Doe_Jane.IMA");
+        // Their folder gone from the list, they are masked still.
+        let later = Privacy::new(true, Some(&Catalog::default())).and(&shown);
+        assert_eq!(later.path("Doe_Jane.IMA"), "•••_•••.IMA");
     }
 }

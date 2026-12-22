@@ -24,7 +24,7 @@ mod planar;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
-pub use scans::{save_placement, MeshOrigin};
+pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
 mod vessels;
@@ -281,8 +281,8 @@ pub struct SegmentationWorkspace {
     /// The Overlay menu was open last frame.
     overlay_menu_open: bool,
     fusion_job: Option<OverlayLoad>,
-    /// The Overlay menu's image shown (or being read): its name follows the menu's.
-    overlay_of: Option<Volume>,
+    /// An image opened or read may be named otherwise than the Browser tab names it now.
+    names_due: bool,
     /// Threshold's local histogram: the region drawn and its values.
     local: Option<sketch::LocalRegion>,
     /// Segment statistics last measured (label, measures), for the label map at a version.
@@ -396,7 +396,7 @@ impl SegmentationWorkspace {
             wants_choices: false,
             overlay_menu_open: false,
             fusion_job: None,
-            overlay_of: None,
+            names_due: false,
             local: None,
             stats: None,
             grow: None,
@@ -612,7 +612,8 @@ impl SegmentationWorkspace {
                 let keep = keep && self.seg.as_ref().is_some_and(|s| s.dims == vol.dims);
                 if keep {
                     // Same grid: the segments, cursor and views stay; the window is the new
-                    // volume's.
+                    // volume's, and so are the values measured.
+                    self.measure.image_changed(&vol);
                     if let Some(s) = &mut self.state {
                         s.window = vol.auto_window;
                     }
@@ -1880,7 +1881,6 @@ impl SegmentationWorkspace {
     /// Load overlay choice `k` (in the background) to show over `vol`.
     fn start_overlay(&mut self, vol: Arc<LoadedVolume>, k: usize, ctx: &egui::Context) {
         let Some((other, label)) = self.overlay_choices.get(k).cloned() else { return };
-        self.overlay_of = Some(other.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let c = cancel.clone();
         // Replacing the load in progress (another choice) stops it.
@@ -1890,7 +1890,7 @@ impl SegmentationWorkspace {
             let o = load_volume(&other, MAX_VOXELS, &|_| !c.load(Ordering::Relaxed))?;
             progress(0.8);
             let values = polymix_imaging::Fusion::resampled(&vol, &o);
-            Ok(polymix_imaging::Fusion::new(label, values, polymix_imaging::ColourMap::Hot))
+            Ok(polymix_imaging::Fusion { source: other.name.clone(), ..polymix_imaging::Fusion::new(label, values, polymix_imaging::ColourMap::Hot) })
         });
         self.fusion_job = Some(OverlayLoad { job, cancel });
     }
@@ -1908,17 +1908,27 @@ impl SegmentationWorkspace {
 
     pub fn set_overlay_choices(&mut self, choices: Vec<(Volume, String)>) {
         self.overlay_choices = choices;
-        self.name_overlay();
-        // (Listed anew, the images may be named otherwise: Hide identifiers. Scan 2's name comes
-        // with the other list.)
-        self.scans.wants_choices |= self.scans.other.is_some() || self.scans.loading.is_some();
     }
 
-    /// The overlay's name, as the Browser tab lists it now.
-    fn name_overlay(&mut self) {
-        let Some(label) = self.overlay_of.as_ref().and_then(|o| self.overlay_choices.iter().find(|(v, _)| v == o)).map(|c| c.1.clone()) else { return };
-        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|f| f.placed.is_none()) {
-            f.name = label;
+    /// Whether an image opened since may be named otherwise than the Browser tab names it now.
+    pub fn takes_names(&mut self) -> bool {
+        std::mem::take(&mut self.names_due)
+    }
+
+    /// Name the images open (both scans, the overlays and what is being read) as `shown` gives
+    /// them from their own names: *Hide identifiers* changed, whatever is selected in Browser.
+    pub fn name_images(&mut self, shown: &dyn Fn(&str) -> String) {
+        let other = self.scans.other.as_deref_mut();
+        let (other, state) = other.map_or((None, None), |o| (o.source.as_mut(), o.state.as_mut()));
+        let reading = self.scans.loading.as_mut().map(|(_, s)| s).into_iter().chain(self.pending.as_mut().map(|(s, _)| s));
+        for s in self.source.as_mut().into_iter().chain(other).chain(reading) {
+            s.label = shown(s.image.as_ref().map_or(&s.name, |v| &v.name));
+        }
+        for f in self.state.as_mut().into_iter().chain(state).filter_map(|s| s.fusion.as_mut()).filter(|f| !f.source.is_empty()) {
+            f.name = shown(&f.source);
+        }
+        for (v, label) in &mut self.overlay_choices {
+            *label = shown(&v.name);
         }
     }
 
@@ -2184,9 +2194,9 @@ impl Workspace for SegmentationWorkspace {
                     if let Some(s) = &mut self.state {
                         s.fusion = Some(f);
                     }
-                    self.name_overlay();
-                    let name = self.state.as_ref().and_then(|s| s.fusion.as_ref()).map_or_else(String::new, |f| f.name.clone());
-                    self.say(format!("Showing {name} over the image"), false);
+                    // (*Hide identifiers* may have changed while it was read.)
+                    self.names_due = true;
+                    self.say("Showing the overlay over the image", false);
                 }
                 Err(e) => self.say(format!("Overlay: {e:#}"), true),
             }

@@ -1,6 +1,6 @@
 //! Landmark registration: the move and turn (and one scale) that lay points of one object on
 //! their matches on another, least squares (Kabsch / Umeyama). For Point Pairs in the Mesh tab
-//! and Match points in Segmentation.
+//! and Match points in Volumes.
 
 use glam::{DMat3, DQuat, DVec3};
 

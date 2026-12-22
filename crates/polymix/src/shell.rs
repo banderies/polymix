@@ -130,6 +130,8 @@ pub struct PolymixApp {
     agent_work_until: Option<Instant>,
     /// What Volumes' overlay choices were listed for.
     overlay_key: Option<OverlayKey>,
+    /// The catalog (by address) and *Hide identifiers* that Volumes' images are named by.
+    named_by: Option<(Weak<Catalog>, bool)>,
 }
 
 /// The catalog, volume and *Hide identifiers* setting Volumes' overlay choices were
@@ -209,7 +211,7 @@ impl PolymixApp {
         let mut agents = AgentAccess::new(storage, agents::all_tools());
         agents.start_if_enabled(ctx);
         let ui_access = crate::ui_access::UiAccess::new(ctx);
-        Self { active, volume, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), top_bars: Default::default(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
+        Self { active, volume, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), top_bars: Default::default(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, named_by: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
     }
 
     /// Open paths in the workspaces that take them (meshes and projects → Mesh, images and
@@ -700,6 +702,15 @@ impl eframe::App for PolymixApp {
         if let Some((catalog, k, label)) = &shown {
             let save_dir = self.volume.call(|w| w.derived_dir_for(&catalog.volumes[*k])).flatten();
             self.segmentation.call(|w| w.show_volume(&catalog.volumes[*k], label, save_dir, ctx));
+        }
+        // *Hide identifiers* names the images open in Volumes too, whatever is selected here.
+        let by = self.volume.live().map(|w| (w.catalog().map_or_else(Weak::new, Arc::downgrade), w.hides_identifiers()));
+        let same = matches!((&by, &self.named_by), (Some(a), Some(b)) if a.0.ptr_eq(&b.0) && a.1 == b.1);
+        if self.segmentation.call(|w| w.takes_names()) == Some(true) || !same {
+            if let (Some(volume), Slot::Live(w)) = (self.volume.live(), &mut self.segmentation) {
+                w.name_images(&|name| volume.shown_name(name));
+            }
+            self.named_by = by;
         }
         // Images that can be shown over the one in Volumes (its Overlay menu): listed
         // again when asked, when another is shown, when the catalog changes, or when *Hide

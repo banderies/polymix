@@ -632,6 +632,7 @@ impl SegmentationWorkspace {
             }
         }
         self.wants_choices = true;
+        self.names_due = true;
         self.in_project = (!work.unsaved).then(|| self.content());
         if missing.is_empty() && work.about[BESIDE] == true {
             self.say("Recovered your segmentation. The objects recovered with it are of another project, opened just before", false);

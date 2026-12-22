@@ -499,7 +499,7 @@ mod tests {
             let pair = ["mri".to_string(), "cbct".to_string()];
             for o in cx.scene.objects.iter_mut() {
                 let scan = if o.id == id { 2 } else { 1 };
-                let origin = MeshOrigin { scan, scans: pair.clone(), made: lps, save_dir: None };
+                let origin = MeshOrigin { scan, scans: pair.clone().into(), made: lps, save_dir: None };
                 o.from_scan = Some(FromScan::new(origin, flip_zy_matrix(), o.mesh.clone()));
             }
             let (r, tr) = turn();

@@ -1196,7 +1196,7 @@ pub(super) mod tests {
             m.transform(|p| made.transform_point3(p + DVec3::new(3.0, 2.0, 1.0)));
             m
         };
-        let origin = |scan: u8, made: DMat4| Some(MeshOrigin { scan, scans: pair.clone(), made, save_dir: None });
+        let origin = |scan: u8, made: DMat4| Some(MeshOrigin { scan, scans: pair.clone().into(), made, save_dir: None });
         ws.add_meshes(vec![("lumen · scan 1".into(), mesh(lps), origin(1, lps)), ("lumen · scan 2".into(), mesh(lps * pose), origin(2, lps * pose))], true);
         ws.finish_import(&ctx);
         let ids: Vec<ObjectId> = ws.scene.objects.iter().map(|o| o.id).collect();
@@ -1205,7 +1205,7 @@ pub(super) mod tests {
         // Unmoved: the placement they were made with.
         ws.execute(MeshCommand::SendPlacement(ids[1]), &ctx, vp).unwrap();
         let (scans, sent) = ws.take_placement_for_segmentation().unwrap();
-        assert_eq!(scans, pair);
+        assert_eq!(scans, pair.into());
         assert!(sent.abs_diff_eq(pose, 1e-9), "{sent:?}");
         // Scan 2's mesh moved here (undoably, as tools do): its placement follows.
         let step = DMat4::from_rotation_translation(glam::DQuat::from_rotation_y(-0.2), DVec3::new(2.0, 0.0, -1.0));

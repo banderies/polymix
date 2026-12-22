@@ -90,7 +90,7 @@ pub fn track_onto(f: &mut FromScan, mesh: &Arc<Mesh>) {
 #[derive(Clone, Debug)]
 pub struct Placement {
     /// Scan 1's name and scan 2's.
-    pub scans: [String; 2],
+    pub scans: polymix_segmentation::ScanPair,
     /// Scan 2's world → scan 1's (RAS mm), as Volumes' Two scans holds it.
     pub pose: DMat4,
     /// Its .tfm's file name and folder (the data of the scan the mesh was made from).
@@ -139,7 +139,7 @@ pub fn placement(scene: &Scene, id: ObjectId) -> Result<Placement, String> {
 
 /// Scan 2's placement on scan 1 as two objects made from the two scans lie (after [`track`]),
 /// wherever the scans' other meshes are.
-pub fn placement_of(scene: &Scene, a: ObjectId, b: ObjectId) -> Result<([String; 2], DMat4), String> {
+pub fn placement_of(scene: &Scene, a: ObjectId, b: ObjectId) -> Result<(polymix_segmentation::ScanPair, DMat4), String> {
     let of = |id| scene.get(id).and_then(|o| o.from_scan.as_ref()).ok_or("one of them was not made in Volumes with two scans open");
     let (f, g) = (of(a)?, of(b)?);
     if f.origin.scans != g.origin.scans || f.origin.scan == g.origin.scan {
@@ -168,6 +168,9 @@ pub fn to_text<'a>(objects: impl Iterator<Item = &'a crate::scene::SceneObject>)
         track_onto(&mut f, &o.mesh);
         s += &format!("object {i}\nscan {}\nscan_1 {}\nscan_2 {}\n", f.origin.scan, one_line(&f.origin.scans[0]), one_line(&f.origin.scans[1]));
         s += &format!("made {}\nto_scene {}\nmoved {}\n", nums(&f.origin.made.to_cols_array()), nums(&f.to_scene.to_cols_array()), nums(&f.moved.to_array()));
+        if f.origin.scans.ids != [0; 2] {
+            s += &format!("ids {} {}\n", f.origin.scans.ids[0], f.origin.scans.ids[1]);
+        }
         if let Some(d) = &f.origin.save_dir {
             s += &format!("dir {}\n", one_line(&d.to_string_lossy()));
         }
@@ -193,6 +196,7 @@ pub fn apply_text(scene: &mut Scene, ids: &[ObjectId], text: &str) {
         to_scene: Option<DMat4>,
         moved: Option<Affine>,
         dir: Option<std::path::PathBuf>,
+        ids: [u64; 2],
     }
     let mat = |v: Vec<f64>| -> Option<DMat4> { <[f64; 16]>::try_from(v).ok().map(|a| DMat4::from_cols_array(&a)).filter(|m| m.is_finite()) };
     let mut r = Rec::default();
@@ -203,6 +207,7 @@ pub fn apply_text(scene: &mut Scene, ids: &[ObjectId], text: &str) {
             "scan" => r.scan = rest.trim().parse().ok().filter(|s| [1, 2].contains(s)),
             "scan_1" => r.names[0] = Some(rest.to_string()),
             "scan_2" => r.names[1] = Some(rest.to_string()),
+            "ids" => r.ids = <[u64; 2]>::try_from(rest.split_whitespace().filter_map(|x| x.parse().ok()).collect::<Vec<u64>>()).unwrap_or_default(),
             "made" => r.made = mat(nums(rest)),
             "to_scene" => r.to_scene = mat(nums(rest)),
             "moved" => r.moved = <[f64; 12]>::try_from(nums(rest)).ok().map(|a| Affine::from_array(&a)),
@@ -211,7 +216,7 @@ pub fn apply_text(scene: &mut Scene, ids: &[ObjectId], text: &str) {
                 let rec = std::mem::take(&mut r);
                 let (Some(i), Some(scan), [Some(a), Some(b)], Some(made), Some(to_scene), Some(moved)) = (rec.object, rec.scan, rec.names, rec.made, rec.to_scene, rec.moved) else { continue };
                 let Some(o) = ids.get(i).and_then(|&id| scene.get_mut(id)) else { continue };
-                let origin = MeshOrigin { scan, scans: [a, b], made, save_dir: rec.dir };
+                let origin = MeshOrigin { scan, scans: polymix_segmentation::ScanPair { names: [a, b], ids: rec.ids }, made, save_dir: rec.dir };
                 o.from_scan = Some(FromScan { origin, to_scene, moved, mesh: o.mesh.clone() });
             }
             _ => {}
@@ -225,7 +230,7 @@ mod tests {
     use glam::DQuat;
 
     fn origin(scan: u8, made: DMat4) -> MeshOrigin {
-        MeshOrigin { scan, scans: ["mri.nii".into(), "cbct.nii".into()], made, save_dir: Some("/data/case 1".into()) }
+        MeshOrigin { scan, scans: polymix_segmentation::ScanPair { names: ["mri.nii".into(), "cbct.nii".into()], ids: [7, 9] }, made, save_dir: Some("/data/case 1".into()) }
     }
 
     /// A mesh made from a scan as Volumes makes it: `world` points (RAS) taken by `made`.
@@ -274,7 +279,7 @@ mod tests {
         for id in [first, second] {
             let p = placement(&s, id).unwrap();
             assert!(p.pose.abs_diff_eq(pose, 1e-9), "{:?}", p.pose);
-            assert_eq!(p.scans, ["mri.nii".to_string(), "cbct.nii".to_string()]);
+            assert_eq!((&p.scans.names, p.scans.ids), (&["mri.nii".to_string(), "cbct.nii".to_string()], [7, 9]));
             assert_eq!(p.file_name, "cbct.nii to mri.nii.tfm");
         }
         // Scan 2's mesh moved and turned in the scene, in two steps, with an edit between.

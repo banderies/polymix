@@ -222,8 +222,8 @@ impl VolumeWorkspace {
                 });
                 self.viewer.catalog_changed_with(&index);
                 self.selection = keep.map_or(Selection::None, Selection::Volume);
-                self.privacy = Privacy::new(self.hide_ids, Some(&c));
-                self.agent_privacy = Arc::new(Privacy::new(true, Some(&c)));
+                self.privacy = Privacy::new(self.hide_ids, Some(&c)).and(&self.privacy);
+                self.agent_privacy = Arc::new(Privacy::new(true, Some(&c)).and(&self.agent_privacy));
                 self.catalog = Some(Arc::new(c));
             }
             Err(e) => {
@@ -350,6 +350,15 @@ impl VolumeWorkspace {
         out
     }
 
+    pub fn catalog(&self) -> Option<&Arc<Catalog>> {
+        self.catalog.as_ref()
+    }
+
+    /// How an image named `name` is shown now (*Hide identifiers*).
+    pub fn shown_name(&self, name: &str) -> String {
+        self.privacy.path(name)
+    }
+
     /// Whether *Hide identifiers* is on (the shell lets agents take screenshots of the image
     /// tabs only then).
     pub fn hides_identifiers(&self) -> bool {
@@ -365,7 +374,7 @@ impl VolumeWorkspace {
 
     fn set_hide(&mut self, hide: bool) {
         self.hide_ids = hide;
-        self.privacy = Privacy::new(hide, self.catalog.as_deref());
+        self.privacy = Privacy::new(hide, self.catalog.as_deref()).and(&self.privacy);
     }
 
     fn kind_shown(&self, k: Kind) -> bool {

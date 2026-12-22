@@ -578,7 +578,7 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "overlay",
-            "Show another image over this one, or compare the two: `choice` is a number or name from segmentation_state's overlay_choices (images of the Volume catalog overlapping this one; resampled onto this grid in the background: app_wait). compare: blend (see-through by opacity), wipe (the first left of a divider at `wipe` 0–1, the second right), toggle (one or the other: showing_second). remove: stop showing it",
+            "Show another image over this one, or compare the two: `choice` is a number or name from segmentation_state's overlay_choices (images of the Browser workspace's catalog overlapping this one; resampled onto this grid in the background: app_wait). compare: blend (see-through by opacity), wipe (the first left of a divider at `wipe` 0–1, the second right), toggle (one or the other: showing_second). remove: stop showing it",
             json!({
                 "choice": {"description": "Index or name in overlay_choices"},
                 "compare": arg::choice(&polymix_imaging::Compare::ALL.map(|c| c.key()), "How the two are shown"),

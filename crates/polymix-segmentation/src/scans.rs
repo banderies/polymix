@@ -387,7 +387,7 @@ impl SegmentationWorkspace {
         let lps = DMat4::from_scale(DVec3::new(-1.0, -1.0, 1.0));
         Some(MeshOrigin {
             scan: if self.scans.editing_second { 2 } else { 1 },
-            scans: [first, second],
+            scans: ScanPair { names: [first, second], ids: self.scan_ids() },
             made: lps * self.to_mesh_world(),
             save_dir: self.source.as_ref().and_then(|s| s.save_dir.clone()),
         })
@@ -396,12 +396,12 @@ impl SegmentationWorkspace {
     /// Place scan 2 as the Mesh tab's meshes of the two scans `scans` (scan 1's name, scan
     /// 2's) are placed: `pose` is scan 2's world → scan 1's (see [`MeshOrigin::placement`]).
     /// An undoable change of the placement.
-    pub fn apply_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) -> Result<String, String> {
+    pub fn apply_mesh_placement(&mut self, scans: &ScanPair, pose: DMat4) -> Result<String, String> {
         if self.scans.other.is_none() {
             return Err(format!("Open {} with {} as scan 2 in Volumes (Two scans), then send the placement again", scans[0], scans[1]));
         }
         let (first, second) = self.scan_labels();
-        if [&first, &second] != [&scans[0], &scans[1]] {
+        if *scans != (ScanPair { names: [first.clone(), second.clone()], ids: self.scan_ids() }) {
             return Err(format!("Those meshes were made from {} (scan 1) and {} (scan 2); the scans open are {first} and {second}", scans[0], scans[1]));
         }
         if !pose.is_finite() || DMat3::from_mat4(pose).determinant() <= 0.0 {
@@ -417,7 +417,7 @@ impl SegmentationWorkspace {
 
     /// [`Self::apply_mesh_placement`], said in the status line (the Mesh tab's Send placement
     /// to Volumes).
-    pub fn take_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) {
+    pub fn take_mesh_placement(&mut self, scans: &ScanPair, pose: DMat4) {
         let r = self.apply_mesh_placement(scans, pose);
         self.say_result(r);
     }
@@ -447,6 +447,14 @@ impl SegmentationWorkspace {
         } else {
             (this, other)
         }
+    }
+
+    /// What tells the two scans apart from others whatever *Hide identifiers* calls them (see
+    /// [`ScanPair`]).
+    fn scan_ids(&self) -> [u64; 2] {
+        let id = |s: Option<&Source>| s.and_then(|s| s.image.as_ref()).map_or(0, |v| ScanPair::id(&v.name));
+        let (this, other) = (id(self.source.as_ref()), id(self.scans.other.as_ref().and_then(|o| o.source.as_ref())));
+        if self.scans.editing_second { [other, this] } else { [this, other] }
     }
 
     /// Open `v` as scan 2 (read in the background), replacing the one open. Scan 1 is brought
@@ -1152,14 +1160,6 @@ impl SegmentationWorkspace {
     /// The images that can be opened as scan 2: the volume, its label, where images made from
     /// it are saved, and whether it is scan 1's patient's.
     pub fn set_scan_choices(&mut self, choices: Vec<(Volume, String, Option<PathBuf>, bool)>) {
-        // The scans open are named as the list names them now (Hide identifiers).
-        let other = self.scans.other.as_mut().and_then(|o| o.source.as_mut());
-        let loading = self.scans.loading.as_mut().map(|(_, s)| s);
-        for s in self.source.as_mut().into_iter().chain(other).chain(loading) {
-            if let Some((_, label, ..)) = choices.iter().find(|(v, ..)| s.is(v)) {
-                s.label.clone_from(label);
-            }
-        }
         self.scans.choices = choices;
     }
 
@@ -1399,15 +1399,49 @@ fn mm(x: f64) -> String {
     }
 }
 
-/// A label made safe for a file name.
+/// The two scans a mesh was made with (scan 1, scan 2): as they were named then, and an id made
+/// from their own names, by which they are known again when *Hide identifiers* names them
+/// otherwise (0: not known, as in older projects; the names count then).
+#[derive(Clone, Debug)]
+pub struct ScanPair {
+    pub names: [String; 2],
+    pub ids: [u64; 2],
+}
+
+impl ScanPair {
+    /// The id of an image by its own name (FNV-1a: the same in every session).
+    pub fn id(name: &str) -> u64 {
+        name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)).max(1)
+    }
+}
+
+impl PartialEq for ScanPair {
+    fn eq(&self, o: &Self) -> bool {
+        (0..2).all(|k| if self.ids[k] != 0 && o.ids[k] != 0 { self.ids[k] == o.ids[k] } else { self.names[k] == o.names[k] })
+    }
+}
+
+impl From<[String; 2]> for ScanPair {
+    fn from(names: [String; 2]) -> Self {
+        Self { names, ids: [0; 2] }
+    }
+}
+
+impl std::ops::Index<usize> for ScanPair {
+    type Output = String;
+    fn index(&self, k: usize) -> &String {
+        &self.names[k]
+    }
+}
+
 /// Where a mesh made from one of two open scans comes from (Make mesh): with it the Mesh tab
 /// can send back how the mesh was moved there, as scan 2's placement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshOrigin {
     /// 1 or 2.
     pub scan: u8,
-    /// The two scans' names when it was made (scan 1's, scan 2's).
-    pub scans: [String; 2],
+    /// The two scans when it was made.
+    pub scans: ScanPair,
     /// That scan's world (RAS mm) → the mesh's coordinates as made (LPS mm, on scan 1 for scan
     /// 2's meshes placed on it).
     pub made: DMat4,
@@ -1562,11 +1596,27 @@ pub(crate) mod tests {
         ws.finish_loading(Ok(v("a")), false);
         ws.source = Some(source("a"));
         ws.finish_second(Ok(v("b")), source("b"));
-        ws.wants_scan_choices();
-        ws.set_overlay_choices(Vec::new());
-        assert!(ws.wants_scan_choices(), "asked for again with the other list");
-        ws.set_scan_choices(vec![(entry("b"), "Image 2".into(), None, true), (entry("a"), "Image 1".into(), None, true)]);
-        assert_eq!(ws.scan_labels(), ("Image 1".to_string(), "Image 2".to_string()));
+        for s in [ws.source.as_mut(), ws.scans.other.as_mut().and_then(|o| o.source.as_mut())].into_iter().flatten() {
+            s.image = Some(Arc::new(entry(&s.name)));
+        }
+        let made = ws.mesh_origin().unwrap();
+        // An overlay over each scan, both read before.
+        for name in ["over a", "over b"] {
+            let values = vec![0.0; 512];
+            ws.state.as_mut().unwrap().fusion = Some(polymix_imaging::Fusion { source: name.into(), ..polymix_imaging::Fusion::new(name, values, polymix_imaging::ColourMap::Hot) });
+            ws.switch_scan().unwrap();
+        }
+        let hidden = |n: &str| n.replace('a', "1").replace('b', "2");
+        ws.name_images(&hidden);
+        assert_eq!(ws.scan_labels(), ("1".to_string(), "2".to_string()));
+        assert_eq!(ws.state.as_ref().unwrap().fusion.as_ref().unwrap().name, "over 1");
+        assert_eq!(ws.scans.other.as_ref().unwrap().state.as_ref().unwrap().fusion.as_ref().unwrap().name, "over 2");
+        // Meshes made before are still these scans', and other scans' are not.
+        assert_eq!(ws.mesh_origin().unwrap().scans, made.scans);
+        assert!(ws.apply_mesh_placement(&made.scans, DMat4::IDENTITY).is_ok());
+        assert!(ws.apply_mesh_placement(&["x".to_string(), "2".to_string()].into(), DMat4::IDENTITY).is_err());
+        ws.name_images(&|n| n.to_string());
+        assert_eq!(ws.scan_labels(), ("a".to_string(), "b".to_string()));
     }
 
     #[test]
@@ -1743,7 +1793,7 @@ pub(crate) mod tests {
         // (undoable); one from other scans, or a mirror, is refused.
         let shift = DMat4::from_translation(DVec3::new(-3.0, 1.0, 0.5));
         let sent = MeshOrigin::placement((&o1, DMat4::IDENTITY), (&o2, shift));
-        assert!(ws.apply_mesh_placement(&["other".into(), o1.scans[1].clone()], sent).unwrap_err().contains("made from other"));
+        assert!(ws.apply_mesh_placement(&["other".to_string(), o1.scans[1].clone()].into(), sent).unwrap_err().contains("made from other"));
         assert!(ws.apply_mesh_placement(&o1.scans, DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0))).is_err());
         let said = ws.apply_mesh_placement(&o1.scans, sent).unwrap();
         assert!(said.contains("moved 3.20 mm"), "{said}");

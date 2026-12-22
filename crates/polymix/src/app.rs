@@ -981,7 +981,7 @@ pub struct MeshWorkspace {
     pub(crate) to_segmentation: Vec<(String, Mesh)>,
     /// Scan 2's placement for Volumes (Send placement to Volumes): the two scans'
     /// names and scan 2's world → scan 1's. Taken by the shell.
-    pub(crate) to_segmentation_placement: Option<([String; 2], glam::DMat4)>,
+    pub(crate) to_segmentation_placement: Option<(polymix_segmentation::ScanPair, glam::DMat4)>,
     /// The object whose placement Save placement… writes when its file panel answers.
     placement_for: Option<ObjectId>,
     /// The Volumes tab's image as slices among the meshes.
@@ -1526,7 +1526,7 @@ impl MeshWorkspace {
 
     /// Scan 2's placement sent to the Volumes workspace (Send placement to
     /// Volumes), taken by the shell.
-    pub fn take_placement_for_segmentation(&mut self) -> Option<([String; 2], glam::DMat4)> {
+    pub fn take_placement_for_segmentation(&mut self) -> Option<(polymix_segmentation::ScanPair, glam::DMat4)> {
         // Asked for by a tool as it was accepted (Register Centerlines).
         if let Some(p) = self.scene.send_placement.take() {
             self.to_segmentation_placement = Some(p);

@@ -330,7 +330,7 @@ impl Measurement {
                     return None;
                 }
                 let x = vol.get(v[0] as usize, v[1] as usize, v[2] as usize);
-                x.is_finite().then(|| RegionStats { voxels: 1, area_mm2: 0.0, volume_mm3: None, mean: x as f64, sd: 0.0, min: x, max: x })
+                x.is_finite().then_some(RegionStats { voxels: 1, area_mm2: 0.0, volume_mm3: None, mean: x as f64, sd: 0.0, min: x, max: x })
             }
             MeasureTool::Region | MeasureTool::Ellipse | MeasureTool::Freehand => {
                 let inside = self.inside(vol);
@@ -348,8 +348,9 @@ impl Measurement {
                         let outline = self.outline(vol);
                         let (mut lo, mut hi) = bounds(vol, outline.iter().chain(&self.points).copied(), 1.0)?;
                         (lo[axes.slice], hi[axes.slice]) = (self.slice, self.slice);
-                        let s = vol.geometry.spacing;
-                        gather(vol, lo, hi, |w| inside((w - c).dot(b0), (w - c).dot(b1))).stats(Some(s[axes.across] * s[axes.down]), None)
+                        // (A pixel of a sheared grid is a parallelogram.)
+                        let pixel = to_world.col(axes.across).truncate().cross(to_world.col(axes.down).truncate()).length();
+                        gather(vol, lo, hi, |w| inside((w - c).dot(b0), (w - c).dot(b1))).stats(Some(pixel), None)
                     }
                 }
             }
@@ -360,7 +361,12 @@ impl Measurement {
                 let (reach, p) = (DVec3::from(reach), self.points[0]);
                 let (lo, hi) = bounds(vol, [p - reach, p + reach].into_iter(), 0.0)?;
                 let r = self.value;
-                gather(vol, lo, hi, |w| w.distance(c) <= r + 1e-9).stats(None, Some(cell))
+                let mut stats = gather(vol, lo, hi, |w| w.distance(c) <= r + 1e-9).stats(None, Some(cell))?;
+                // Wholly in the image: the ball's own volume (few voxels tell it badly).
+                if (0..3).all(|a| p[a] - reach[a] >= -0.5 && p[a] + reach[a] <= vol.dims[a] as f64 - 0.5) {
+                    stats.volume_mm3 = Some(4.0 / 3.0 * std::f64::consts::PI * r.powi(3));
+                }
+                Some(stats)
             }
             MeasureTool::Freehand3d => {
                 // The voxels nearest to a plane drawn on, within an outline on it.
@@ -375,6 +381,22 @@ impl Measurement {
                         (flat[0].dot(b2), Polygon::new(flat.iter().map(|d| (d.dot(b0), d.dot(b1))).collect()))
                     })
                     .collect();
+                if let Some(f) = self.frame {
+                    // Turned: the planes' (interpolated) pixels, each plane's once.
+                    let mut sum = Sum::default();
+                    for (k, (z, _)) in rings.iter().enumerate() {
+                        let on = |o: f64| (o - z).abs() <= thick;
+                        if rings[..k].iter().any(|(o, _)| on(*o)) {
+                            continue;
+                        }
+                        let here: Vec<&Polygon> = rings.iter().filter(|(o, _)| on(*o)).map(|(_, p)| p).collect();
+                        let g = ObliqueGrid::new(vol, f, to_world.inverse().transform_point3(c + b2 * *z));
+                        let (cu, cv, _) = g.pixel(c);
+                        let values = g.sample_masked(vol, |u, v| here.iter().any(|p| p.contains((u - cu) * g.px, (v - cv) * g.px)));
+                        sum = values.iter().fold(sum, |s, &x| s.with(x));
+                    }
+                    return sum.stats(None, Some(thick_px(vol, f, self.points[0]).powi(3)));
+                }
                 let (lo, hi) = bounds(vol, self.points.iter().copied(), 1.0)?;
                 gather(vol, lo, hi, |w| {
                     let d = w - c;
@@ -390,7 +412,7 @@ impl Measurement {
     /// Between one slice of its plane and the next (mm).
     fn thickness(&self, vol: &LoadedVolume) -> f64 {
         match self.frame {
-            Some(f) => ObliqueGrid::new(vol, f, self.points[0]).px,
+            Some(f) => thick_px(vol, f, self.points[0]),
             None => vol.geometry.spacing[plane_axes(&vol.geometry, self.plane).slice],
         }
     }
@@ -427,11 +449,11 @@ impl Measurement {
             MeasureTool::TwoLines => format!("{:.1}° / {second:.1}°", self.value),
             MeasureTool::Arrow | MeasureTool::Text | MeasureTool::Circle => String::new(),
             _ => match &self.stats {
-                None => "outside the image".into(),
+                None => "no voxels inside".into(),
                 Some(s) if self.tool == MeasureTool::Point => format!("value {}", num(s.mean)),
                 Some(s) => {
                     let size = s.volume_mm3.map_or_else(|| format!("{:.1} mm²", s.area_mm2), volume_text);
-                    format!("{size} · mean {} ± {} ({} – {}), {} {}", num(s.mean), num(s.sd), num(s.min as f64), num(s.max as f64), s.voxels, if self.frame.is_some() && s.volume_mm3.is_none() { "samples" } else { "voxels" })
+                    format!("{size} · mean {} ± {} ({} – {}), {} {}", num(s.mean), num(s.sd), num(s.min as f64), num(s.max as f64), s.voxels, if self.frame.is_some() && self.tool != MeasureTool::Sphere { "samples" } else { "voxels" })
                 }
             },
         };
@@ -990,7 +1012,7 @@ impl Measurements {
     /// The left button's clicks and drags in the views, for the tool in use or a measurement
     /// grabbed, and right clicks on measurements.
     pub fn input(&mut self, vol: &LoadedVolume, responses: &[(Plane, SliceResponse)]) {
-        self.over = responses.iter().find(|(_, r)| r.response.contains_pointer()).map(|(_, r)| r.map);
+        self.over = responses.iter().find(|(_, r)| r.response.hovered()).map(|(_, r)| r.map);
         let Some(ctx) = responses.first().map(|(_, r)| r.response.ctx.clone()) else { return };
         let (down, others, latest) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.pointer.latest_pos()));
         for (_, r) in responses.iter().filter(|(_, r)| r.response.secondary_clicked()) {
@@ -1000,6 +1022,11 @@ impl Measurements {
         }
         let dragged = responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v)));
         let clicked = responses.iter().find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v)));
+        // (⌥ + drag turns the planes: it draws and moves nothing.)
+        if self.stroke.is_none() && self.grab.is_none() && dragged.is_some() && ctx.input(|i| i.modifiers.alt) {
+            self.spoiled = true;
+        }
+        let dragged = dragged.filter(|_| !self.spoiled);
         // One already there, dragged.
         if let (None, Some((map, from)), Some((item, part)), false) = (&self.grab, dragged, self.hot, others) {
             if let (None, Some(was)) = (&self.stroke, self.items.get(item).cloned()) {
@@ -1062,7 +1089,11 @@ impl Measurements {
                     }
                 }
                 Some(_) => {}
-                None => self.stroke = Some(Press { map, points: vec![v] }),
+                None => {
+                    self.stroke = Some(Press { map, points: vec![v] });
+                    // (What is drawn has to be seen.)
+                    self.used = true;
+                }
             }
         }
         if down {
@@ -1083,6 +1114,12 @@ impl Measurements {
                 }
                 return;
             }
+            if tool == MeasureTool::Point {
+                // One point, also when the pointer slipped.
+                self.on(&s.map);
+                self.push(vol, tool, &s.map, b, false);
+                return;
+            }
             if at(a).distance(at(b)) > STILL {
                 // A line drawn; or the end of one whose start was clicked.
                 self.on(&s.map);
@@ -1091,7 +1128,8 @@ impl Measurements {
                     _ => self.pending.len() % 2 == 1,
                 };
                 if !begun {
-                    self.push(vol, tool, &s.map, a, true);
+                    // (Also where the line before it ended.)
+                    self.place(vol, tool, &s.map, a, true);
                 }
                 self.push(vol, tool, &s.map, b, true);
                 return;
@@ -1116,6 +1154,10 @@ impl Measurements {
         if self.pending.last().is_some_and(near) {
             return;
         }
+        self.place(vol, tool, map, v, drawn);
+    }
+
+    fn place(&mut self, vol: &LoadedVolume, tool: MeasureTool, map: &ViewMap, v: DVec3, drawn: bool) {
         self.used = true;
         self.pending.push(v);
         // A click places a region of the size set, and a text without an arrow.
@@ -1139,6 +1181,7 @@ impl Measurements {
 
     fn finish(&mut self, vol: &LoadedVolume, tool: MeasureTool, map: &ViewMap, points: Vec<DVec3>) {
         self.used = true;
+        self.keep_text();
         // Another outline of the 3D region.
         if let (MeasureTool::Freehand3d, Some(m)) = (tool, self.open.and_then(|k| self.items.get_mut(k)).filter(|m| m.parallel(map))) {
             m.rings.push(points.len());
@@ -1294,7 +1337,11 @@ impl Measurements {
         // A press anywhere else closes it.
         close |= ctx.cumulative_frame_nr() > since && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
         if write {
-            self.typing = Some(Typing { item: k, text: m.note.clone(), at, new: false, focused: false });
+            let gone = self.keep_text();
+            let item = k - gone.is_some_and(|g| g < k) as usize;
+            if let Some(m) = self.items.get(item).filter(|_| gone != Some(k)) {
+                self.typing = Some(Typing { item, text: m.note.clone(), at, new: false, focused: false });
+            }
         }
         if delete {
             self.remove(k);
@@ -1324,33 +1371,42 @@ impl Measurements {
             self.cancel_pending();
             return;
         }
-        let Some(t) = self.typing.take() else { return };
-        let Some(m) = self.items.get_mut(t.item) else { return };
+        self.keep_text();
+    }
+
+    /// Close the text field and keep what was typed; the text it was for goes when nothing was
+    /// (its index is returned then).
+    fn keep_text(&mut self) -> Option<usize> {
+        let t = self.typing.take()?;
+        let m = self.items.get_mut(t.item)?;
         m.note = t.text.trim().to_string();
-        if m.note.is_empty() && m.tool == MeasureTool::Text {
+        let gone = m.note.is_empty() && m.tool == MeasureTool::Text;
+        if gone {
             self.remove(t.item);
         }
+        gone.then_some(t.item)
     }
 
     /// The tools used most, as pictures, and the menu of them all: for a toolbar. (Always as
     /// wide, whichever is in use: a toolbar that wraps must not move the views.)
     pub fn tool_buttons(&mut self, ui: &mut egui::Ui) {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for t in BUTTONS {
-                let on = self.tool == Some(t);
-                let (rect, r) = ui.allocate_exact_size(vec2(24.0, 22.0), egui::Sense::click());
-                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, t.label()));
-                let look = ui.style().interact_selectable(&r, on);
-                if on || r.hovered() || r.has_focus() {
-                    ui.painter().rect_filled(rect, 4.0, look.weak_bg_fill);
-                }
-                icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(14.0)), t, look.text_color());
-                if r.on_hover_text(format!("{}: {}", t.label(), t.hint())).clicked() {
-                    self.choose(if on { None } else { Some(t) });
-                }
+        // (In one piece, so that a wrapped toolbar keeps them in a row.)
+        let size = vec2(24.0, 22.0);
+        let (row, _) = ui.allocate_exact_size(vec2((size.x + 2.0) * BUTTONS.len() as f32 - 2.0, size.y), egui::Sense::hover());
+        for (k, t) in BUTTONS.into_iter().enumerate() {
+            let on = self.tool == Some(t);
+            let rect = Rect::from_min_size(row.min + vec2(k as f32 * (size.x + 2.0), 0.0), size);
+            let r = ui.interact(rect, ui.scope_id().with(("measure.tool", t.key())), egui::Sense::click());
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, t.label()));
+            let look = ui.style().interact_selectable(&r, on);
+            if on || r.hovered() || r.has_focus() {
+                ui.painter().rect_filled(rect, 4.0, look.weak_bg_fill);
             }
-        });
+            icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(14.0)), t, look.text_color());
+            if r.on_hover_text(format!("{}: {}", t.label(), t.hint())).clicked() {
+                self.choose(if on { None } else { Some(t) });
+            }
+        }
         let other = self.tool.is_some_and(|t| !BUTTONS.contains(&t));
         let title = egui::RichText::new("Measure ▾");
         ui.menu_button(if other { title.color(ui.visuals().selection.stroke.color).background_color(ui.visuals().selection.bg_fill) } else { title }, |ui| {
@@ -1383,8 +1439,9 @@ impl Measurements {
     }
 
     /// The list of measurements, each with a button to remove it; Copy puts them on the
-    /// clipboard as text. Returns where to go to see the one clicked (voxel coordinates).
-    pub fn list(&mut self, ui: &mut egui::Ui) -> Option<DVec3> {
+    /// clipboard as text. Returns where to go to see the one clicked (voxel coordinates, inside
+    /// the image of size `dims`).
+    pub fn list(&mut self, ui: &mut egui::Ui, dims: [usize; 3]) -> Option<DVec3> {
         if self.items.is_empty() {
             ui.weak("Measure ▾ (in the toolbar) has distances, angles, regions of interest and annotations for the slice views.");
             return None;
@@ -1398,7 +1455,10 @@ impl Measurements {
                 let text = m.text();
                 let line = format!("{} · {}{}{text}", m.tool.label(), m.place(), if text.is_empty() { "" } else { ": " });
                 if ui.add(egui::Label::new(line).wrap().sense(egui::Sense::click())).on_hover_text("Click: go to it").clicked() {
-                    go = Some(m.points[0]);
+                    // (Points beside a turned plane's image are outside it.)
+                    let last = DVec3::from(dims.map(|n| n as f64 - 1.0));
+                    let inside = |p: &&DVec3| p.cmpge(DVec3::ZERO).all() && p.cmple(last).all();
+                    go = Some(m.points.iter().find(inside).unwrap_or(&m.points[0]).clamp(DVec3::ZERO, last));
                 }
             });
         }
@@ -1425,6 +1485,11 @@ impl Measurements {
             _ => None,
         }
     }
+}
+
+/// Between the planes of a turned stack through `at`: a pixel of theirs.
+fn thick_px(vol: &LoadedVolume, frame: Frame, at: DVec3) -> f64 {
+    ObliqueGrid::new(vol, frame, at).px
 }
 
 /// A tool in the menu: its picture and name.
@@ -1678,6 +1743,11 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_with(events, Default::default());
+        }
+
+        fn frame_with(&mut self, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
             let time = self.ctx.input(|i| i.time) + 0.4;
             let input = egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))), events, ..Default::default() };
             let ctx = self.ctx.clone();
@@ -1828,6 +1898,88 @@ mod tests {
         b.frame(vec![Bench::press(q, egui::PointerButton::Primary, false)]);
         b.frame(vec![]);
         assert_eq!(b.m.items.len(), 2);
+    }
+
+    #[test]
+    fn slips_and_second_strokes_do_what_was_meant() {
+        let mut b = Bench::new();
+        b.frame(vec![]);
+        // A point stays one point when the pointer slips.
+        b.m.choose(Some(MeasureTool::Point));
+        b.drag(&[(10.0, 10.0), (11.5, 10.0)]);
+        assert_eq!(b.m.items.len(), 1);
+        // The second line may start where the first one ended.
+        b.m.choose(Some(MeasureTool::Ratio));
+        b.drag(&[(20.0, 20.0), (40.0, 20.0)]);
+        b.drag(&[(40.0, 20.0), (40.0, 30.0)]);
+        assert_eq!(b.m.items.len(), 2);
+        assert!((b.m.items[1].value / b.m.items[1].second.unwrap() - 2.0).abs() < 0.05, "{:?}", b.m.items[1]);
+        // A text not ended by Enter is kept when the next is placed, by a click or a drag.
+        b.m.choose(Some(MeasureTool::Text));
+        b.click(10.0, 50.0);
+        b.frame(vec![egui::Event::Text("PICA".into())]);
+        b.click(50.0, 50.0);
+        b.frame(vec![egui::Event::Text("SCA".into())]);
+        b.drag(&[(10.0, 40.0), (20.0, 40.0)]);
+        b.click(50.0, 10.0);
+        let notes: Vec<String> = b.m.items[2..].iter().map(|m| m.note.clone()).collect();
+        assert_eq!(notes, ["PICA", "SCA", ""], "and one left empty goes");
+        b.m.cancel_pending();
+        // ⌥ + drag turns the planes, and measures nothing.
+        let n = b.m.items.len();
+        b.m.choose(Some(MeasureTool::Ruler));
+        let alt = egui::Modifiers::ALT;
+        let (p, q) = (b.at(45.0, 30.0), b.at(45.0, 45.0));
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: alt };
+        for events in [vec![egui::Event::PointerMoved(p)], vec![press(p, true)], vec![egui::Event::PointerMoved(q)], vec![press(q, false)], vec![]] {
+            b.frame_with(events, alt);
+        }
+        assert_eq!(b.m.items.len(), n);
+        assert!(b.state.frames.is_some());
+    }
+
+    #[test]
+    fn sizes_on_awkward_grids() {
+        // A grid sheared by a gantry tilt of 20°: a circle's area stays the circle's.
+        let (sin, cos) = 20f64.to_radians().sin_cos();
+        let m = glam::DMat4::from_cols((DVec3::X * 0.5).extend(0.0), (DVec3::Y * 0.5).extend(0.0), (DVec3::new(0.0, sin, cos) * 0.5).extend(0.0), glam::DVec4::W);
+        let v = LoadedVolume::from_values("t", [60, 60, 60], vec![1.0; 216_000], Geometry::from_affine([60, 60, 60, 1], m));
+        let c = DVec3::splat(30.0);
+        let r = measure(&v, MeasureTool::Region, Plane::Sagittal, 30, vec![c, c + DVec3::Y * 20.0]);
+        assert!((r.stats.as_ref().unwrap().area_mm2 / (std::f64::consts::PI * 100.0) - 1.0).abs() < 0.02, "{:?}", r.stats);
+        // A ball thinner than the slices has its own volume.
+        let v = vol();
+        let c = DVec3::new(10.0, 10.0, 2.0);
+        let ball = measure(&v, MeasureTool::Sphere, Plane::Axial, 2, vec![c, c + DVec3::X * 2.0]);
+        assert!((ball.stats.unwrap().volume_mm3.unwrap() - 4.0 / 3.0 * std::f64::consts::PI).abs() < 1e-6);
+        // Too flat to hold a voxel, inside the image: not said to be outside it.
+        let flat = measure(&v, MeasureTool::Ellipse, Plane::Axial, 2, vec![c + DVec3::Y * 0.5, c + DVec3::new(4.0, 0.5, 0.0)]);
+        assert_eq!(flat.text(), "no voxels inside");
+        // Drawn by hand in 3D on a plane turned in itself, between the thick slices.
+        let frame = crate::oblique::rotated(crate::slice_view::grid_frames(&v)[0], DVec3::Z, 0.3);
+        for z in [2.0, 2.25, 2.5] {
+            let ring = [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)].map(|(x, y)| DVec3::new(x, y, z)).to_vec();
+            let m = measure_oblique(&v, MeasureTool::Freehand3d, Plane::Axial, frame, ring);
+            let mm3 = m.stats.unwrap().volume_mm3.unwrap();
+            assert!((mm3 / 12.5 - 1.0).abs() < 0.1, "{mm3} at {z}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_toolbar_keeps_the_tools_in_a_row() {
+        let ctx = egui::Context::default();
+        for width in [150.0, 220.0, 400.0, 900.0] {
+            let mut height = 0.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let r = ui.horizontal_wrapped(|ui| {
+                    ui.label("The image's name");
+                    Measurements::default().tool_buttons(ui);
+                });
+                height = r.response.rect.height();
+            });
+            assert!(height < 90.0, "{height} at {width}");
+        }
     }
 
     #[test]

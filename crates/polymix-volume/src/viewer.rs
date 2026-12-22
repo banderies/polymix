@@ -58,8 +58,9 @@ pub struct Viewer {
     views: [SliceView; 3],
     pub measure: Measurements,
     fusion_job: Option<Load<Fusion>>,
-    /// The image compared (or being read): its name follows the choices'.
-    compared: Option<Volume>,
+    /// The own names (not masked) of the image shown and of the one loading.
+    name: String,
+    loading_name: String,
     pub error: Option<String>,
     smooth: bool,
     crosshair: bool,
@@ -69,7 +70,7 @@ pub struct Viewer {
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, compared: None, error: None, smooth: true, crosshair: true, info: true }
+        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), error: None, smooth: true, crosshair: true, info: true }
     }
 }
 
@@ -106,6 +107,7 @@ impl Viewer {
         let v = v.clone();
         self.failed = None;
         self.error = None;
+        self.loading_name.clone_from(&v.name);
         // (No progress is shown for it: only the stop.)
         self.loading = Some((k, Load::spawn("Loading the viewer's image", ctx, move |go_on| load_volume(&v, MAX_VOXELS, go_on))));
     }
@@ -114,14 +116,13 @@ impl Viewer {
     /// still loading is stopped.
     pub fn compare_with(&mut self, other: Volume, label: String, ctx: &egui::Context) {
         let Some((_, vol)) = self.volume.clone() else { return };
-        self.compared = Some(other.clone());
         self.fusion_job = Some(Load::spawn("Loading the image to compare", ctx, move |go_on| {
             let o = load_volume(&other, MAX_VOXELS, go_on)?;
             // Replaced while it loaded: no resampling either.
             if !go_on(1.0) {
                 anyhow::bail!("cancelled");
             }
-            Ok(Fusion::new(label, Fusion::resampled(&vol, &o), ColourMap::Hot))
+            Ok(Fusion { source: other.name.clone(), ..Fusion::new(label, Fusion::resampled(&vol, &o), ColourMap::Hot) })
         }));
     }
 
@@ -169,6 +170,7 @@ impl Viewer {
                     }
                     self.state = Some(state);
                     self.volume = Some((k, v));
+                    self.name = std::mem::take(&mut self.loading_name);
                     self.stale = false;
                     // A comparison still loading was resampled onto the image just replaced:
                     // it stops instead of landing over this one.
@@ -200,15 +202,14 @@ impl Viewer {
         self.ui_with(ui, name, choices, &|e| e.to_string())
     }
 
-    /// [`Viewer::ui`], with an error shown as `mask` gives it: a loader's error names the
-    /// file, and its path may hold a patient's name (Hide identifiers).
+    /// [`Viewer::ui`], with errors and images' names shown as `mask` gives them: a loader's
+    /// error names the file, and its path may hold a patient's name (Hide identifiers).
+    /// `name` is the image selected's.
     pub fn ui_with(&mut self, ui: &mut egui::Ui, name: &str, choices: &[(Volume, String)], mask: &dyn Fn(&str) -> String) -> Option<usize> {
         let mut pick = None;
         // (Hide identifiers renames the image compared too.)
-        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
-            if let Some((_, label)) = self.compared.as_ref().and_then(|c| choices.iter().find(|(v, _)| v == c)).filter(|c| c.1 != f.name) {
-                f.name.clone_from(label);
-            }
+        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|f| !f.source.is_empty()) {
+            f.name = mask(&f.source);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(name).strong());
@@ -298,7 +299,8 @@ impl Viewer {
                 polymix_imaging::Compare::Wipe => 0.5,
                 polymix_imaging::Compare::Toggle => f.showing as u8 as f32,
             });
-            let mut names = vec![(name.to_string(), 1.0 - shows)];
+            // (The image shown, which is not the one selected while that one loads or cannot be read.)
+            let mut names = vec![(mask(&self.name), 1.0 - shows)];
             names.extend(state.fusion.as_ref().map(|f| (format!("+ {}", f.name), shows)));
             let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend).map(|f| &mut f.opacity);
             for m in &maps {
@@ -539,5 +541,23 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(false), "the comparison saw the stop");
         v.tick();
         assert!(v.state.as_ref().is_some_and(|s| s.fusion.is_none()) && v.error.is_none());
+    }
+
+    #[test]
+    fn the_views_name_the_image_they_show() {
+        let (dir, _, ramp) = ramp("names");
+        let ctx = egui::Context::default();
+        let mut v = Viewer::default();
+        v.show(0, &ramp, &ctx);
+        assert_eq!(v.name, "", "nothing is shown yet");
+        settle(&mut v);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(v.name, "ramp");
+        // Another is selected, and cannot be read: the image that stays up keeps its name.
+        v.show(1, &unreadable(), &ctx);
+        assert_eq!(v.name, "ramp");
+        settle(&mut v);
+        assert!(v.error.is_some());
+        assert_eq!(v.name, "ramp");
     }
 }

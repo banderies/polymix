@@ -2,7 +2,7 @@
 
 Ideas for the Browser tab's *Prepare image* that are parked until the vessel workflow needs
 them (discussed 2026-10-19). Each entry says what goes wrong without it, how to build it and
-where it plugs in. What exists today: [segmentation_tools.md §7](segmentation_tools.md#7-image-preparation--volume-tab).
+where it plugs in. What exists today: [segmentation_tools.md §7](segmentation_tools.md#7-image-preparation--browser-tab).
 Ordered by value for brain vessels → CFD.
 
 ## 1. Regular slice geometry on load (CT and MR)
@@ -127,6 +127,8 @@ first, no model needed. The result is a label map usable as N4's mask, an editab
 (with *Mask volume*) to blank the image outside.
 
 ## Also
+
+- Viewer features Visage 7 has and Polymix does not: [visage_gaps.md](visage_gaps.md).
 
 - **A viewer in the Browser tab, before / after comparison** (§8 of the tracking doc): tuning
   any of the above on a thumbnail is hard.

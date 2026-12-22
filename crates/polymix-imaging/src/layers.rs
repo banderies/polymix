@@ -206,7 +206,11 @@ impl PartialEq for Placed {
 /// image has no value (outside a placed image) the first shows alone.
 #[derive(Clone, Debug)]
 pub struct Fusion {
+    /// As shown (identifiers masked when hidden).
     pub name: String,
+    /// Its image's own name, from which `name` is made anew when *Hide identifiers* changes;
+    /// empty when not known. Never shown.
+    pub source: String,
     /// One per voxel of the first image, in its voxel order (empty when `placed`).
     pub values: Arc<Vec<f32>>,
     pub range: (f32, f32),
@@ -240,7 +244,7 @@ impl Fusion {
     /// As [`Self::new`], for values already shared (with their range and automatic window,
     /// as `new` finds them).
     pub fn from_shared(name: impl Into<String>, values: Arc<Vec<f32>>, range: (f32, f32), auto_window: (f64, f64), colour_map: ColourMap) -> Self {
-        Self { name: name.into(), values, range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false, placed: None }
+        Self { name: name.into(), source: String::new(), values, range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false, placed: None }
     }
 
     /// `volume` on its own grid, placed over the first image by `to_voxel` (the first image's
@@ -561,15 +565,23 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
         painter.galley(at, galley, colour);
     }
     let Some(value) = corner.fade else { return false };
-    let height = FADE_HEIGHT.min(view.bottom() - y - 60.0);
+    let mut height = FADE_HEIGHT.min(view.bottom() - y - 60.0);
     if height < 36.0 {
         return false;
     }
-    let rect = Rect::from_min_size(pos2(view.left() + 6.0, y + 6.0), vec2(22.0, height));
+    // Clear of the patient's direction, halfway down the left edge: above it, or beside it.
+    let (mut x, above) = (view.left() + 6.0, view.center().y - 12.0 - (y + 6.0));
+    if above >= height.min(48.0) {
+        height = height.min(above);
+    } else {
+        x += 18.0;
+    }
+    let rect = Rect::from_min_size(pos2(x, y + 6.0), vec2(22.0, height));
     let response = ui.interact(rect, ui.scope_id().with(("view_fade", id)), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(4.0, height - 14.0));
     let before = *value;
-    if let Some(p) = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on() || response.clicked()) {
+    let left = ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
+    if let Some(p) = response.interact_pointer_pos().filter(|_| (left && response.is_pointer_button_down_on()) || response.clicked()) {
         *value = ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0);
     }
     if response.double_clicked() {
@@ -605,6 +617,40 @@ mod tests {
     use super::*;
     use glam::DVec3;
     use mm_volume::geometry::Geometry;
+
+    /// The slider over an MPR line takes the left button alone: the line under it stays.
+    #[test]
+    fn the_corner_slider_moves_nothing_under_it() {
+        let g = Geometry::from_axes([60, 60, 60, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = LoadedVolume::from_values("t", [60; 3], vec![1.0; 216_000], g);
+        let (ctx, mut state, mut view) = (egui::Context::default(), crate::ViewState::new(&vol), crate::SliceView::new(crate::PLANES[0]));
+        state.mpr = true;
+        state.cursor.y = 50.0;
+        let (names, mut fade, mut map) = ([("a".to_string(), 0.5), ("b".to_string(), 0.5)], 0.5, None);
+        let mut frame = |state: &mut crate::ViewState, fade: &mut f32, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let r = view.ui(ui, &vol, state, None, &crate::SliceOptions::default());
+                view_corner(ui, "t", r.map.rect, Corner { names: &names, fade: Some(fade) });
+                map = Some(r.map);
+            });
+            map.unwrap()
+        };
+        frame(&mut state, &mut fade, vec![]);
+        let map = frame(&mut state, &mut fade, vec![]);
+        let line = map.project(state.cursor).0.y;
+        assert!((75.0..135.0).contains(&line), "the line crosses the slider: {line}");
+        let (p, q) = (egui::pos2(map.rect.left() + 17.0, line), egui::pos2(map.rect.left() + 17.0, line + 25.0));
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            let (cursor, before) = (state.cursor, fade);
+            for events in [vec![egui::Event::PointerMoved(p)], vec![press(p, true)], vec![egui::Event::PointerMoved(q)], vec![press(q, false)], vec![]] {
+                frame(&mut state, &mut fade, events);
+            }
+            assert_eq!((state.cursor, fade != before), (cursor, button == egui::PointerButton::Primary), "{button:?}");
+            assert!(state.frames.is_none());
+        }
+    }
 
     #[test]
     fn colour_maps_run_from_dark_to_bright() {

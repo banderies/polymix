@@ -74,7 +74,7 @@ images under *Derived images* and can be segmented like any other image. *Viewer
 selected image in three planes under the browser; *Compare with* puts another image over it
 or beside it (blend, a wipe with a divider, or toggle with T), e.g. before and after N4.
 
-**Volumes** shows the image selected in Volume: axial, sagittal and coronal planes with
+**Volumes** shows the image selected in Browser: axial, sagittal and coronal planes with
 a shared crosshair, and a 3D view (maximum intensity projection, volume rendering, or the
 surface above a threshold). Segments are drawn over the image and as surfaces in 3D. The
 effects follow 3D Slicer's Segment Editor (keys too: 1–0 / ⇧1–⇧0 effects, ` the one

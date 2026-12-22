@@ -278,7 +278,7 @@ pub struct Scene {
     pub last_tool_frame: Option<ToolFrame>,
     /// A tool moved this object, made from one of two scans, and was asked to send the
     /// placement to Volumes: the workspace does so next (not kept).
-    pub send_placement: Option<([String; 2], glam::DMat4)>,
+    pub send_placement: Option<(polymix_segmentation::ScanPair, glam::DMat4)>,
     /// The transforms made to the objects while they are tracked (the Transforms browser).
     pub transforms: crate::transforms::TransformLog,
     /// Grounded parts and the joints between parts (Assemble). Part of the history: undo

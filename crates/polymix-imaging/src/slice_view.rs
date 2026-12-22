@@ -956,7 +956,7 @@ impl SliceView {
     /// other controls and the tools do not get it then).
     fn drag_planes(&mut self, ui: &egui::Ui, response: &egui::Response, vol: &LoadedVolume, map: &ViewMap, state: &mut ViewState, busy: bool) -> bool {
         let (pressed, down, others, press, pos, modifiers) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.pointer.press_origin(), i.pointer.latest_pos(), i.modifiers));
-        if let (true, Some(p), false) = (pressed && response.contains_pointer() && !others, press, modifiers.any()) {
+        if let (true, Some(p), false) = (pressed && response.is_pointer_button_down_on() && !others, press, modifiers.any()) {
             let scouts = mpr::scouts(map, vol, state);
             self.grab = mpr::hit(&scouts, p, busy).map(|part| Grab::new(part, p, *map, &scouts, vol, state));
         }

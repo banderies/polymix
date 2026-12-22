@@ -666,7 +666,7 @@ mod tests {
         let id = scene.add("lumen · scan 2", lay(ct));
         let lps = DMat4::from_scale(DVec3::new(-1.0, -1.0, 1.0));
         for o in scene.objects.iter_mut() {
-            let origin = MeshOrigin { scan: if o.id == fixed { 1 } else { 2 }, scans: ["mri".into(), "cbct".into()], made: lps, save_dir: None };
+            let origin = MeshOrigin { scan: if o.id == fixed { 1 } else { 2 }, scans: ["mri".to_string(), "cbct".to_string()].into(), made: lps, save_dir: None };
             o.from_scan = Some(FromScan::new(origin, flip_zy_matrix(), o.mesh.clone()));
         }
         scene.active = Some(id);
