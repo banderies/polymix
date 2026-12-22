@@ -527,7 +527,14 @@ impl SegmentationWorkspace {
             self.mpr_switch(ui);
             let (Some(v), Some(state)) = (&self.volume, &mut self.state) else { return };
             ui.separator();
+            // (The slab's thickness keeps its room while there is none, and as it grows: a slab
+            // opened by its triangles must not wrap the toolbar and move the views meanwhile.)
+            let width = std::mem::replace(&mut ui.spacing_mut().interact_size.x, 66.0);
             polymix_imaging::layers::display_controls(ui, "segmentation", state, v);
+            if state.slab.mode == polymix_imaging::SlabMode::Off {
+                ui.add_enabled(false, egui::DragValue::new(&mut state.slab.mm.clone()).suffix(" mm")).on_disabled_hover_text("Slab thickness: choose how the slab is combined first");
+            }
+            ui.spacing_mut().interact_size.x = width;
             self.overlay_menu(ui, was_open);
             ui.weak("Segments").on_hover_text("How solid the segments' colours are in the slice views (0: hidden)");
             ui.spacing_mut().slider_width = 70.0;
@@ -736,8 +743,9 @@ mod tests {
 
     #[test]
     fn mpr_and_back_is_in_every_look_and_leaves_the_views_in_place() {
-        let size = vec2(1440.0, 900.0);
-        for look in [Look::Sections, Look::Stages, Look::Workbench] {
+        let widths = (0..12).map(|n| 1100.0 + 40.0 * n as f32);
+        for (look, w) in [Look::Sections, Look::Stages, Look::Workbench].into_iter().flat_map(|l| widths.clone().map(move |w| (l, w))) {
+            let size = vec2(w, 900.0);
             let (mut ws, ctx) = (crate::tests::painting_ws(), egui::Context::default());
             ws.source = Some(crate::images::tests::source("scan"));
             ws.look.look = look;
@@ -748,7 +756,12 @@ mod tests {
             click_at(&mut ws, &ctx, size, at(&t, "MPR"));
             assert!(ws.in_mpr(), "{look:?}");
             let (t, now) = frame(&mut ws, &ctx, size, vec![]);
-            assert_eq!(now, views, "{look:?}");
+            assert_eq!(now, views, "{look:?} {w}");
+            for mm in [0.5, 8.0, 12.5, 150.0] {
+                let slab = &mut ws.state.as_mut().unwrap().slab;
+                (slab.mode, slab.mm) = (polymix_imaging::SlabMode::Max, mm);
+                assert_eq!([(); 2].map(|_| frame(&mut ws, &ctx, size, vec![]).1), [views; 2], "{look:?} {w}: a slab of {mm} mm");
+            }
             click_at(&mut ws, &ctx, size, at(&t, "2D"));
             assert!(!ws.in_mpr(), "{look:?}");
         }
