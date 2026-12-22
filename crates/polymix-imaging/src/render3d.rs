@@ -11,6 +11,8 @@
 //! values in each brick of 8³ texels so rays skip empty space); labels again whenever their
 //! version changes while they are shown. A frame is ray cast into a texture only when what it
 //! shows changes (at half size while the view moves) and shown from there in other frames.
+//! Another volume can be faded over it ([`Over`]), seen by the same camera from its own cached
+//! frame, so that fading casts no rays.
 
 use crate::slice_view::{LabelOverlay, ViewState};
 use bytemuck::{Pod, Zeroable};
@@ -125,6 +127,24 @@ struct Seen {
     before: Option<Uniforms>,
 }
 
+/// Another volume faded over the one in a view, where a placement puts it.
+pub struct Over<'a> {
+    /// Its own view: keeps its textures and surface threshold; the rest is taken from the view
+    /// it is shown in.
+    pub view: &'a mut VolumeView3d,
+    pub volume: &'a Arc<LoadedVolume>,
+    /// Its window (centre, width).
+    pub window: (f64, f64),
+    pub labels: Option<LabelOverlay<'a>>,
+    /// The world of the volume in the view → this one's.
+    pub to_world: DMat4,
+    /// 0: not seen; 1: it alone.
+    pub opacity: f32,
+}
+
+/// Where a view is seen from: eye, target, up, vertical field of view.
+type Camera = (Vec3, Vec3, Vec3, f32);
+
 impl Default for VolumeView3d {
     fn default() -> Self {
         Self::new()
@@ -191,6 +211,9 @@ struct Blitter {
     /// 1:1 and scaled up from half size.
     exact: wgpu::RenderPipeline,
     scaled: wgpu::RenderPipeline,
+    /// The same, laid over what is there by the pass's blend constant.
+    exact_over: wgpu::RenderPipeline,
+    scaled_over: wgpu::RenderPipeline,
 }
 
 /// What [`VolumeView3d::sync`] put on the GPU that the uniforms depend on.
@@ -243,8 +266,10 @@ impl Gpu {
                 ],
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("volume3d.blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-            let pipeline = |entry: &str| render_pipeline(device, &shader, &pl, format, entry, &[]);
-            Blitter { exact: pipeline("blit"), scaled: pipeline("blit_scaled"), layout }
+            let pipeline = |entry: &str, blend| render_pipeline(device, &shader, &pl, format, entry, &[], blend);
+            let mix = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add };
+            let over = Some(wgpu::BlendState { color: mix, alpha: mix });
+            Blitter { exact: pipeline("blit", None), scaled: pipeline("blit_scaled", None), exact_over: pipeline("blit", over), scaled_over: pipeline("blit_scaled", over), layout }
         });
         Self { shader, pipeline_layout, format, pipelines: Default::default(), layout, sampler, blitter, views: HashMap::new() }
     }
@@ -260,11 +285,11 @@ impl Gpu {
 /// check that skipping changes nothing).
 fn ray_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, slot: usize, skip: bool) -> wgpu::RenderPipeline {
     let constants = [("MODE", (slot / 2) as f64), ("LABELS", (slot % 2) as f64), ("SKIP", skip as u8 as f64)];
-    render_pipeline(device, shader, layout, format, "fs", &constants)
+    render_pipeline(device, shader, layout, format, "fs", &constants, None)
 }
 
 /// A full-screen triangle with fragment entry point `entry`.
-fn render_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, entry: &str, constants: &[(&str, f64)]) -> wgpu::RenderPipeline {
+fn render_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, entry: &str, constants: &[(&str, f64)], blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("volume3d"),
         layout: Some(layout),
@@ -276,7 +301,7 @@ fn render_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &
             module: shader,
             entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: None,
@@ -429,8 +454,7 @@ impl VolumeView3d {
         ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1.0))
     }
 
-    /// Camera: (eye, target, up, vertical field of view).
-    fn camera(&self, vol: &LoadedVolume) -> (Vec3, Vec3, Vec3, f32) {
+    fn camera(&self, vol: &LoadedVolume) -> Camera {
         let (c, r) = Self::bounds(vol);
         let fov = 30f32.to_radians();
         let dist = (r as f32 / (fov * 0.5).sin()) * 1.05 / self.zoom;
@@ -443,6 +467,11 @@ impl VolumeView3d {
     /// Draw the view in the space left in `ui`, with its controls in the top left corner. A
     /// left + right drag sets the window in `state`, as in the slice views.
     pub fn ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>, vol: &Arc<LoadedVolume>, state: &mut ViewState, labels: Option<&LabelOverlay>) -> Response {
+        self.ui_with(ui, render_state, vol, state, labels, None)
+    }
+
+    /// [`Self::ui`] with another volume faded over this one.
+    pub fn ui_with(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>, vol: &Arc<LoadedVolume>, state: &mut ViewState, labels: Option<&LabelOverlay>, over: Option<Over>) -> Response {
         let rect = ui.available_rect_before_wrap();
         let r = ui.allocate_rect(rect, Sense::click_and_drag());
         // Dark whatever the theme, as medical viewers have it.
@@ -454,27 +483,45 @@ impl VolumeView3d {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
             return r;
         };
-        let up = match self.sync(rs, vol, labels) {
-            Ok(up) => up,
-            Err(e) => {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), ui.visuals().warn_fg_color);
-                return r;
-            }
-        };
+        let up = self.sync(rs, vol, labels);
+        // Without cached frames to blend, the one that shows more is shown.
+        let over = over.map(|o| Over { opacity: if up.offscreen { o.opacity.clamp(0.0, 1.0) } else { o.opacity.round() }, ..o });
+        let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
+        let over = over.filter(|o| o.opacity > 0.0);
         let mut uniforms = self.uniforms(vol, state, labels, rect, bg, &up);
         // While the view moves (turned, panned, zoomed, windowed), a MIP takes fewer samples and
         // a magnified view is drawn at half size; the first frame after it stops is drawn in
         // full.
         let moving = self.moving(ui.ctx().cumulative_frame_nr(), &uniforms);
-        let half = moving && up.offscreen && self.pixels_per_texel(vol, rect.height() * ui.ctx().pixels_per_point(), up.stride) >= HALF_SIZE_MAGNIFICATION;
+        let camera = self.camera(vol);
+        let height_px = rect.height() * ui.ctx().pixels_per_point();
+        let half = moving && up.offscreen && Self::pixels_per_texel(&camera, vol, height_px, up.stride) >= HALF_SIZE_MAGNIFICATION;
         if moving {
             if self.mode == Mode3d::Mip {
                 uniforms.dims[3] = MOVING_MIP_RATE;
             }
             ui.ctx().request_repaint();
         }
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw { id: self.id, rect, uniforms, half }));
-        self.controls(ui, rect, vol, labels.is_some());
+        if over.as_ref().is_none_or(|o| o.opacity < 1.0) {
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw { id: self.id, rect, uniforms, half, opacity: 1.0 }));
+        }
+        if let Some(o) = over {
+            let (v, l) = (o.view, o.labels.as_ref());
+            (v.mode, v.opacity, v.show_labels, v.label_smoothing) = (self.mode, self.opacity, self.show_labels, self.label_smoothing);
+            let up = v.sync(rs, o.volume, l);
+            let mut uniforms = v.uniforms_from(&camera, Some(o.to_world), o.volume, o.window, l, rect, bg, &up);
+            // (It moves with the camera, and by itself while it is being placed.)
+            let moving = v.moving(ui.ctx().cumulative_frame_nr(), &uniforms);
+            let half = moving && up.offscreen && Self::pixels_per_texel(&camera, o.volume, height_px, up.stride) >= HALF_SIZE_MAGNIFICATION;
+            if moving {
+                if self.mode == Mode3d::Mip {
+                    uniforms.dims[3] = MOVING_MIP_RATE;
+                }
+                ui.ctx().request_repaint();
+            }
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw { id: v.id, rect, uniforms, half, opacity: o.opacity }));
+        }
+        self.controls(ui, rect, vol, has_labels);
         let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
         crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
         r
@@ -482,8 +529,7 @@ impl VolumeView3d {
 
     /// Pixels per texel (along the volume's finest axis) at the camera's target, in a view
     /// `height_px` pixels tall.
-    fn pixels_per_texel(&self, vol: &LoadedVolume, height_px: f32, stride: usize) -> f32 {
-        let (eye, target, _, fov) = self.camera(vol);
+    fn pixels_per_texel(&(eye, target, _, fov): &Camera, vol: &LoadedVolume, height_px: f32, stride: usize) -> f32 {
         let m = vol.geometry.matrix();
         let texel = (0..3).map(|a| m.col(a).truncate().length()).fold(f64::INFINITY, f64::min) * stride as f64;
         height_px / (2.0 * (eye - target).length() * (fov * 0.5).tan()) * texel as f32
@@ -652,10 +698,10 @@ impl VolumeView3d {
     }
 
     /// Create or update this view's textures.
-    fn sync(&self, rs: &egui_wgpu::RenderState, vol: &Arc<LoadedVolume>, labels: Option<&LabelOverlay>) -> Result<Uploaded, String> {
+    fn sync(&self, rs: &egui_wgpu::RenderState, vol: &Arc<LoadedVolume>, labels: Option<&LabelOverlay>) -> Uploaded {
         let mut renderer = rs.renderer.write();
         let max_dim = rs.device.limits().max_texture_dimension_3d;
-        Ok(self.sync_with(&rs.device, &rs.queue, rs.target_format, &mut renderer.callback_resources, vol, labels, max_dim))
+        self.sync_with(&rs.device, &rs.queue, rs.target_format, &mut renderer.callback_resources, vol, labels, max_dim)
     }
 
     /// [`Self::sync`] with the GPU's parts and its largest 3D texture size given.
@@ -722,24 +768,39 @@ impl VolumeView3d {
     }
 
     fn uniforms(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
-        let (eye, target, up_dir, fov) = self.camera(vol);
-        let (_, r) = Self::bounds(vol);
+        self.uniforms_from(&self.camera(vol), None, vol, state.window, labels, rect, bg, up)
+    }
+
+    /// `vol` seen by `camera`, which is in `vol`'s own world, or in another that `placed` maps
+    /// to it.
+    #[allow(clippy::too_many_arguments)]
+    fn uniforms_from(&self, &(eye, target, up_dir, fov): &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
+        let (centre, r) = Self::bounds(vol);
         let dist = (eye - target).length();
-        let near = (dist - r as f32 * 1.2).max(dist * 0.01);
-        let far = dist + r as f32 * 1.2;
+        // Rays run from the near plane to the far one: about the volume, wherever it is.
+        let (depth, r) = match placed {
+            None => (dist, r as f32),
+            Some(m) => {
+                let back = m.inverse();
+                let wide = (0..3).map(|a| back.col(a).truncate().length()).fold(0.0, f64::max);
+                ((back.transform_point3(centre).as_vec3() - eye).dot((target - eye) / dist), (r * wide) as f32)
+            }
+        };
+        let near = (depth - r * 1.2).max(dist * 0.01);
+        let far = (depth + r * 1.2).max(near * 1.01);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
         let view = glam::camera::rh::view::look_at_mat4(eye, target, up_dir);
         let inv_view_proj = (proj * view).inverse();
         // World → texture coordinates: texel k holds voxel k · stride, its centre at
         // (k + 0.5) / size.
-        let inv = vol.geometry.matrix().inverse();
+        let inv = vol.geometry.matrix().inverse() * placed.unwrap_or(DMat4::IDENTITY);
         let (td, s) = (up.tex_dims.map(|d| d as f64), up.stride as f64);
         let world_to_tex = DMat4::from_scale(DVec3::new(1.0 / (td[0] * s), 1.0 / (td[1] * s), 1.0 / (td[2] * s))) * DMat4::from_translation(DVec3::splat(0.5 * s)) * inv;
         let m3 = glam::DMat3::from_mat4(world_to_tex).transpose();
         let grad_to_world = DMat4::from_mat3(m3);
         let (lo, hi) = (vol.range.0 as f64, vol.range.1 as f64);
         let norm = |x: f64| if hi > lo { ((x - lo) / (hi - lo)) as f32 } else { 0.0 };
-        let (c, w) = state.window;
+        let (c, w) = window;
         let threshold = self.threshold.unwrap_or(c);
         let mut palette = [[0f32; 4]; 256];
         if let Some(l) = labels {
@@ -930,6 +991,8 @@ struct Draw {
     uniforms: Uniforms,
     /// Drawn at half size (the view is moving).
     half: bool,
+    /// Below 1, laid over what is drawn before it (where frames are cached).
+    opacity: f32,
 }
 
 impl egui_wgpu::CallbackTrait for Draw {
@@ -1005,7 +1068,14 @@ impl egui_wgpu::CallbackTrait for Draw {
         let Some(v) = gpu.views.get(&self.id) else { return };
         match (&gpu.blitter, v.cache.as_ref().and_then(|c| Some((c, c.shown?)))) {
             (Some(b), Some((c, half))) => {
-                pass.set_pipeline(if half { &b.scaled } else { &b.exact });
+                pass.set_pipeline(match (half, self.opacity < 1.0) {
+                    (false, false) => &b.exact,
+                    (true, false) => &b.scaled,
+                    (false, true) => &b.exact_over,
+                    (true, true) => &b.scaled_over,
+                });
+                let a = self.opacity as f64;
+                pass.set_blend_constant(wgpu::Color { r: a, g: a, b: a, a });
                 pass.set_bind_group(0, &c.bind, &[]);
             }
             _ => {
@@ -1243,14 +1313,14 @@ mod tests {
         let g =mm_volume::geometry::Geometry::from_axes([58, 58, 58, 1], [1.0, 1.5, 1.0], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
         let vol = LoadedVolume::from_values("v", [58, 58, 58], vec![0.0; 58 * 58 * 58], g);
         let mut view = VolumeView3d::new();
-        let base = view.pixels_per_texel(&vol, 1000.0, 1);
+        let base = VolumeView3d::pixels_per_texel(&view.camera(&vol), &vol, 1000.0, 1);
         let (_, r) = VolumeView3d::bounds(&vol);
         // The view's height spans 2 · dist · tan(15°) at the target, dist = r / sin(15°) · 1.05.
         let span = 2.0 * r as f32 / 15f32.to_radians().sin() * 1.05 * 15f32.to_radians().tan();
         assert!((base - 1000.0 / span).abs() < 1e-3 * base, "{base} vs {}", 1000.0 / span);
-        assert!((view.pixels_per_texel(&vol, 1000.0, 2) - 2.0 * base).abs() < 1e-3 * base);
+        assert!((VolumeView3d::pixels_per_texel(&view.camera(&vol), &vol, 1000.0, 2) - 2.0 * base).abs() < 1e-3 * base);
         view.zoom = 2.5;
-        assert!((view.pixels_per_texel(&vol, 1000.0, 1) - 2.5 * base).abs() < 1e-3 * base);
+        assert!((VolumeView3d::pixels_per_texel(&view.camera(&vol), &vol, 1000.0, 1) - 2.5 * base).abs() < 1e-3 * base);
     }
 
     #[test]
@@ -1308,9 +1378,9 @@ mod tests {
 
     const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-    /// `draw` as egui draws it into a `screen`-sized target at `ppp` pixels per point:
+    /// `draws` (of views at one place) as egui draws them into a `screen`-sized target at `ppp` pixels per point:
     /// prepare(), then paint() in a pass with the view's viewport; the target's RGBA pixels.
-    fn render(device: &wgpu::Device, queue: &wgpu::Queue, res: &mut egui_wgpu::CallbackResources, draw: &Draw, screen: [u32; 2], ppp: f32) -> Vec<u8> {
+    fn render(device: &wgpu::Device, queue: &wgpu::Queue, res: &mut egui_wgpu::CallbackResources, draws: &[&Draw], screen: [u32; 2], ppp: f32) -> Vec<u8> {
         use egui_wgpu::CallbackTrait;
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -1325,7 +1395,7 @@ mod tests {
         let view = target.create_view(&Default::default());
         let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: screen, pixels_per_point: ppp };
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut buffers = draw.prepare(device, queue, &sd, &mut encoder, res);
+        let mut buffers: Vec<_> = draws.iter().flat_map(|d| d.prepare(device, queue, &sd, &mut encoder, res)).collect();
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1337,10 +1407,12 @@ mod tests {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            let info = egui::PaintCallbackInfo { viewport: draw.rect, clip_rect: draw.rect, pixels_per_point: ppp, screen_size_px: screen };
+            let info = egui::PaintCallbackInfo { viewport: draws[0].rect, clip_rect: draws[0].rect, pixels_per_point: ppp, screen_size_px: screen };
             let px = info.viewport_in_pixels();
             pass.set_viewport(px.left_px as f32, px.top_px as f32, px.width_px as f32, px.height_px as f32, 0.0, 1.0);
-            draw.paint(info, &mut pass, res);
+            for d in draws {
+                d.paint(egui::PaintCallbackInfo { viewport: info.viewport, clip_rect: info.clip_rect, ..info }, &mut pass, res);
+            }
         }
         let row = (screen[0] * 4).div_ceil(256) * 256;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * screen[1]) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -1424,12 +1496,12 @@ mod tests {
                     state.window = window;
                     let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
                     let uniforms = view.uniforms(&vol, &state, Some(&overlay), rect, bg, &up);
-                    let draw = |id, half| Draw { id, rect, uniforms, half };
+                    let draw = |id, half| Draw { id, rect, uniforms, half, opacity: 1.0 };
                     let what = format!("{mode:?} window {window:?} segments {shown} yaw {yaw}");
                     // Drawn directly (as on an sRGB target): skipping bricks changes nothing.
                     let blitter = res.get_mut::<Gpu>().unwrap().blitter.take();
-                    let direct = render(&device, &queue, &mut res, &draw(view.id, false), screen, ppp);
-                    let walked = render(&device, &queue, &mut res, &draw(walker.id, false), screen, ppp);
+                    let direct = render(&device, &queue, &mut res, &[&draw(view.id, false)], screen, ppp);
+                    let walked = render(&device, &queue, &mut res, &[&draw(walker.id, false)], screen, ppp);
                     assert_eq!(diff(&walked, &direct), (0, 0), "skipping bricks changed pixels: {what}");
                     if mode == Mode3d::Mip {
                         // Nor does stopping a saturated MIP (checked against a pipeline compiled
@@ -1437,17 +1509,17 @@ mod tests {
                         let gpu = res.get_mut::<Gpu>().unwrap();
                         let slot = pipeline_slot(&uniforms);
                         let skipping = gpu.pipelines[slot].replace(ray_pipeline(&device, &gpu.shader, &gpu.pipeline_layout, TARGET, slot, false));
-                        let full = render(&device, &queue, &mut res, &draw(view.id, false), screen, ppp);
+                        let full = render(&device, &queue, &mut res, &[&draw(view.id, false)], screen, ppp);
                         res.get_mut::<Gpu>().unwrap().pipelines[slot] = skipping;
                         let (n, max) = diff(&full, &direct);
                         assert!(max <= 1 && n * 1000 <= full.len() / 4, "stopping saturated rays changed {n} pixels by up to {max}: {what}");
                     }
                     res.get_mut::<Gpu>().unwrap().blitter = blitter;
                     // At half size while moving, then cached in full, then shown from the cache.
-                    let moving = render(&device, &queue, &mut res, &draw(view.id, true), screen, ppp);
+                    let moving = render(&device, &queue, &mut res, &[&draw(view.id, true)], screen, ppp);
                     assert!(diff(&moving, &direct).0 > 0, "{what}");
                     for _ in 0..2 {
-                        let cached = render(&device, &queue, &mut res, &draw(view.id, false), screen, ppp);
+                        let cached = render(&device, &queue, &mut res, &[&draw(view.id, false)], screen, ppp);
                         assert_eq!(diff(&cached, &direct), (0, 0), "cached frame: {what}");
                     }
                     checked += 1;
@@ -1458,34 +1530,34 @@ mod tests {
         // The view moved on screen (its frame the same): drawn again where it is now.
         let moved = rect.translate(egui::vec2(21.0, 13.3));
         let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
-        let draw = Draw { id: view.id, rect: moved, uniforms: view.uniforms(&vol, &state, Some(&overlay), moved, bg, &up), half: false };
-        let cached = render(&device, &queue, &mut res, &draw, screen, ppp);
+        let draw = Draw { id: view.id, rect: moved, uniforms: view.uniforms(&vol, &state, Some(&overlay), moved, bg, &up), half: false, opacity: 1.0 };
+        let cached = render(&device, &queue, &mut res, &[&draw], screen, ppp);
         let blitter = res.get_mut::<Gpu>().unwrap().blitter.take();
-        let direct = render(&device, &queue, &mut res, &draw, screen, ppp);
+        let direct = render(&device, &queue, &mut res, &[&draw], screen, ppp);
         res.get_mut::<Gpu>().unwrap().blitter = blitter;
         assert_eq!(diff(&cached, &direct), (0, 0), "moved view");
         // A frame that egui prepares but drops unsubmitted (no surface texture): the next one
         // still shows the view.
         view.yaw += 0.4;
-        let draw = Draw { id: view.id, rect: moved, uniforms: view.uniforms(&vol, &state, Some(&overlay), moved, bg, &up), half: false };
+        let draw = Draw { id: view.id, rect: moved, uniforms: view.uniforms(&vol, &state, Some(&overlay), moved, bg, &up), half: false, opacity: 1.0 };
         let mut dropped = device.create_command_encoder(&Default::default());
         let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: screen, pixels_per_point: ppp };
         drop(egui_wgpu::CallbackTrait::prepare(&draw, &device, &queue, &sd, &mut dropped, &mut res));
         drop(dropped);
-        let cached = render(&device, &queue, &mut res, &draw, screen, ppp);
+        let cached = render(&device, &queue, &mut res, &[&draw], screen, ppp);
         let blitter = res.get_mut::<Gpu>().unwrap().blitter.take();
-        let direct = render(&device, &queue, &mut res, &draw, screen, ppp);
+        let direct = render(&device, &queue, &mut res, &[&draw], screen, ppp);
         res.get_mut::<Gpu>().unwrap().blitter = blitter;
         assert_eq!(diff(&cached, &direct), (0, 0), "after a dropped frame");
         // Smoothing changed only: the same as uploading everything again.
         view.label_smoothing = 3;
         let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
         let uniforms = view.uniforms(&vol, &state, Some(&overlay), rect, bg, &up);
-        let draw = Draw { id: view.id, rect, uniforms, half: false };
-        let smoothed = render(&device, &queue, &mut res, &draw, screen, ppp);
+        let draw = Draw { id: view.id, rect, uniforms, half: false, opacity: 1.0 };
+        let smoothed = render(&device, &queue, &mut res, &[&draw], screen, ppp);
         res.get_mut::<Gpu>().unwrap().views.get_mut(&view.id).unwrap().label_key = None;
         view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
-        assert_eq!(diff(&render(&device, &queue, &mut res, &draw, screen, ppp), &smoothed), (0, 0));
+        assert_eq!(diff(&render(&device, &queue, &mut res, &[&draw], screen, ppp), &smoothed), (0, 0));
         // Another volume on the same grid is uploaded, never taken for the first.
         let (other, _) = phantom([60, 52, 44], 2);
         view.sync_with(&device, &queue, TARGET, &mut res, &other, Some(&overlay), 2048);
@@ -1515,10 +1587,65 @@ mod tests {
             let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), max_dim);
             assert_eq!(up.stride, if max_dim == 20 { 2 } else { 1 });
             let uniforms = view.uniforms(&vol, &state, Some(&overlay), rect, Color32::BLACK, &up);
-            let px = render(&device, &queue, &mut res, &Draw { id: view.id, rect, uniforms, half: false }, [64, 64], 1.0);
+            let px = render(&device, &queue, &mut res, &[&Draw { id: view.id, rect, uniforms, half: false, opacity: 1.0 }], [64, 64], 1.0);
             // Shaded red (with a highlight), not the black of no label.
             let centre = &px[(32 * 64 + 32) * 4..][..3];
             assert!(centre[0] > 150 && centre[0] > 2 * centre[1] && centre[0] > 2 * centre[2], "stride {}: {centre:?}", up.stride);
+        }
+    }
+
+    #[test]
+    fn another_volume_fades_over_the_first_where_it_is_placed() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let (first, _) = phantom([60, 52, 44], 1);
+        let (second, labels) = phantom([48, 40, 50], 2);
+        let colours = [Color32::TRANSPARENT, Color32::from_rgb(220, 60, 50), Color32::from_rgb(70, 160, 230), Color32::TRANSPARENT];
+        let overlay = LabelOverlay { labels: &labels, colours: &colours, opacity: 1.0, version: 1 };
+        // Its world → the first's; and the same volume as if it had been scanned there.
+        let pose = DMat4::from_translation(DVec3::new(14.0, -9.0, 6.0)) * DMat4::from_axis_angle(DVec3::new(0.3, 1.0, -0.4).normalize(), 0.6);
+        let at = |v: DVec3| pose.transform_point3(second.geometry.world(v));
+        let o = at(DVec3::ZERO);
+        let axes = [DVec3::X, DVec3::Y, DVec3::Z].map(|a| at(a) - o);
+        let g = mm_volume::geometry::Geometry::from_axes([48, 40, 50, 1], axes.map(|a| a.length()), axes.map(|a| a.normalize()), o);
+        let there = Arc::new(LoadedVolume::from_values("there", second.dims, second.values.clone(), g));
+
+        let (screen, ppp) = ([220, 160], 1.0);
+        let rect = Rect::from_min_size(Pos2::new(8.0, 5.0), egui::vec2(200.0, 150.0));
+        let bg = Color32::from_rgb(12, 14, 18);
+        let mut res = egui_wgpu::CallbackResources::default();
+        let (mut view, mut over, mut same) = (VolumeView3d::new(), VolumeView3d::new(), VolumeView3d::new());
+        let mut state = ViewState::new(&first);
+        state.window = (400.0, 1600.0);
+        for (mode, yaw, zoom) in [(Mode3d::Mip, 0.3, 1.0), (Mode3d::Volume, 2.2, 1.0), (Mode3d::Volume, 0.3, 3.0), (Mode3d::Surface, -0.8, 1.0)] {
+            (view.mode, over.mode, same.mode) = (mode, mode, mode);
+            (view.yaw, view.zoom) = (yaw, zoom);
+            let camera = view.camera(&first);
+            let up = view.sync_with(&device, &queue, TARGET, &mut res, &first, None, 2048);
+            let below = Draw { id: view.id, rect, uniforms: view.uniforms(&first, &state, None, rect, bg, &up), half: false, opacity: 1.0 };
+            let up = over.sync_with(&device, &queue, TARGET, &mut res, &second, Some(&overlay), 2048);
+            let uniforms = over.uniforms_from(&camera, Some(pose.inverse()), &second, state.window, Some(&overlay), rect, bg, &up);
+            let above = |opacity| Draw { id: over.id, rect, uniforms, half: false, opacity };
+            let up = same.sync_with(&device, &queue, TARGET, &mut res, &there, Some(&overlay), 2048);
+            let uniforms = same.uniforms_from(&camera, Some(DMat4::IDENTITY), &there, state.window, Some(&overlay), rect, bg, &up);
+            let scanned_there = Draw { id: same.id, rect, uniforms, half: false, opacity: 1.0 };
+
+            let a = render(&device, &queue, &mut res, &[&below], screen, ppp);
+            let b = render(&device, &queue, &mut res, &[&above(1.0)], screen, ppp);
+            let c = render(&device, &queue, &mut res, &[&scanned_there], screen, ppp);
+            let drawn = b.chunks(4).filter(|p| p[0].max(p[1]).max(p[2]) > 60).count();
+            assert!(drawn > 500, "{mode:?}: {drawn} pixels show it");
+            // (Rounding may move a ray's sample over a voxel's edge here and there.)
+            let far = b.chunks(4).zip(c.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 6)).count();
+            assert!(far * 100 < b.len() / 4, "{mode:?} zoom {zoom}: {far} pixels are not as if it lay there");
+            for k in [0.25f32, 0.5, 0.9] {
+                let mixed = render(&device, &queue, &mut res, &[&below, &above(k)], screen, ppp);
+                let off = mixed.iter().zip(a.iter().zip(&b)).map(|(m, (a, b))| (*m as f32 - (*a as f32 * (1.0 - k) + *b as f32 * k)).abs()).fold(0.0, f32::max);
+                assert!(off <= 1.5, "{mode:?} at {k}: off by {off}");
+            }
+            assert_eq!(diff(&render(&device, &queue, &mut res, &[&below, &above(1.0)], screen, ppp), &b), (0, 0), "it alone at the far end");
         }
     }
 }

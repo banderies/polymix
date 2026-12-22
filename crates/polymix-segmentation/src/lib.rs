@@ -1911,6 +1911,14 @@ impl SegmentationWorkspace {
         // 3D: the finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|_| has_segments).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
+        // The other scan, faded over this one as in the slices, each with its own segments.
+        let to_other = self.scans.to_other_world();
+        let fade = state.fusion.as_ref().filter(|f| self.scans.is_ours(f)).map_or(0.0, scans::fade_3d);
+        let other_colours = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).filter(|s| fade > 0.0 && !s.segments.is_empty()).map(|s| s.colours());
+        let over = self.scans.other.as_mut().and_then(|o| {
+            let labels = o.seg.as_ref().zip(other_colours.as_ref()).map(|(s, colours)| LabelOverlay { labels: &s.labels, colours, opacity: 1.0, version: s.version_3d });
+            Some(polymix_imaging::Over { view: &mut o.view3d, volume: o.volume.as_ref()?, window: o.state.as_ref()?.window, labels, to_world: to_other, opacity: fade })
+        });
         let view3d = &mut self.view3d;
         // Effects in the 3D view: a click picks the voxel under the pointer; ⌘ / Ctrl + left
         // drag paints (plain drags turn the camera).
@@ -1921,7 +1929,7 @@ impl SegmentationWorkspace {
         let (mut picked, mut stroking, mut clicked) = (None, false, false);
         let mut cut_3d = None;
         if self.rects[1].is_positive() {
-            let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(self.rects[1]), |ui| view3d.ui(ui, render_state, &vol, state, labels3d.as_ref())).inner;
+            let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(self.rects[1]), |ui| view3d.ui_with(ui, render_state, &vol, state, labels3d.as_ref(), over)).inner;
             if r3.double_clicked() {
                 toggle = Some(1);
             }

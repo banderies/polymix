@@ -281,6 +281,16 @@ impl Scans {
     }
 }
 
+/// How far the 3D view is faded to the other scan, shown as `f`: as the slices are (0: this
+/// scan alone; 1: the other). A wipe divides slices only.
+pub(crate) fn fade_3d(f: &Fusion) -> f32 {
+    match f.compare {
+        Compare::Blend => f.opacity,
+        Compare::Toggle => f.showing as u8 as f32,
+        Compare::Wipe => 0.0,
+    }
+}
+
 /// The voxel at the centre of `vol`'s grid, in its world (mm).
 fn centre_of(vol: &LoadedVolume) -> DVec3 {
     vol.geometry.world(DVec3::from_array(vol.dims.map(|n| (n as f64 - 1.0) * 0.5)))
