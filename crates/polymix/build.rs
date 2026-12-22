@@ -23,13 +23,22 @@ fn read(dir: &Path, labels: &mut BTreeSet<String>) {
         let p = e.path();
         if p.is_dir() {
             read(&p, labels);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("pipeline_tests.rs") {
             let text = std::fs::read_to_string(&p).expect("a source file");
             // Tests make up patients: not the interface's.
-            let code = text.find("#[cfg(test)]\nmod ").map_or(&text[..], |k| &text[..k]);
-            literals(code, labels);
+            literals(before_tests(&text), labels);
         }
     }
+}
+
+/// `text` up to its first test module (`mod`, `pub(crate) mod`, …).
+fn before_tests(text: &str) -> &str {
+    const TEST: &str = "#[cfg(test)]\n";
+    let first = text.match_indices(TEST).find(|(k, _)| {
+        let line = text[k + TEST.len()..].lines().next().unwrap_or_default();
+        line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "))
+    });
+    first.map_or(text, |(k, _)| &text[..k])
 }
 
 /// The plain string literals of `code` that could be a control's label.

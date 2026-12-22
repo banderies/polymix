@@ -584,18 +584,18 @@ fn about(m: Measure) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scans::tests::{act, scan, segment_vessels};
     use crate::Source;
     use serde_json::json;
 
-    fn source(name: &str) -> Source {
+    pub(crate) fn source(name: &str) -> Source {
         Source { name: name.into(), first_file: None, files: 0, label: name.into(), volumes: 1, save_dir: None, image: None, missing: false }
     }
 
     /// Two scans of the same vessels, and where scan 2 truly lies (its world → scan 1's).
-    fn two(ctx: &egui::Context) -> (SegmentationWorkspace, DMat4) {
+    pub(crate) fn two(ctx: &egui::Context) -> (SegmentationWorkspace, DMat4) {
         let axes = [DVec3::X, DVec3::Y, DVec3::Z];
         let truth = DMat4::from_translation(DVec3::new(6.0, -5.0, 4.0)) * DMat4::from_axis_angle(DVec3::new(0.3, -0.5, 1.0).normalize(), 0.35);
         let mut ws = SegmentationWorkspace::new(ctx, None);

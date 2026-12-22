@@ -77,7 +77,10 @@ impl SegmentationWorkspace {
             self.set_mpr(true);
         }
         let turned = self.state.as_ref().is_some_and(|s| s.frames.is_some());
-        if on && ui.add_enabled(turned, egui::Button::new("⟲")).on_hover_text(STRAIGHTEN).clicked() {
+        // (The redesigns' toolbars wrap: there it keeps its room, so that MPR does not move the
+        // views.)
+        let there = on || crate::look::Look::of(ui) != crate::look::Look::Current;
+        if there && ui.add_enabled(turned, egui::Button::new("⟲")).on_hover_text(STRAIGHTEN).clicked() {
             self.straighten();
         }
     }

@@ -122,13 +122,13 @@ impl SegmentationWorkspace {
             _ => false,
         };
         let of = self.reference_name();
-        egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.vessels").default_open(false).show(ui, |ui| {
+        crate::look::fold(ui, "segmentation.vessels", title, false, |ui| {
             let v = &mut self.vessels;
-            ui.weak("The selected segment's centerline tree, and its diameter along each branch (as SlicerVMTK's Extract centerline and Cross-section analysis).");
+            crate::look::hint(ui, "The selected segment's centerline tree, and its diameter along each branch (as SlicerVMTK's Extract centerline and Cross-section analysis).");
             // With a centerline shown, a change of what it keeps shows at once (once a drag ends).
             let mut settled = false;
             let mut done = |r: egui::Response| settled |= r.drag_stopped() || (r.changed() && !r.dragged());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut limited = v.max_branches.is_some();
                 let r = ui.checkbox(&mut limited, "At most").on_hover_text("Limit how many times the centerline may branch: the longest side branches are kept, whatever else a rough segment suggests");
                 if r.changed() {
@@ -145,27 +145,37 @@ impl SegmentationWorkspace {
                 done(ui.add(egui::DragValue::new(&mut v.pieces).speed(0.03).range(1..=50)).on_hover_text("A segment in several separate pieces (a filling gap): trace this many, those with an end placed in them first, then the largest. The limit on side branches is for all of them together"));
                 ui.label(if v.pieces == 1 { "piece" } else { "pieces" });
             });
+            // (The redesigns' panels are a little narrower inside.)
+            let two_rows = crate::look::Look::of(ui) != crate::look::Look::Current;
+            let step = |ui: &mut egui::Ui, mm: &mut f64| {
+                ui.add(egui::DragValue::new(mm).speed(0.05).range(0.1..=10.0).suffix(" mm"));
+                ui.label("between sections");
+            };
             ui.horizontal(|ui| {
                 done(ui.add(egui::DragValue::new(&mut v.min_branch_mm).speed(0.1).range(0.5..=200.0).suffix(" mm")).on_hover_text("Side branches reaching less than this out of the vessel they leave are dropped, so bumps of its wall do not count. One more than half as wide as that vessel must reach some way farther to be told from a bump"));
                 ui.label("shortest branch");
-                ui.add(egui::DragValue::new(&mut v.step_mm).speed(0.05).range(0.1..=10.0).suffix(" mm"));
-                ui.label("between sections");
+                if !two_rows {
+                    step(ui, &mut v.step_mm);
+                }
             });
+            if two_rows {
+                ui.horizontal(|ui| step(ui, &mut v.step_mm));
+            }
             ui.horizontal(|ui| {
-                ui.toggle_value(&mut v.placing, "Place ends").on_hover_text("Click points in the slice views: the centerline starts at the first and reaches the others (none: found automatically)");
+                crate::look::toggle(ui, &mut v.placing, "Place ends").on_hover_text("Click points in the slice views: the centerline starts at the first and reaches the others (none: found automatically)");
                 ui.label(format!("{} end{}", v.ends.len(), if v.ends.len() == 1 { "" } else { "s" }));
                 if ui.add_enabled(!v.ends.is_empty(), egui::Button::new("Clear")).clicked() {
                     v.ends.clear();
                 }
             });
             v.refresh |= settled;
-            extract = ui.add_enabled(idle, egui::Button::new("Extract centerline")).clicked();
+            extract = crate::look::primary(ui, idle, "Extract centerline").clicked();
             let Some(r) = &v.result else { return };
             if let Some(name) = of {
-                ui.weak(format!("Of segment “{name}”"));
+                crate::look::hint(ui, format!("Of segment “{name}”"));
             }
             if stale {
-                ui.weak("(the segments changed since: extract again)");
+                crate::look::hint(ui, "(the segments changed since: extract again)");
             }
             egui::Grid::new("segmentation.branches").num_columns(4).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                 for h in ["Branch", "Length mm", "⌀ mm (min–max)", "Narrowest"] {
@@ -180,13 +190,13 @@ impl SegmentationWorkspace {
                     ui.label(r.diameters[k].map_or("—".into(), |(lo, hi)| format!("{lo:.2} – {hi:.2}")));
                     match r.narrowest[k] {
                         Some((i, pct)) => {
-                            if ui.link(format!("{pct:.0}% at {:.1} mm", r.sections[k][i].distance_mm)).on_hover_text("Show it: the crosshair moves there").clicked() {
+                            if crate::look::link(ui, format!("{pct:.0}% at {:.1} mm", r.sections[k][i].distance_mm)).on_hover_text("Show it: the crosshair moves there").clicked() {
                                 go_to = Some((DVec3::from(r.sections[k][i].ras), DVec3::from(r.sections[k][i].normal)));
                                 v.branch = k;
                             }
                         }
                         None => {
-                            ui.weak("—");
+                            crate::look::hint(ui, "—");
                         }
                     }
                     ui.end_row();
