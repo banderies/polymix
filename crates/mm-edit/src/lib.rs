@@ -47,6 +47,7 @@ pub mod smooth;
 pub mod soft;
 pub mod stamp;
 pub mod pad;
+pub mod pairs;
 pub mod stand;
 pub mod stencil;
 pub mod thicken;

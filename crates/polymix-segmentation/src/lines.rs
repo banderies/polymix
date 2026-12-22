@@ -58,7 +58,7 @@ impl SegmentationWorkspace {
 
     /// The two scans' centerlines, each in its own world (RAS mm), when both are extracted
     /// from the segments as they are.
-    fn line_pair(&self) -> Result<[Vec<Vec<DVec3>>; 2], String> {
+    pub(crate) fn line_pair(&self) -> Result<[Vec<Vec<DVec3>>; 2], String> {
         let vessels = self.vessels_pair().ok_or("Open a second scan first")?;
         let (s1, s2) = self.seg_pair();
         let mut out = [Vec::new(), Vec::new()];
@@ -99,6 +99,7 @@ impl SegmentationWorkspace {
         };
         self.scans.set_pose(pose);
         let (said, doubts) = (format!("Registered by centerlines: {}", r.summary()), r.doubts());
+        self.remember(crate::images::Tried { method: "Centerlines".into(), pose, quality: r.summary(), doubts: doubts.clone(), independent: r.params.search });
         self.scans.line_fits = Some(r);
         match doubts.first() {
             Some(d) => (format!("{said}. Check it: {d}"), true),

@@ -4,17 +4,17 @@
 //! fader under the views slides from one scan to the other.
 //!
 //! The placement is scan 2's world → scan 1's (RAS mm). It is set by hand (turns and shifts in
-//! the panel, or the Move tool's drags in the slice views) and by registering the scans'
-//! segments to each other ([`mm_image::register_segments`]): scans of different modalities
-//! look too different to register by their values, but the lumen segmented in each is the
-//! same shape. Save writes it as an ITK transform (fixed: scan 1), as Volume → Register does.
+//! the panel, or the Move tool's drags in the slice views) and by registering: the scans'
+//! segments to each other ([`mm_image::register_segments`]: the lumen segmented in each is the
+//! same shape), their centerlines ([`crate::lines`]), the images themselves or matched points
+//! ([`crate::images`]). Save writes it as an ITK transform (fixed: scan 1), as Volume → Register does.
 
 use crate::effects::{Histogram, Outcome, Settings};
 use crate::segmentation::{Masking, Segmentation};
 use crate::{compare, vessels, Loading, OverlayKey, Running, SegmentationWorkspace, Source, PLANES};
 use egui::{Color32, RichText};
 use glam::{DMat3, DMat4, DVec3};
-use mm_image::{Motion, ScanSegment, SegmentParams, SegmentRegistration, SurfaceFit};
+use mm_image::{ImageParams, Measure, Motion, ScanSegment, SegmentParams, SegmentRegistration, SurfaceFit};
 use mm_segment::Mask;
 use mm_volume::load::LoadedVolume;
 use mm_volume::model::Volume;
@@ -112,7 +112,7 @@ impl Pick {
     }
 
     /// The voxels it takes from `seg`.
-    fn mask(self, seg: &Segmentation) -> Mask {
+    pub(crate) fn mask(self, seg: &Segmentation) -> Mask {
         let mut take = [false; 256];
         match self {
             Pick::Visible => seg.segments.iter().filter(|s| s.visible).for_each(|s| take[s.label as usize] = true),
@@ -173,6 +173,15 @@ pub(crate) struct Scans {
     /// Register by centerlines: its settings, and the last one's fits.
     pub line_params: mm_edit::CurveParams,
     pub line_fits: Option<crate::lines::LineFits>,
+    /// Register by images: the measure, and its settings (the motion is `motion`).
+    pub measure: Measure,
+    pub image_params: ImageParams,
+    /// The placements found, whichever way, oldest first (or ranked, by every method), and the
+    /// methods the last try of every one left out.
+    pub tries: Vec<crate::images::Tried>,
+    pub left_out: Vec<String>,
+    /// Matched landmarks (scan 1's, scan 2's), each in its scan's world (RAS mm).
+    pub points: [Vec<DVec3>; 2],
     /// Images that can be opened as scan 2 (asked of the Volume workspace as the menu opens):
     /// the volume, its label, where images made from it are saved, and whether it is scan 1's
     /// patient's.
@@ -207,6 +216,11 @@ impl Default for Scans {
             fit: None,
             line_params: mm_edit::CurveParams::default(),
             line_fits: None,
+            measure: Measure::Edges,
+            image_params: ImageParams::default(),
+            tries: Vec::new(),
+            left_out: Vec::new(),
+            points: Default::default(),
             choices: Vec::new(),
             wants_choices: false,
             menu_open: false,
@@ -486,6 +500,11 @@ impl SegmentationWorkspace {
         self.scans.other = Some(Box::new(scan));
         self.scans.fit = None;
         self.scans.line_fits = None;
+        self.scans.tries.clear();
+        self.scans.left_out.clear();
+        if !same_grid {
+            self.scans.points = Default::default();
+        }
         self.scans.pick[1] = Pick::Visible;
         self.scans.show = true;
         let note = if same_grid {
@@ -499,7 +518,7 @@ impl SegmentationWorkspace {
             } else {
                 // Scanners place a patient each in their own way: start centre on centre.
                 self.scans.pose = DMat4::from_translation(centre_of(&first) - centre_of(&second));
-                " centre on centre (the scanners' spaces do not overlap): segment both, then Register".into()
+                " centre on centre (the scanners' spaces do not overlap): register them, or drag with Move".into()
             }
         };
         self.say(format!("Opened {name} as scan 2,{note}"), false);
@@ -608,6 +627,9 @@ impl SegmentationWorkspace {
         self.scans.other = None;
         self.scans.fit = None;
         self.scans.line_fits = None;
+        self.scans.tries.clear();
+        self.scans.left_out.clear();
+        self.scans.points = Default::default();
         self.scans.move_tool = false;
         self.scans.close_armed = false;
         Ok("Closed scan 2".into())
@@ -783,6 +805,7 @@ impl SegmentationWorkspace {
     /// A registration's result: the new placement (one undo step).
     pub(crate) fn registered(&mut self, r: SegmentRegistration) -> String {
         self.scans.set_pose(r.pose);
+        self.remember(crate::images::by_surfaces(&r, "Segments' surfaces".into()));
         let msg = format!("Registered: the surfaces lie {} → {} apart (median), {:.0} % within 1 mm", mm(r.before.median_mm), mm(r.after.median_mm), r.after.within_1mm * 100.0);
         self.scans.fit = Some((Some(r.before), r.after, r.pose));
         msg
@@ -845,7 +868,7 @@ impl SegmentationWorkspace {
         let mut act: Option<Result<String, String>> = None;
         egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.scans").default_open(open).show(ui, |ui| {
             if !open && self.scans.loading.is_none() {
-                ui.weak("Open a second scan of the patient beside this one (e.g. a cone-beam CT beside an MRI): segment the same vessels in each, register the segments to place one on the other, then slide between them under the views.");
+                ui.weak("Open a second scan of the patient beside this one (e.g. a cone-beam CT beside an MRI): register one to the other (by the images, their segments, centerlines or matched points), then slide between them under the views.");
             }
             // Which scan is in the views.
             ui.horizontal(|ui| {
@@ -941,6 +964,12 @@ impl SegmentationWorkspace {
             });
             self.placement_fields(ui);
             ui.add_space(4.0);
+            for section in [Self::tries_ui, Self::images_ui] {
+                if let Some(r) = section(self, ui, idle) {
+                    act = Some(r);
+                }
+                ui.add_space(4.0);
+            }
             ui.label(RichText::new("Register the segments").strong());
             ui.weak("Segment the same vessels in both scans (they need not show the same length of them), then place scan 2 on scan 1 by their surfaces. Start from a rough placement (drag with Move), or search around it.");
             let (s1, s2) = self.seg_pair();
@@ -959,13 +988,7 @@ impl SegmentationWorkspace {
                 }
             });
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("segmentation.scans.motion").selected_text(self.scans.motion.label()).width(110.0).show_ui(ui, |ui| {
-                    for m in Motion::ALL {
-                        ui.selectable_value(&mut self.scans.motion, m, m.label());
-                    }
-                })
-                .response
-                .on_hover_text("Rigid: turns and shifts (the same patient, so the default). Rigid + scale: also one scale, for a cone-beam CT whose magnification is off. Affine: scales and shears too; vessels alone rarely pin those down");
+                self.motion_combo(ui, "segmentation.scans.motion");
                 ui.label("search ±");
                 ui.add(egui::DragValue::new(&mut self.scans.search_mm).speed(0.5).range(0.0..=60.0).suffix(" mm")).on_hover_text("Shifts tried around the placement before refining it: for a rough start. 0: refine the placement as it is");
             });
@@ -989,6 +1012,10 @@ impl SegmentationWorkspace {
             }
             ui.add_space(4.0);
             if let Some(r) = self.lines_ui(ui, idle) {
+                act = Some(r);
+            }
+            ui.add_space(4.0);
+            if let Some(r) = self.points_ui(ui, idle) {
                 act = Some(r);
             }
             ui.add_space(4.0);
@@ -1016,6 +1043,17 @@ impl SegmentationWorkspace {
         if let Some(r) = act {
             self.say_result(r);
         }
+    }
+
+    /// How scan 2 may move (every way of registering takes it).
+    pub(crate) fn motion_combo(&mut self, ui: &mut egui::Ui, id: &str) {
+        egui::ComboBox::from_id_salt(id).selected_text(self.scans.motion.label()).width(110.0).show_ui(ui, |ui| {
+            for m in Motion::ALL {
+                ui.selectable_value(&mut self.scans.motion, m, m.label());
+            }
+        })
+        .response
+        .on_hover_text("Rigid: turns and shifts (the same patient, so the default). Rigid + scale: also one scale, for a cone-beam CT whose magnification is off. Affine: scales and shears too; vessels alone rarely pin those down");
     }
 
     /// Turns, shifts (and scales, shears) of scan 2 about its centre, to type or drag.
@@ -1147,6 +1185,7 @@ impl SegmentationWorkspace {
                 })),
             },
             "centerline_registration": self.scans.other.is_some().then(|| self.lines_json()),
+            "image_registration": self.scans.other.is_some().then(|| self.images_json()),
             "scan_2_choices": self.scans.choices.iter().map(|(_, l, _, same)| json!({"name": scrub(l), "same_patient": same})).collect::<Vec<_>>(),
         })
     }
@@ -1283,6 +1322,7 @@ impl SegmentationWorkspace {
             done.push(self.load_transform(std::path::Path::new(path))?);
         }
         done.extend(self.lines_act(a, ctx)?);
+        done.extend(self.images_act(a, ctx)?);
         if a.opt_bool("register") == Some(true) {
             done.push(self.start_registration(false, ctx)?);
         } else if a.opt_bool("measure_fit") == Some(true) {
@@ -1713,7 +1753,7 @@ pub(crate) mod tests {
         mm_volume::write::nifti(&path, mm_volume::write::Data::F32(&other.values), other.dims, &other.geometry, "", mm_volume::write::Intent::None).unwrap();
         let mm_volume::scan::Found::Volume(v) = mm_volume::scan::classify(&path, std::fs::metadata(&path).unwrap().len()) else { panic!() };
         ws.open_second(&v, "other", None, &ctx).unwrap();
-        for r in [ws.start_line_registration(&ctx), ws.start_registration(false, &ctx), ws.switch_scan()] {
+        for r in [ws.start_line_registration(&ctx), ws.start_registration(false, &ctx), ws.start_image_registration(&ctx), ws.start_every_method(&ctx), ws.register_points().map(|r| r.0), ws.switch_scan()] {
             assert!(r.is_err_and(|e| e.contains("Wait for the scan")));
         }
         assert!(ws.running.is_none());

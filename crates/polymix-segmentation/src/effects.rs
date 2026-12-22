@@ -1065,6 +1065,8 @@ pub enum Outcome {
     Registered(Box<mm_image::SegmentRegistration>),
     /// The two scans' centerlines registered.
     LinesRegistered(Box<crate::lines::LineFits>),
+    /// Placements of scan 2 found by the images (or by every method).
+    Tried(Box<crate::images::Tries>),
     /// How far apart the two scans' segment surfaces lie with scan 2 placed by `pose`.
     Fitted { fit: mm_image::SurfaceFit, pose: glam::DMat4 },
 }
