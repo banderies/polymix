@@ -298,7 +298,7 @@ impl SegmentationWorkspace {
                 Source::OtherScan => {
                     let other = self.scans.other.as_ref().and_then(|o| Some((o.volume.as_ref()?, o.seg.as_ref()?, o.source.as_ref()?)));
                     let Some((ov, os, src)) = other else {
-                        self.say("Compare: open a second scan (Two scans, above) and segment the vessel in it", true);
+                        self.say("Compare: open a second scan (under Two scans) and segment the vessel in it", true);
                         return;
                     };
                     let Some(k) = c.other_segment.and_then(|l| os.index_of(l)) else {
@@ -446,11 +446,11 @@ impl SegmentationWorkspace {
         let version = seg.version;
         let shown = self.vessels.branch;
         let title = if self.compare.result.is_some() { "Compare along the centerline (done)" } else { "Compare along the centerline" };
-        egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.compare").default_open(false).show(ui, |ui| {
+        crate::look::fold(ui, "segmentation.compare", title, false, |ui| {
             let c = &mut self.compare;
-            ui.weak("The centerline's segment against another lumen, cut by the same planes: a saved segmentation (a repeat or a second operator on this scan; or another scan, placed by its registration's transform), a mesh file, or another segment here.");
+            crate::look::hint(ui, "The centerline's segment against another lumen, cut by the same planes: a saved segmentation (a repeat or a second operator on this scan; or another scan, placed by its registration's transform), a mesh file, or another segment here.");
             let Some((ref_label, ref_name)) = &reference else {
-                ui.weak("Extract a centerline first (above): its segment is the reference.");
+                crate::look::hint(ui, "Extract a centerline first (above): its segment is the reference.");
                 return;
             };
             ui.label(format!("Reference: {ref_name}"));
@@ -463,7 +463,7 @@ impl SegmentationWorkspace {
                 Source::Segment => {
                     let others: Vec<&(u8, String)> = segments.iter().filter(|s| s.0 != *ref_label).collect();
                     if others.is_empty() {
-                        ui.weak("There is no other segment. Segments cannot overlap: to compare a repeat segmentation of this vessel, save one and choose it as a file.");
+                        crate::look::hint(ui, "There is no other segment. Segments cannot overlap: to compare a repeat segmentation of this vessel, save one and choose it as a file.");
                     } else {
                         let text = c.segment.and_then(|l| others.iter().find(|s| s.0 == l)).map_or("Choose…".into(), |s| s.1.clone());
                         egui::ComboBox::from_id_salt("segmentation.compare.segment").selected_text(text).show_ui(ui, |ui| {
@@ -475,10 +475,11 @@ impl SegmentationWorkspace {
                 }
                 Source::OtherScan => match &other_scan {
                     None => {
-                        ui.weak("Open a second scan under Two scans (above), segment the vessel in it and place it on this one (Register).");
+                        let place = crate::look::two_scans_place(ui);
+                        crate::look::hint(ui, format!("Open a second scan under Two scans ({place}), segment the vessel in it and place it on this one (Register)."));
                     }
                     Some((n, segs)) if segs.is_empty() => {
-                        ui.weak(format!("Scan {n} has no segments yet: switch to it and segment the vessel."));
+                        crate::look::hint(ui, format!("Scan {n} has no segments yet: switch to it and segment the vessel."));
                     }
                     Some((n, segs)) => {
                         let text = c.other_segment.and_then(|l| segs.iter().find(|s| s.0 == l)).map_or("Choose…".into(), |s| s.1.clone());
@@ -490,7 +491,7 @@ impl SegmentationWorkspace {
                                 }
                             });
                         });
-                        ui.weak("Placed on this scan as Two scans places it.");
+                        crate::look::hint(ui, "Placed on this scan as Two scans places it.");
                     }
                 },
                 Source::LabelMap | Source::Mesh => {
@@ -506,7 +507,7 @@ impl SegmentationWorkspace {
                         }
                         match &c.file {
                             Some(f) if f.source() == c.source => ui.label(file_name(f.path())),
-                            _ => ui.weak("none"),
+                            _ => crate::look::hint(ui, "none"),
                         };
                     });
                     if let Some(TestFile::Labels { segments: found, .. }) = c.file.as_ref().filter(|_| !mesh) {
@@ -532,7 +533,7 @@ impl SegmentationWorkspace {
                                 }
                             }
                             None => {
-                                ui.weak("none (same scan)");
+                                crate::look::hint(ui, "none (same scan)");
                             }
                         }
                     });
@@ -547,10 +548,10 @@ impl SegmentationWorkspace {
                 ui.label("rays");
                 ui.checkbox(&mut c.skip_ends, "Leave out the ends").on_hover_text("Stations within a radius of a branch's ends, where cuts run short");
             });
-            start = ui.add_enabled(idle, egui::Button::new("Compare")).clicked();
+            start = crate::look::primary(ui, idle, "Compare").clicked();
             let Some(r) = &c.result else { return };
             if r.version != version || Some(r.label) != centerline_label {
-                ui.weak("(the segments or the centerline changed since: compare again)");
+                crate::look::hint(ui, "(the segments or the centerline changed since: compare again)");
             }
             ui.label(RichText::new(format!("{} against {}", r.reference, r.test)).small());
             let k = shown.min(r.stations.len().saturating_sub(1));
@@ -558,7 +559,7 @@ impl SegmentationWorkspace {
             let used = c.used(k, stations);
             let s = summarise(stations, &used);
             if r.stations.len() > 1 {
-                ui.weak(format!("Branch {} (choose it in Centerline)", k + 1));
+                crate::look::hint(ui, format!("Branch {} (choose it in Centerline)", k + 1));
             }
             if let Some(i) = compare_plot(ui, stations, &used) {
                 go_to = Some((DVec3::from(stations[i].ras), DVec3::from(stations[i].normal)));
@@ -566,7 +567,7 @@ impl SegmentationWorkspace {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("━ reference").color(REFERENCE).small());
                 ui.label(RichText::new("━ test").color(TEST).small());
-                ui.weak("equivalent ⌀; grey: left out");
+                crate::look::hint(ui, "equivalent ⌀; grey: left out");
             });
             if s.compared > 0 && s.off_test * 2 > s.compared {
                 ui.colored_label(ui.visuals().error_fg_color, "The test misses the centerline at most stations: check the transform and which way round it was made.");
@@ -585,7 +586,7 @@ impl SegmentationWorkspace {
             let mut remove = None;
             for (n, &(_, lo, hi)) in c.exclude.iter().enumerate().filter(|(_, e)| e.0 == k) {
                 ui.horizontal(|ui| {
-                    ui.weak(format!("{:.1} – {:.1} mm left out", lo.min(hi), lo.max(hi)));
+                    crate::look::hint(ui, format!("{:.1} – {:.1} mm left out", lo.min(hi), lo.max(hi)));
                     if ui.small_button("✕").clicked() {
                         remove = Some(n);
                     }
@@ -660,7 +661,7 @@ fn summary_grid(ui: &mut egui::Ui, s: &Summary, st: &[Station], go_to: &mut Opti
             ui.horizontal(|ui| {
                 for (who, x) in [("ref", s.reference_narrowest), ("test", s.test_narrowest)] {
                     if let Some((i, pct)) = x {
-                        if ui.link(format!("{who} {pct:.0}% at {:.1} mm", st[i].distance_mm)).on_hover_text("Narrowing against the branch's median diameter outside it; a click goes there").clicked() {
+                        if crate::look::link(ui, format!("{who} {pct:.0}% at {:.1} mm", st[i].distance_mm)).on_hover_text("Narrowing against the branch's median diameter outside it; a click goes there").clicked() {
                             *go_to = Some(at(i));
                         }
                     }
@@ -674,7 +675,7 @@ fn summary_grid(ui: &mut egui::Ui, s: &Summary, st: &[Station], go_to: &mut Opti
                 for (who, x, test) in [("ref", s.reference_smallest, false), ("test", s.test_smallest, true)] {
                     if let Some(i) = x {
                         let a = if test { st[i].test.area_mm2 } else { st[i].reference.area_mm2 };
-                        if ui.link(format!("{who} {a:.1} mm² at {:.1} mm", st[i].distance_mm)).clicked() {
+                        if crate::look::link(ui, format!("{who} {a:.1} mm² at {:.1} mm", st[i].distance_mm)).clicked() {
                             *go_to = Some(at(i));
                         }
                     }

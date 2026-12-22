@@ -17,6 +17,7 @@ mod effects;
 mod import;
 mod panel;
 mod lines;
+mod look;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
@@ -292,6 +293,8 @@ pub struct SegmentationWorkspace {
     /// Save or open a project, asked for here: the Mesh workspace does it (see
     /// [`SegmentationWorkspace::take_project_request`]).
     project_request: Option<ProjectRequest>,
+    /// How the tab is laid out (prototypes to compare).
+    look: look::State,
 }
 
 /// What Segmentation asks of the workspace that keeps project files.
@@ -326,7 +329,9 @@ struct Seeded {
 }
 
 impl SegmentationWorkspace {
-    pub fn new(_ctx: &egui::Context, _storage: Option<&dyn eframe::Storage>) -> Self {
+    pub fn new(_ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        let saved = storage.filter(|_| !polymix_workspace::scripted()).and_then(|s| s.get_string("segmentation.look"));
+        let chosen = saved.and_then(|k| look::Look::from_key(&k));
         Self {
             source: None,
             volume: None,
@@ -387,6 +392,7 @@ impl SegmentationWorkspace {
             in_project: None,
             not_opened: false,
             project_request: None,
+            look: look::State::new(chosen.unwrap_or_default()),
         }
     }
 
@@ -1325,21 +1331,25 @@ impl SegmentationWorkspace {
         }
         if let Some(e) = k.effect.and_then(|n| Effect::ALL.get(n)) {
             self.effect = Some(*e);
+            self.look.show_tool();
         }
         if k.space {
             self.effect = self.effects_seen.0;
         }
+        // Esc in a segment's new name only drops that name. (egui takes the keyboard from the
+        // field before this runs, so the check at the top does not see it.)
+        let escape = k.escape && self.renaming.take().is_none();
         // Esc drops a shape or points in progress first, then puts the measuring tool or the
         // effect away.
-        if k.escape && self.scans.move_tool {
+        if escape && self.scans.move_tool {
             self.scans.move_tool = false;
-        } else if k.escape && self.vessels.placing {
+        } else if escape && self.vessels.placing {
             self.vessels.placing = false;
-        } else if k.escape && self.measure.tool.is_some() {
+        } else if escape && self.measure.tool.is_some() {
             if !self.measure.cancel_pending() {
                 self.measure.tool = None;
             }
-        } else if k.escape && self.sketch.take().is_none() {
+        } else if escape && self.sketch.take().is_none() {
             if self.markers.is_empty() {
                 self.effect = None;
             }
@@ -1449,6 +1459,9 @@ impl SegmentationWorkspace {
                     }
                 }
             }
+            // seg.look:current|sections|stages|workbench; seg.stage:segment|align|analyze|export
+            "seg.look" => self.look.look = look::Look::from_key(arg).unwrap_or_default(),
+            "seg.stage" => self.look.stage = look::Stage::ALL.into_iter().find(|s| s.key() == arg).unwrap_or_default(),
             "seg.effect" => self.effect = Effect::ALL.into_iter().find(|e| e.key() == arg),
             "seg.apply" => match (self.effect, self.volume.clone()) {
                 (Some(Effect::ThresholdGrow), Some(vol)) => self.apply_grow(&vol),
@@ -1691,13 +1704,7 @@ impl SegmentationWorkspace {
                     ui.colored_label(WARN, format!("⚠ oblique {oblique:.0}°")).on_hover_text("The views follow the voxel grid: each shows the patient plane nearest to it");
                 }
             }
-            if let Some(l) = &self.loading {
-                ui.separator();
-                ui.add(egui::ProgressBar::new(l.progress()).desired_width(160.0).text("Loading…"));
-                if ui.button("Cancel").clicked() {
-                    l.cancel.store(true, Ordering::Relaxed);
-                }
-            }
+            self.loading_bar(ui);
             let (Some(v), Some(state)) = (&self.volume, &mut self.state) else { return };
             ui.separator();
             let (c, w) = state.window;
@@ -1706,34 +1713,7 @@ impl SegmentationWorkspace {
                 state.window = v.auto_window;
             }
             polymix_imaging::layers::display_controls(ui, "segmentation", state, v);
-            let mut pick = None;
-            let menu = ui.menu_button("Overlay ▾", |ui| {
-                if self.overlay_choices.is_empty() {
-                    ui.weak("No other image overlaps this one (images are listed in the Volume tab)");
-                }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for (k, (_, label)) in self.overlay_choices.iter().enumerate() {
-                        if ui.button(label).clicked() {
-                            pick = Some(k);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if menu.inner.is_some() {
-                self.overlay_menu_open = true;
-                if !was_open {
-                    self.wants_choices = true;
-                }
-            }
-            menu.response.on_hover_text("Show another image over this one (fusion), or compare them (wipe, toggle): e.g. vesselness over the angiogram, or before / after N4");
-            if self.fusion_job.is_some() {
-                polymix_workspace::spinner(ui);
-            }
-            if let Some(k) = pick {
-                let vol = v.clone();
-                self.start_overlay(vol, k, ui.ctx());
-            }
+            self.overlay_menu(ui, was_open);
             ui.separator();
             if ui.button("Fit").on_hover_text("Fit every view to the image (zoom and pan back to the start)").clicked() {
                 for view in &mut self.views {
@@ -1753,10 +1733,55 @@ impl SegmentationWorkspace {
             self.measure.tool_buttons(ui);
             ui.toggle_value(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");
         });
+        self.fusion_bar(ui);
+    }
+
+    fn fusion_bar(&mut self, ui: &mut egui::Ui) {
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             if !polymix_imaging::layers::fusion_controls(ui, "segmentation", f) {
                 self.state.as_mut().expect("checked").fusion = None;
             }
+        }
+    }
+
+    fn loading_bar(&self, ui: &mut egui::Ui) {
+        if let Some(l) = &self.loading {
+            ui.separator();
+            ui.add(egui::ProgressBar::new(l.progress()).desired_width(160.0).text("Loading…"));
+            if ui.button("Cancel").clicked() {
+                l.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The Overlay menu (`was_open`: last frame): another image over this one.
+    fn overlay_menu(&mut self, ui: &mut egui::Ui, was_open: bool) {
+        let mut pick = None;
+        let menu = ui.menu_button("Overlay ▾", |ui| {
+            if self.overlay_choices.is_empty() {
+                ui.weak("No other image overlaps this one (images are listed in the Volume tab)");
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (k, (_, label)) in self.overlay_choices.iter().enumerate() {
+                    if ui.button(label).clicked() {
+                        pick = Some(k);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if menu.inner.is_some() {
+            self.overlay_menu_open = true;
+            if !was_open {
+                self.wants_choices = true;
+            }
+        }
+        menu.response.on_hover_text("Show another image over this one (fusion), or compare them (wipe, toggle): e.g. vesselness over the angiogram, or before / after N4");
+        if self.fusion_job.is_some() {
+            polymix_workspace::spinner(ui);
+        }
+        if let (Some(k), Some(vol)) = (pick, self.volume.clone()) {
+            self.start_overlay(vol, k, ui.ctx());
         }
     }
 
@@ -1820,6 +1845,8 @@ impl SegmentationWorkspace {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if over_3d {
                     "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
+                } else if self.vessels.placing {
+                    "Click: place an end of the centerline · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
                 } else if let Some(m) = mouse {
                     m
                 } else if tool {
@@ -2057,14 +2084,23 @@ impl Workspace for SegmentationWorkspace {
             }
         }
         self.keys(&ctx);
-        egui::Panel::top("segmentation.toolbar").show(ui, |ui| self.toolbar(ui));
-        self.read_back();
-        egui::Panel::bottom("segmentation.status").show(ui, |ui| self.status(ui));
-        egui::Panel::left("segmentation.editor").resizable(true).default_size(340.0).show(ui, |ui| self.editor(ui));
+        self.look_strip(ui);
+        if self.look.look == look::Look::Current {
+            egui::Panel::top("segmentation.toolbar").show(ui, |ui| self.toolbar(ui));
+            self.read_back();
+            egui::Panel::bottom("segmentation.status").show(ui, |ui| self.status(ui));
+            egui::Panel::left("segmentation.editor").resizable(true).default_size(340.0).show(ui, |ui| self.editor(ui));
+        } else {
+            self.look_panels(ui);
+        }
         let render_state = frame.wgpu_render_state();
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BACKDROP)).show(ui, |ui| self.views_ui(ui, render_state));
         self.switch_prompt(&ctx);
         self.offer_prompt(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("segmentation.look", self.look.look.key().to_string());
     }
 
     fn title(&self) -> String {
@@ -2235,7 +2271,7 @@ fn stats_csv(rows: &[(u8, mm_segment::SegmentStats)], seg: &Segmentation) -> Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn xorshift(seed: u64) -> impl FnMut() -> f64 {
@@ -2346,7 +2382,7 @@ mod tests {
 
     /// A workspace showing a 24 × 20 × 16 volume of 0.8 × 0.6 × 1.1 mm voxels, values rising
     /// along i, with three segments.
-    fn painting_ws() -> SegmentationWorkspace {
+    pub(crate) fn painting_ws() -> SegmentationWorkspace {
         let mut ws = SegmentationWorkspace::new(&egui::Context::default(), None);
         let dims = [24, 20, 16];
         let g = Geometry::from_axes([24, 20, 16, 1], [0.8, 0.6, 1.1], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);

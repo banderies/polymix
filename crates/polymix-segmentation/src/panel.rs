@@ -4,6 +4,7 @@
 use crate::card::{self, Card, Ready};
 use crate::drag;
 use crate::effects::{local_range, AutoMode, Effect, Group, Histogram, IslandOp, LocalPick, LocalShape, LogicalOp, MaskFill, Refine, ScissorsOp, ScissorsRange, ScissorsShape, SmoothMethod, HOLLOW_SIDES};
+use crate::look::{fold, hint, primary, segment_text, Look};
 use crate::segmentation::{EditableArea, Masking, Overwrite, Status};
 use crate::SegmentationWorkspace;
 use egui::{Color32, RichText};
@@ -15,7 +16,7 @@ impl SegmentationWorkspace {
     pub(crate) fn editor(&mut self, ui: &mut egui::Ui) {
         let Some(vol) = self.volume.clone().filter(|_| self.seg.is_some() && self.settings.is_some()) else {
             ui.add_space(8.0);
-            ui.weak("Select a volume in the Volume tab (⌘1) to segment it.");
+            hint(ui, "Select a volume in the Volume tab (⌘1) to segment it.");
             return;
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -26,11 +27,19 @@ impl SegmentationWorkspace {
             self.statistics_section(ui);
             self.vessels_section(ui);
             self.compare_section(ui);
-            let n = self.measure.items.len();
-            egui::CollapsingHeader::new(RichText::new(if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }).strong()).id_salt("segmentation.measurements").default_open(false).show(ui, |ui| {
-                self.measure.list(ui);
-            });
+            self.measurements_section(ui);
             self.output_section(ui);
+        });
+    }
+
+    pub(crate) fn measurements_section(&mut self, ui: &mut egui::Ui) {
+        let n = self.measure.items.len();
+        fold(ui, "segmentation.measurements", if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }, false, |ui| {
+            if n == 0 {
+                hint(ui, "Ruler, Angle and Region (in the toolbar) measure in the slice views.");
+            } else {
+                self.measure.list(ui);
+            }
         });
     }
 
@@ -62,7 +71,7 @@ impl SegmentationWorkspace {
             if *error {
                 ui.colored_label(crate::WARN, m);
             } else {
-                ui.weak(m);
+                hint(ui, m);
             }
         }
     }
@@ -85,7 +94,7 @@ impl SegmentationWorkspace {
             ui.add(egui::Slider::new(&mut self.opacity, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
         });
         if !seg.segments.is_empty() {
-            ui.weak("☑ shown · ● status (click: next) · colour · name (double-click: rename) · volume");
+            hint(ui, "☑ shown · ● status (click: next) · colour · name (double-click: rename) · volume");
         }
         let ml_per_voxel = vol.geometry.spacing.iter().product::<f64>() / 1000.0;
         let counts = seg.counts().to_vec();
@@ -125,23 +134,8 @@ impl SegmentationWorkspace {
                     s.colour = Color32::from_rgb(c[0], c[1], c[2]);
                     restyle = true;
                 }
-                match &mut self.renaming {
-                    Some((r, name, focused)) if *r == k => {
-                        let edit = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
-                        // Focus once only: Enter, Esc (keeps the old name), Tab or a click
-                        // elsewhere then ends the rename (egui's focus, not `has_focus`, which
-                        // is also false while another app is in front).
-                        if !*focused {
-                            edit.request_focus();
-                            *focused = true;
-                        } else if !ui.memory(|m| m.has_focus(edit.id)) {
-                            if !name.trim().is_empty() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                s.name = name.trim().to_string();
-                                restyle = true;
-                            }
-                            self.renaming = None;
-                        }
-                    }
+                match &self.renaming {
+                    Some((r, _, _)) if *r == k => restyle |= rename_field(ui, &mut self.renaming, &mut s.name, 120.0),
                     _ => {
                         let r = ui.selectable_label(selected, &s.name).on_hover_text("Double-click to rename");
                         if r.clicked() {
@@ -153,12 +147,12 @@ impl SegmentationWorkspace {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("{:.2} mL", counts[seg.segments[k].label as usize] as f64 * ml_per_voxel));
+                    hint(ui, format!("{:.2} mL", counts[seg.segments[k].label as usize] as f64 * ml_per_voxel));
                 });
             });
         }
         if seg.segments.is_empty() {
-            ui.weak("No segments yet: Add one, or start with Threshold or Paint.");
+            hint(ui, "No segments yet: Add one, or start with Threshold or Paint.");
         }
         if redraw {
             seg.changed(true);
@@ -200,10 +194,15 @@ impl SegmentationWorkspace {
         ui.data_mut(|d| d.insert_temp(list_id, open && self.effect.is_some()));
         let Some(effect) = self.effect else {
             ui.add_space(4.0);
-            ui.weak("Choose an effect: its card opens here, with its steps in order.");
+            hint(ui, "Choose an effect: its card opens here, with its steps in order.");
             return;
         };
         ui.add_space(6.0);
+        self.effect_card(ui, vol, effect);
+    }
+
+    /// The card of the effect in use: its steps and their controls.
+    pub(crate) fn effect_card(&mut self, ui: &mut egui::Ui, vol: &Arc<LoadedVolume>, effect: Effect) {
         let ctx = ui.ctx().clone();
         let idle = self.running.is_none();
         let Some(seg) = &mut self.seg else { return };
@@ -257,11 +256,11 @@ impl SegmentationWorkspace {
                         }
                     });
                     card.step(ui, "Check the preview", Ready::Either, |ui| {
-                        ui.weak("The views show the segment as Apply will leave it: the voxels in the range in it, the rest out.");
+                        hint(ui, "The views show the segment as Apply will leave it: the voxels in the range in it, the rest out.");
                     });
                     card.step(ui, "Apply", Ready::Todo, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(idle, egui::Button::new("Apply")).clicked() {
+                            if primary(ui, idle, "Apply").clicked() {
                                 acts.push(Act::Apply);
                             }
                             if ui.button("Use as a limit").on_hover_text("Other effects then only change voxels in this range (Limits)").clicked() {
@@ -274,10 +273,10 @@ impl SegmentationWorkspace {
                     segment_step(card, ui, "Segment to grow", &rows, selected, None, &mut acts);
                     card.step(ui, "Range of values", Ready::Either, |ui| {
                         range_ui(ui, hist, &mut st.threshold, colour, vol);
-                        ui.weak("The same range as Threshold's. Growth only passes through voxels in it.");
+                        hint(ui, "The same range as Threshold's. Growth only passes through voxels in it.");
                     });
                     card.step(ui, "Seeds", Ready::when(region.is_some()), |ui| {
-                        ui.weak("Click in the structure in a slice view (or on the 3D surface): each click adds a seed. Seeds must be in the range.");
+                        hint(ui, "Click in the structure in a slice view (or on the 3D surface): each click adds a seed. Seeds must be in the range.");
                         points_row(ui, markers, &mut acts);
                         if let Some(r) = region.as_ref().filter(|r| r.ignored > 0) {
                             ui.colored_label(crate::WARN, format!("{} seed(s) outside the range are left out", r.ignored));
@@ -286,7 +285,7 @@ impl SegmentationWorkspace {
                         }
                     });
                     card.step(ui, "Grow", Ready::when(region.as_ref().is_some_and(|r| r.stats.voxels > 0)), |ui| {
-                        ui.weak("⌘ / Ctrl + right drag anywhere in a slice view: right grows from the seeds, left shrinks. Each drag goes on from the last, so scroll to other slices to check and drag again.");
+                        hint(ui, "⌘ / Ctrl + right drag anywhere in a slice view: right grows from the seeds, left shrinks. Each drag goes on from the last, so scroll to other slices to check and drag again.");
                         reach_row(ui, region.as_ref(), &mut acts);
                         if let Some(r) = &region {
                             ui.label(format!("{} voxels · {:.2} mL", r.stats.voxels, ml(r.stats.volume_mm3)));
@@ -295,19 +294,19 @@ impl SegmentationWorkspace {
                     card.step(ui, "Apply", Ready::Todo, |ui| {
                         let ready = idle && region.as_ref().is_some_and(|r| r.stats.voxels > 0 && !r.dragging);
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(ready, egui::Button::new("Apply")).on_hover_text("Keep the growth in the segment (one undo step)").clicked() {
+                            if primary(ui, ready, "Apply").on_hover_text("Keep the growth in the segment (one undo step)").clicked() {
                                 acts.push(Act::ApplyGrow);
                             }
                             if ui.add_enabled(ready, egui::Button::new("Cancel")).on_hover_text("Drop the growth (the seeds stay)").clicked() {
                                 acts.push(Act::SetReach(0.0));
                             }
                         });
-                        ui.weak("Until then the segment is unchanged: the views show a preview.");
+                        hint(ui, "Until then the segment is unchanged: the views show a preview.");
                     });
                 }
                 Effect::SelectPart => {
                     card.step(ui, "Seeds", Ready::when(region.is_some()), |ui| {
-                        ui.weak("Click in the segment to take a part of (in a slice view, or on the 3D surface): each click adds a seed.");
+                        hint(ui, "Click in the segment to take a part of (in a slice view, or on the 3D surface): each click adds a seed.");
                         points_row(ui, markers, &mut acts);
                         if let Some(r) = region.as_ref().filter(|r| r.ignored > 0) {
                             ui.colored_label(crate::WARN, format!("{} seed(s) in other segments are left out", r.ignored));
@@ -316,12 +315,12 @@ impl SegmentationWorkspace {
                         }
                     });
                     card.step(ui, "Select", Ready::when(region.as_ref().is_some_and(|r| r.stats.voxels > 0)), |ui| {
-                        ui.weak("⌘ / Ctrl + right drag anywhere in a slice view: right takes more of the segment around the seeds, left less. The part shows in yellow.");
+                        hint(ui, "⌘ / Ctrl + right drag anywhere in a slice view: right takes more of the segment around the seeds, left less. The part shows in yellow.");
                         reach_row(ui, region.as_ref(), &mut acts);
                         if let Some(r) = region.as_ref().filter(|r| r.stats.voxels > 0) {
                             let s = &r.stats;
                             ui.label(format!("Part of {}: {} voxels · {:.2} mL", name_of(&rows, r.label), s.voxels, ml(s.volume_mm3)));
-                            ui.weak(format!("Reaches {:.1} mm along the segment · box {:.1} × {:.1} × {:.1} mm", s.reach_mm, s.extent_mm[0], s.extent_mm[1], s.extent_mm[2]));
+                            hint(ui, format!("Reaches {:.1} mm along the segment · box {:.1} × {:.1} × {:.1} mm", s.reach_mm, s.extent_mm[0], s.extent_mm[1], s.extent_mm[2]));
                         }
                     });
                     card.step(ui, "Use the part", Ready::Todo, |ui| {
@@ -369,13 +368,13 @@ impl SegmentationWorkspace {
                         ui.checkbox(&mut st.pixel_mode, "Pixel mode").on_hover_text("Single voxels: only the voxels the pointer passes over");
                     });
                     card.step(ui, if erase { "Erase" } else { "Paint" }, Ready::Todo, |ui| {
-                        ui.weak("Left drag in a slice view (⇧ + wheel: brush size). In the 3D view, ⌘ / Ctrl + drag on the surface; a click adds one ball. Each stroke is one undo step.");
+                        hint(ui, "Left drag in a slice view (⇧ + wheel: brush size). In the 3D view, ⌘ / Ctrl + drag on the surface; a click adds one ball. Each stroke is one undo step.");
                     });
                 }
                 Effect::Draw => {
                     segment_step(card, ui, "Segment to fill", &rows, selected, None, &mut acts);
                     card.step(ui, "Outline", Ready::when(sketch_points >= 3), |ui| {
-                        ui.weak("In a slice view, click points around the region, or drag a line. x takes back the last point.");
+                        hint(ui, "In a slice view, click points around the region, or drag a line. x takes back the last point.");
                         ui.horizontal(|ui| {
                             ui.label(format!("{sketch_points} point{}", if sketch_points == 1 { "" } else { "s" }));
                             if ui.add_enabled(sketch_points > 0, egui::Button::new("Clear")).clicked() {
@@ -384,10 +383,10 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Fill", Ready::Todo, |ui| {
-                        if ui.add_enabled(sketch_points >= 3, egui::Button::new("Fill")).clicked() {
+                        if primary(ui, sketch_points >= 3, "Fill").clicked() {
                             acts.push(Act::FinishDraw);
                         }
-                        ui.weak("Or double-click, or press Enter: the outline is filled into the segment in that slice.");
+                        hint(ui, "Or double-click, or press Enter: the outline is filled into the segment in that slice.");
                     });
                 }
                 Effect::LevelTracing => {
@@ -397,7 +396,7 @@ impl SegmentationWorkspace {
                         ui.radio_value(&mut st.trace_darker, true, "Darker: values at most the pointer's");
                     });
                     card.step(ui, "Trace", Ready::Todo, |ui| {
-                        ui.weak("Point at a structure in a slice view: the connected region in that slice is outlined. Click to add it.");
+                        hint(ui, "Point at a structure in a slice view: the connected region in that slice is outlined. Click to add it.");
                     });
                 }
                 Effect::FloodFill => {
@@ -431,7 +430,7 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Fill", Ready::Todo, |ui| {
-                        ui.weak("Click the structure in a slice view or in the 3D view.");
+                        hint(ui, "Click the structure in a slice view or in the 3D view.");
                     });
                 }
                 Effect::Scissors => {
@@ -467,7 +466,7 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Cut", Ready::Todo, |ui| {
-                        ui.weak("Drag the shape in a slice view; it cuts when you let go. In the 3D view, ⌘ / Ctrl + drag cuts through the whole depth.");
+                        hint(ui, "Drag the shape in a slice view; it cuts when you let go. In the 3D view, ⌘ / Ctrl + drag cuts through the whole depth.");
                     });
                 }
                 Effect::Islands => {
@@ -485,7 +484,7 @@ impl SegmentationWorkspace {
                     });
                     if st.islands.by_click() {
                         card.step(ui, "Pick the island", Ready::Todo, |ui| {
-                            ui.weak("Click an island in a slice view or in the 3D view.");
+                            hint(ui, "Click an island in a slice view or in the 3D view.");
                         });
                     } else {
                         apply_step(card, ui, "Apply", idle, &mut acts);
@@ -517,7 +516,7 @@ impl SegmentationWorkspace {
                             });
                         }
                         if st.smoothing == SmoothMethod::Joint {
-                            ui.weak("Every visible segment is smoothed together: no gaps or overlaps open where they touch.");
+                            hint(ui, "Every visible segment is smoothed together: no gaps or overlaps open where they touch.");
                         } else {
                             ui.checkbox(&mut st.apply_visible, "Every visible segment, not just this one");
                         }
@@ -538,7 +537,7 @@ impl SegmentationWorkspace {
                             }
                         });
                         ui.checkbox(&mut st.apply_visible, "Every visible segment, not just this one");
-                        ui.weak("For a printable wall, Thicken in the Mesh tab gives an exact thickness on the mesh.");
+                        hint(ui, "For a printable wall, Thicken in the Mesh tab gives an exact thickness on the mesh.");
                     });
                     apply_step(card, ui, "Apply", idle, &mut acts);
                 }
@@ -562,7 +561,7 @@ impl SegmentationWorkspace {
                         });
                     }
                     card.step(ui, "Apply", Ready::Todo, |ui| {
-                        if ui.add_enabled(idle, egui::Button::new("Apply")).clicked() {
+                        if primary(ui, idle, "Apply").clicked() {
                             acts.push(Act::Apply);
                         }
                         ui.checkbox(&mut st.bypass_masking, "Ignore the limits").on_hover_text("This operation changes voxels wherever it says, whatever Limits are set");
@@ -571,7 +570,7 @@ impl SegmentationWorkspace {
                 Effect::GrowFromSeeds | Effect::Watershed | Effect::FillBetweenSlices => {
                     if effect == Effect::FillBetweenSlices {
                         card.step(ui, "Segment some slices", Ready::when(visible_with_voxels >= 1), |ui| {
-                            ui.weak("Segment the structure on every few slices (Paint, Draw, Level tracing…): the slices between are filled from the visible segments.");
+                            hint(ui, "Segment the structure on every few slices (Paint, Draw, Level tracing…): the slices between are filled from the visible segments.");
                         });
                         card.step(ui, "Slices of", Ready::Either, |ui| {
                             ui.horizontal(|ui| {
@@ -582,7 +581,7 @@ impl SegmentationWorkspace {
                         });
                     } else {
                         card.step(ui, "Seeds", Ready::when(visible_with_voxels >= 2), |ui| {
-                            ui.weak("With Paint, mark a few strokes in two or more visible segments: the structure in one, what surrounds it in another.");
+                            hint(ui, "With Paint, mark a few strokes in two or more visible segments: the structure in one, what surrounds it in another.");
                             ui.label(format!("{visible_with_voxels} visible segment{} with voxels", if visible_with_voxels == 1 { "" } else { "s" }));
                         });
                         card.step(ui, "Options", Ready::Either, |ui| {
@@ -601,11 +600,11 @@ impl SegmentationWorkspace {
                             }
                             ui.checkbox(&mut st.auto_update, "Auto-update").on_hover_text("Update the preview after every change of the seeds");
                         });
-                        ui.weak("The views show the result before it is kept.");
+                        hint(ui, "The views show the result before it is kept.");
                     });
                     card.step(ui, "Apply", Ready::Todo, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(idle && previewing, egui::Button::new("Apply")).clicked() {
+                            if primary(ui, idle && previewing, "Apply").clicked() {
                                 acts.push(Act::ApplySeeded);
                             }
                             if ui.add_enabled(previewing, egui::Button::new("Cancel")).clicked() {
@@ -625,7 +624,7 @@ impl SegmentationWorkspace {
                     segment_step(card, ui, "Rough segment", &rows, selected, Some("Start from a rough segment inside the vessel (painted or thresholded)."), &mut acts);
                     card.step(ui, "Vessel values", Ready::Either, |ui| {
                         range_values(ui, &mut st.threshold, vol);
-                        ui.weak("Threshold's range: inside it the front moves out, outside it moves back.");
+                        hint(ui, "Threshold's range: inside it the front moves out, outside it moves back.");
                     });
                     card.step(ui, "Options", Ready::Either, |ui| {
                         ui.add(egui::Slider::new(&mut st.ls_iterations, 10..=3000).logarithmic(true).text("iterations"));
@@ -653,11 +652,11 @@ impl SegmentationWorkspace {
                         _ => (4, "Click points on the structure's surface in several slices, or on the 3D surface: the closed shape through them is filled."),
                     };
                     card.step(ui, "Points", Ready::when(markers >= min), |ui| {
-                        ui.weak(what);
+                        hint(ui, what);
                         points_row(ui, markers, &mut acts);
                     });
                     card.step(ui, "Apply", Ready::Todo, |ui| {
-                        if ui.add_enabled(idle && markers >= min, egui::Button::new("Apply")).clicked() {
+                        if primary(ui, idle && markers >= min, "Apply").clicked() {
                             acts.push(Act::ApplyMarkers);
                         }
                     });
@@ -666,7 +665,7 @@ impl SegmentationWorkspace {
                     segment_step(card, ui, "Segment", &rows, selected, Some("It has no voxels yet: the text is cut into (or raised from) it."), &mut acts);
                     card.step(ui, "Text", Ready::when(!st.engrave_text.trim().is_empty()), |ui| {
                         ui.add(egui::TextEdit::singleline(&mut st.engrave_text).desired_width(160.0));
-                        ui.weak("Letters A–Z, digits and - . + / :");
+                        hint(ui, "Letters A–Z, digits and - . + / :");
                     });
                     card.step(ui, "Size and depth", Ready::Either, |ui| {
                         ui.add(egui::Slider::new(&mut st.engrave_mm, 1.0..=50.0).logarithmic(true).suffix(" mm").text("letter height"));
@@ -677,7 +676,7 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Place it", Ready::Todo, |ui| {
-                        ui.weak("Click where the text goes in a slice view: it reads left to right there, through the depth around that slice.");
+                        hint(ui, "Click where the text goes in a slice view: it reads left to right there, through the depth around that slice.");
                     });
                 }
                 Effect::MaskVolume => {
@@ -705,15 +704,15 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Save", Ready::Todo, |ui| {
-                        if ui.add_enabled(idle, egui::Button::new("Save masked volume")).clicked() {
+                        if primary(ui, idle, "Save masked volume").clicked() {
                             acts.push(Act::Apply);
                         }
-                        ui.weak("A new image, saved with this volume's scans (in the folder added in the Volume tab): it appears there.");
+                        hint(ui, "A new image, saved with this volume's scans (in the folder added in the Volume tab): it appears there.");
                     });
                 }
                 Effect::SplitVolume => {
                     card.step(ui, "Segments", Ready::when(visible_with_voxels >= 1), |ui| {
-                        ui.weak("One image per visible segment with voxels: show the ones to split out.");
+                        hint(ui, "One image per visible segment with voxels: show the ones to split out.");
                         ui.label(format!("{visible_with_voxels} visible segment{} with voxels", if visible_with_voxels == 1 { "" } else { "s" }));
                     });
                     card.step(ui, "Crop and fill", Ready::Either, |ui| {
@@ -728,10 +727,10 @@ impl SegmentationWorkspace {
                         });
                     });
                     card.step(ui, "Save", Ready::Todo, |ui| {
-                        if ui.add_enabled(idle, egui::Button::new("Split")).clicked() {
+                        if primary(ui, idle, "Split").clicked() {
                             acts.push(Act::Apply);
                         }
-                        ui.weak("The images are saved with this volume's scans (in the folder added in the Volume tab), and appear there.");
+                        hint(ui, "The images are saved with this volume's scans (in the folder added in the Volume tab), and appear there.");
                     });
                 }
             }
@@ -788,12 +787,12 @@ impl SegmentationWorkspace {
     }
 
     /// Segment statistics: volume, surface, intensities and shape of every segment.
-    fn statistics_section(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn statistics_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let Some(seg) = &self.seg else { return };
         let idle = self.running.is_none();
         let mut measure = false;
-        egui::CollapsingHeader::new(RichText::new("Statistics").strong()).id_salt("segmentation.statistics").default_open(false).show(ui, |ui| {
+        fold(ui, "segmentation.statistics", "Statistics", false, |ui| {
             ui.horizontal(|ui| {
                 measure = ui.add_enabled(idle && !seg.segments.is_empty(), egui::Button::new("Measure segments")).clicked();
                 if let Some((version, rows)) = &self.stats {
@@ -801,12 +800,12 @@ impl SegmentationWorkspace {
                         ui.ctx().copy_text(crate::stats_csv(rows, seg));
                     }
                     if *version != seg.version {
-                        ui.weak("(segments changed since)");
+                        hint(ui, "(segments changed since)");
                     }
                 }
             });
             let Some((_, rows)) = &self.stats else {
-                ui.weak("Volume, surface, intensities and shape of each segment.");
+                hint(ui, "Volume, surface, intensities and shape of each segment.");
                 return;
             };
             egui::Grid::new("segmentation.stats").num_columns(5).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
@@ -849,10 +848,17 @@ impl SegmentationWorkspace {
         }
     }
 
-    fn output_section(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn output_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let Some(st) = &mut self.settings else { return };
         section(ui, "Save and mesh");
+        self.mesh_controls(ui, &ctx);
+        self.file_controls(ui, &ctx);
+        ui.add_space(4.0);
+        self.project_controls(ui);
+    }
+
+    pub(crate) fn mesh_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(st) = &mut self.settings else { return };
         let idle = self.running.is_none();
         let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
         ui.horizontal(|ui| {
@@ -860,11 +866,27 @@ impl SegmentationWorkspace {
             ui.label("surface smoothing");
         });
         ui.checkbox(&mut st.mesh_all_visible, "Every visible segment");
-        let make = ui.add_enabled(idle && has_segments, egui::Button::new("Make mesh → Mesh tab")).on_hover_text("Closed surface of the segment(s), in LPS millimetres like 3D Slicer's models").clicked();
+        let make = primary(ui, idle && has_segments, "Make mesh → Mesh tab").on_hover_text("Closed surface of the segment(s), in LPS millimetres like 3D Slicer's models").clicked();
+        if make {
+            self.make_mesh(ctx);
+        }
+    }
+
+    pub(crate) fn file_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let idle = self.running.is_none();
+        let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
         let save = ui.add_enabled(idle && has_segments, egui::Button::new("Save segmentation…")).on_hover_text("3D Slicer .seg.nrrd (names and colours) or a NIfTI label map").clicked();
         let load = ui.add_enabled(idle, egui::Button::new("Load segmentation…")).on_hover_text("Add the segments of a 3D Slicer .seg.nrrd or a NIfTI label map (read onto this volume's grid)").clicked();
-        ui.weak("Meshes come in from the Mesh tab: right-click an object → Send to Segmentation.");
-        ui.add_space(4.0);
+        hint(ui, "Meshes come in from the Mesh tab: right-click an object → Send to Segmentation.");
+        if save {
+            self.save_dialog(ctx);
+        }
+        if load {
+            self.load_dialog(ctx);
+        }
+    }
+
+    pub(crate) fn project_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let about = "One .polymix file with the segments of this tab (both scans') and the objects of Mesh and Assembly. The images stay where they are and are read again when it is opened";
             if ui.button("Save project   ⌘S").on_hover_text(about).clicked() {
@@ -877,16 +899,30 @@ impl SegmentationWorkspace {
                 self.project_request = Some(crate::ProjectRequest::Open);
             }
         });
-        if make {
-            self.make_mesh(&ctx);
-        }
-        if save {
-            self.save_dialog(&ctx);
-        }
-        if load {
-            self.load_dialog(&ctx);
-        }
     }
+}
+
+/// The field a segment is renamed in (`renaming`: which, the name so far, whether it has had
+/// the keyboard): the new name goes to `name` once it is done. Returns whether it changed.
+pub(crate) fn rename_field(ui: &mut egui::Ui, renaming: &mut Option<(usize, String, bool)>, name: &mut String, width: f32) -> bool {
+    let Some((_, typed, focused)) = renaming else { return false };
+    let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(width));
+    // Focus once only: Enter, Tab or a click elsewhere then ends the rename; so does Esc, with
+    // the old name (`keys` has usually dropped `renaming` by then) (egui's focus, not `has_focus`, which is also false while another app is in front).
+    if !*focused {
+        edit.request_focus();
+        *focused = true;
+        return false;
+    }
+    if ui.memory(|m| m.has_focus(edit.id)) {
+        return false;
+    }
+    let keep = !typed.trim().is_empty() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if keep {
+        *name = typed.trim().to_string();
+    }
+    *renaming = None;
+    keep
 }
 
 /// A segment as the effect cards list it.
@@ -935,10 +971,10 @@ fn segment_step(card: &mut Card, ui: &mut egui::Ui, title: &str, rows: &[SegRow]
     let has = selected.is_some_and(|k| rows[k].voxels > 0);
     card.step(ui, title, Ready::when(selected.is_some() && (needs_voxels.is_none() || has)), |ui| {
         ui.horizontal(|ui| {
-            let text = selected.map_or(RichText::new("(choose)"), |k| RichText::new(format!("● {}", rows[k].name)).color(rows[k].colour));
+            let text = selected.map_or(egui::WidgetText::from("(choose)"), |k| segment_text(ui, &rows[k].name, rows[k].colour));
             egui::ComboBox::from_id_salt("segmentation.card_segment").selected_text(text).width(150.0).show_ui(ui, |ui| {
                 for (k, r) in rows.iter().enumerate() {
-                    if ui.selectable_label(selected == Some(k), RichText::new(format!("● {}", r.name)).color(r.colour)).clicked() {
+                    if ui.selectable_label(selected == Some(k), segment_text(ui, &r.name, r.colour)).clicked() {
                         acts.push(Act::Select(k));
                     }
                 }
@@ -956,7 +992,7 @@ fn segment_step(card: &mut Card, ui: &mut egui::Ui, title: &str, rows: &[SegRow]
 /// A final step with an Apply button.
 fn apply_step(card: &mut Card, ui: &mut egui::Ui, title: &str, idle: bool, acts: &mut Vec<Act>) {
     card.step(ui, title, Ready::Todo, |ui| {
-        if ui.add_enabled(idle, egui::Button::new("Apply")).clicked() {
+        if primary(ui, idle, "Apply").clicked() {
             acts.push(Act::Apply);
         }
     });
@@ -965,8 +1001,15 @@ fn apply_step(card: &mut Card, ui: &mut egui::Ui, title: &str, idle: bool, acts:
 /// The intensity histogram with the range on it, and the range's ends.
 fn range_ui(ui: &mut egui::Ui, hist: &Histogram, range: &mut (f32, f32), colour: Color32, vol: &LoadedVolume) {
     histogram(ui, hist, range, colour);
-    range_values(ui, range, vol);
-    ui.weak("Drag on the histogram to move the nearer end.");
+    if Look::of(ui) == Look::Current {
+        range_values(ui, range, vol);
+        ui.weak("Drag on the histogram to move the nearer end.");
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            range_values(ui, range, vol);
+            hint(ui, "or drag above");
+        });
+    }
 }
 
 fn range_values(ui: &mut egui::Ui, range: &mut (f32, f32), vol: &LoadedVolume) {
@@ -1013,10 +1056,10 @@ fn local_histogram_ui(ui: &mut egui::Ui, st: &mut crate::effects::Settings, loca
             let n = l.values.len() as f64;
             let mean = l.values.iter().map(|&v| v as f64).sum::<f64>() / n;
             let sd = (l.values.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();
-            ui.weak(format!("{} voxels: {:.4} ± {:.3}, {:.4} – {:.4}", l.values.len(), mean, sd, l.values[0], l.values[l.values.len() - 1]));
+            hint(ui, format!("{} voxels: {:.4} ± {:.3}, {:.4} – {:.4}", l.values.len(), mean, sd, l.values[0], l.values[l.values.len() - 1]));
         }
         None => {
-            ui.weak("Drag over the structure in a slice view.");
+            hint(ui, "Drag over the structure in a slice view.");
         }
     }
 }

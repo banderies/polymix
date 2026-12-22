@@ -821,7 +821,7 @@ impl SegmentationWorkspace {
         let open = self.scans.other.is_some();
         let title = if open { "Two scans".to_string() } else { "Two scans (open a second)".to_string() };
         let mut act: Option<Result<String, String>> = None;
-        egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.scans").default_open(open).show(ui, |ui| {
+        crate::look::fold(ui, "segmentation.scans", title, open, |ui| {
             if !open && self.scans.loading.is_none() {
                 ui.weak("Open a second scan of the patient beside this one (e.g. a cone-beam CT beside an MRI): segment the same vessels in each, register the segments to place one on the other, then slide between them under the views.");
             }

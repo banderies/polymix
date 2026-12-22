@@ -2,6 +2,8 @@
 //! the order the work goes. A step whose requirement is met has a tick; the first one that
 //! still needs doing is highlighted, so the card reads as "you are here".
 
+use crate::effects::Effect;
+use crate::look::{self, Look};
 use egui::{Color32, RichText, Ui};
 
 /// Steps drawn so far in a card.
@@ -36,7 +38,21 @@ const DONE: Color32 = Color32::from_rgb(90, 170, 100);
 /// Draw an effect's card: `title`, `summary`, ? (shows `help`) and ✕ (sets `close`), then the
 /// steps `add` draws.
 pub fn show(ui: &mut Ui, id: &str, title: &str, summary: &str, help: &str, close: &mut bool, add: impl FnOnce(&mut Ui, &mut Card)) {
+    let effect = Effect::ALL.into_iter().find(|e| e.key() == id).filter(|_| Look::of(ui) != Look::Current);
     let id = egui::Id::NULL.with(("segmentation.card", id));
+    if let Some(e) = effect {
+        look::card(ui, |ui| {
+            let mut show_help = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+            look::tool_header(ui, e, &mut show_help, close);
+            ui.data_mut(|d| d.insert_temp(id, show_help));
+            look::hint(ui, summary);
+            if show_help {
+                help_box(ui, help);
+            }
+            add(ui, &mut Card { n: 0, current_drawn: false });
+        });
+        return;
+    }
     let accent = ui.visuals().selection.bg_fill;
     egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.6))).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -55,14 +71,18 @@ pub fn show(ui: &mut Ui, id: &str, title: &str, summary: &str, help: &str, close
         ui.data_mut(|d| d.insert_temp(id, show_help));
         ui.label(summary);
         if show_help {
-            egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(help).small());
-            });
+            help_box(ui, help);
         }
         ui.add_space(4.0);
         let mut card = Card { n: 0, current_drawn: false };
         add(ui, &mut card);
+    });
+}
+
+fn help_box(ui: &mut Ui, help: &str) {
+    egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(help).small());
     });
 }
 
@@ -74,7 +94,8 @@ impl Card {
         self.current_drawn |= current;
         let accent = ui.visuals().selection.bg_fill;
         let frame = if current { egui::Frame::new().fill(accent.gamma_multiply(0.18)) } else { egui::Frame::new() };
-        frame.corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+        let y = if Look::of(ui) == Look::Current { 3 } else { 1 };
+        frame.corner_radius(4.0).inner_margin(egui::Margin::symmetric(4, y)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 // The step's number in a disc: green with a tick when done, the accent when it
@@ -83,7 +104,10 @@ impl Card {
                 let (fill, text, mark) = match (ready, current) {
                     (Ready::Done, _) => (DONE, Color32::WHITE, "✓".to_string()),
                     (_, true) => (accent, ui.visuals().strong_text_color(), self.n.to_string()),
-                    _ => (ui.visuals().widgets.inactive.bg_fill, ui.visuals().text_color(), self.n.to_string()),
+                    _ => {
+                        let w = &ui.visuals().widgets.inactive;
+                        (if Look::of(ui) == Look::Current { w.bg_fill } else { w.weak_bg_fill }, ui.visuals().text_color(), self.n.to_string())
+                    }
                 };
                 ui.painter().circle_filled(rect.center(), 9.0, fill);
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, mark, egui::FontId::proportional(11.0), text);
@@ -100,7 +124,7 @@ impl Card {
         ui.add_space(2.0);
         let title = if on { RichText::new(format!("Limits: {summary}")).strong().color(crate::WARN) } else { RichText::new("Limits: none").strong() };
         egui::CollapsingHeader::new(title).id_salt(("limits", self.n)).default_open(false).show(ui, |ui| {
-            ui.weak("Where this effect may change voxels. The same limits apply to every effect.");
+            look::hint(ui, "Where this effect may change voxels. The same limits apply to every effect.");
             add(ui);
         });
     }
