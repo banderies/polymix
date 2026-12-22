@@ -1030,6 +1030,8 @@ pub enum Outcome {
     Compared { result: Box<crate::compare::CompareResult>, file: Option<Box<crate::compare::TestFile>> },
     /// The two scans' segments registered: scan 2's new placement on scan 1.
     Registered(Box<mm_image::SegmentRegistration>),
+    /// The two scans' centerlines registered.
+    LinesRegistered(Box<crate::lines::LineFits>),
     /// How far apart the two scans' segment surfaces lie with scan 2 placed by `pose`.
     Fitted { fit: mm_image::SurfaceFit, pose: glam::DMat4 },
 }

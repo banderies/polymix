@@ -86,7 +86,8 @@ marching, Draw tube, Surface cut, Mask volume and Split volume, with Slicer's ma
 (editable area, intensity range, which segments may be overwritten) and undo. For vessels:
 *Level set* grows a rough segment to the vessel wall (on the threshold range, or following a
 vesselness overlay), *Guided vessel* segments a vessel through points clicked along it, and
-*Centerline* gives the segment's centerline tree with the diameter along each branch, its
+*Centerline* gives the segment's centerline tree (with at most as many side branches as you
+allow, the longest) with the diameter along each branch, its
 narrowest section (a click there turns the planes across and along the vessel) and a CSV of
 the cross-sections. *Compare along the centerline* cuts another lumen with the same planes and
 gives the differences station by station: a repeat or second operator's saved segmentation,
@@ -254,6 +255,14 @@ ParaView/VMTK), **Measure** (cross-section equivalent diameter, distances), **De
 (signed distance to a reference with colour map, mean/RMS/95th percentile/Hausdorff — handy for
 reporting how much a cleanup changed the geometry), **Units/Dimensions**.
 
+**Registering scans by their vessels.** Two scans may share nothing but the vessels, as a T1
+post-contrast MRI and a cone-beam CT made from DSA share the dural venous sinuses. Segment them in
+both (Segmentation → *Two scans*), then either extract a centerline in each and press *Register by
+centerlines* there, or make meshes, clean them, and use *Edit → Register Centerlines* in Mesh and
+send the placement back. Neither needs a start or picked points. What speaks against a match is
+said: a lone, evenly curved vessel (the sagittal sinus alone) fits in more places than one.
+By hand, hold `M` (or a 3D mouse button) and move the object with the 3D mouse.
+
 Work queue: [docs/ROADMAP.md](docs/ROADMAP.md) · Meshmixer parity status: [docs/feature_parity.md](docs/feature_parity.md).
 
 ## Navigation & hotkeys
@@ -266,7 +275,7 @@ Work queue: [docs/ROADMAP.md](docs/ROADMAP.md) · Meshmixer parity status: [docs
 | Navigation scheme | *View → Navigation*: Fusion 360 (default) or Meshmixer, as in Meshmixer's preferences, or Custom: *Preferences → General → Mouse buttons* sets Orbit / Pan / Zoom for each middle and right drag (plain, Shift, Alt) |
 | Brush size / strength (Select, Sculpt) | Shift + scroll (or Control / Option / Command: *Preferences → General → Brush size scroll*), Cmd + middle-drag or `[` `]` / Cmd + right-drag (a plain right-drag always navigates) |
 | `S` | Opens Select with nothing selected (accepting the open tool, e.g. Erase & Fill) |
-| 3D mouse (3Dconnexion SpaceMouse, macOS) | Move the cap the way you want the model to move; Menu button = Hotbox, Fit = focus. Pan and zoom are measured at the centre of rotation and slow down as you close in on it (*Up close* speed). Settings and a live readout under *View → 3D mouse…*; needs the 3DxWare driver |
+| 3D mouse (3Dconnexion SpaceMouse, macOS) | Move the cap the way you want the model to move; Menu button = Hotbox, Fit = focus. Pan and zoom are measured at the centre of rotation and slow down as you close in on it (*Up close* speed). Hold `M` (or a button set to *Hold to move the object*) and the cap moves the active object instead of the view; Esc puts it back. Settings and a live readout under *View → 3D mouse…*; needs the 3DxWare driver |
 | Fit / wireframe / hotbox | `F` or the *Fit* button beside the view cube (frames the visible objects) / `W` / `Space` |
 | Select / Inspector / Transform | `S` / `I` / `T` |
 | Accept / Cancel / Undo / Redo | `Enter` / `Esc` / `Cmd+Z` / `Shift+Cmd+Z` |

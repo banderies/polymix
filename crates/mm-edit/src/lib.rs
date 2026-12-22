@@ -42,6 +42,7 @@ pub mod mate;
 pub mod mirror;
 pub mod part;
 pub mod region;
+pub mod register_curves;
 pub mod smooth;
 pub mod soft;
 pub mod stamp;
@@ -81,6 +82,7 @@ pub use flow::{extrude_boundary_loop, Barb, ExtensionLength, FlowExtensionParams
 pub use mirror::{mirror, mirror_with_tolerance, MirrorResult};
 pub use part::{builtin_parts, drop_open_part, place_part, DropResult, Part, PartKind, Placement};
 pub use region::{discard, duplicate, flip_normals, separate};
+pub use register_curves::{doubts as curve_doubts, no_doubts as no_curve_doubts, register_curves, CurveFit, CurveParams};
 pub use smooth::smooth_boundary;
 pub use soft::{soft_deform, soft_region, warp, Continuity, SoftKind, SoftRegion};
 pub use stamp::{stamp_polygon, StampFrame, StampResult, Stencil};

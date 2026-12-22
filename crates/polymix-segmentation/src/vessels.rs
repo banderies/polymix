@@ -28,12 +28,20 @@ pub(crate) struct VesselResult {
 /// The settings and results of the vessel analysis.
 pub(crate) struct Vessels {
     pub min_branch_mm: f64,
+    /// At most this many side branches, the longest (`None`: no limit).
+    pub max_branches: Option<usize>,
+    /// At most this many separate pieces of the segment traced, the largest (and those with
+    /// `ends` in them).
+    pub pieces: usize,
     pub step_mm: f64,
     /// Points the centerline must start from (the first) and reach (voxel coordinates), placed
     /// by clicking in the slice views while `placing`.
     pub ends: Vec<DVec3>,
     pub placing: bool,
     pub result: Option<VesselResult>,
+    /// What the centerline keeps was changed since the last extraction began: the one shown is
+    /// extracted again as soon as nothing else runs.
+    pub refresh: bool,
     /// The branch shown in the plot.
     pub branch: usize,
     /// Going to a section also turns the planes: one across the vessel, two along it.
@@ -42,8 +50,31 @@ pub(crate) struct Vessels {
 
 impl Default for Vessels {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, branch: 0, align: true }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, align: true }
     }
+}
+
+impl Vessels {
+    /// What the settings ask of the centerline.
+    pub fn params(&self) -> CenterlineParams {
+        CenterlineParams { min_branch_mm: self.min_branch_mm, max_branches: self.max_branches, pieces: self.pieces.max(1), ends: self.ends.iter().map(|v| v.to_array()).collect(), ..Default::default() }
+    }
+}
+
+/// The centerline of `mask` (segment `label` of a label map at `version`) and its sections
+/// every `step` mm. The centerline runs through cavities as if they were filled, so the sections
+/// are cut from the mask with them filled too.
+pub(crate) fn extract(mask: &mm_segment::Mask, geometry: &mm_volume::geometry::Geometry, params: &CenterlineParams, step: f64, label: u8, version: u64, progress: &dyn Fn(f32) -> bool) -> anyhow::Result<VesselResult> {
+    let mut mask = mask.clone();
+    mm_segment::ops::fill_holes(&mut mask);
+    let tree = mm_segment::centerlines(&mask, geometry, params, &|f| progress(f * 0.8))?;
+    if tree.branches.is_empty() {
+        anyhow::bail!("no centerline: the segment is shorter than the shortest branch kept");
+    }
+    let sections: Vec<Vec<CrossSection>> = tree.branches.iter().map(|b| mm_segment::cross_sections(&mask, geometry, b, step)).collect();
+    let narrowest = sections.iter().map(|s| narrowest(s)).collect();
+    let diameters = sections.iter().map(|s| diameter_range(s)).collect();
+    Ok(VesselResult { label, version, tree, sections, narrowest, diameters })
 }
 
 const LINE: Color32 = Color32::from_rgb(255, 150, 60);
@@ -51,28 +82,27 @@ const LINE: Color32 = Color32::from_rgb(255, 150, 60);
 impl SegmentationWorkspace {
     /// Extract the selected segment's centerline and cross-sections (in the background).
     pub(crate) fn extract_centerline(&mut self, ctx: &egui::Context) {
+        let Some(seg) = &self.seg else { return };
+        match seg.selected_segment().map(|s| s.label) {
+            Some(label) => self.extract_centerline_of(label, ctx),
+            None => self.say("Select the vessel's segment first", true),
+        }
+    }
+
+    /// Extract segment `label`'s centerline and cross-sections (in the background).
+    fn extract_centerline_of(&mut self, label: u8, ctx: &egui::Context) {
         let (None, Some(vol), Some(seg)) = (&self.running, self.volume.clone(), &self.seg) else { return };
-        let Some(label) = seg.selected_segment().map(|s| s.label) else {
-            self.say("Select the vessel's segment first", true);
-            return;
-        };
         let mask = seg.mask_of(label);
         if mask.count() == 0 {
             self.say("The segment is empty", true);
             return;
         }
+        self.vessels.refresh = false;
         let version = seg.version;
-        let params = CenterlineParams { min_branch_mm: self.vessels.min_branch_mm, ends: self.vessels.ends.iter().map(|v| v.to_array()).collect(), ..Default::default() };
+        let params = self.vessels.params();
         let step = self.vessels.step_mm.max(0.05);
         let job = Job::spawn("Extracting the centerline", ctx.clone(), move |progress| {
-            let tree = mm_segment::centerlines(&mask, &vol.geometry, &params, &|f| progress(f * 0.8))?;
-            if tree.branches.is_empty() {
-                anyhow::bail!("no centerline: the segment is shorter than the shortest branch kept");
-            }
-            let sections: Vec<Vec<CrossSection>> = tree.branches.iter().map(|b| mm_segment::cross_sections(&mask, &vol.geometry, b, step)).collect();
-            let narrowest = sections.iter().map(|s| narrowest(s)).collect();
-            let diameters = sections.iter().map(|s| diameter_range(s)).collect();
-            Ok(Outcome::Centerline(Box::new(VesselResult { label, version, tree, sections, narrowest, diameters })))
+            extract(&mask, &vol.geometry, &params, step, label, version, progress).map(|r| Outcome::Centerline(Box::new(r)))
         });
         self.running = Some(crate::Running { what: "Extracting the centerline".into(), job, bypass: false });
     }
@@ -91,11 +121,32 @@ impl SegmentationWorkspace {
             (Some(r), Some(s)) => r.version != s.version,
             _ => false,
         };
+        let of = self.reference_name();
         egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt("segmentation.vessels").default_open(false).show(ui, |ui| {
             let v = &mut self.vessels;
             ui.weak("The selected segment's centerline tree, and its diameter along each branch (as SlicerVMTK's Extract centerline and Cross-section analysis).");
+            // With a centerline shown, a change of what it keeps shows at once (once a drag ends).
+            let mut settled = false;
+            let mut done = |r: egui::Response| settled |= r.drag_stopped() || (r.changed() && !r.dragged());
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut v.min_branch_mm).speed(0.1).range(0.5..=200.0).suffix(" mm"));
+                let mut limited = v.max_branches.is_some();
+                let r = ui.checkbox(&mut limited, "At most").on_hover_text("Limit how many times the centerline may branch: the longest side branches are kept, whatever else a rough segment suggests");
+                if r.changed() {
+                    v.max_branches = limited.then_some(3);
+                }
+                done(r);
+                let mut n = v.max_branches.unwrap_or(3);
+                let r = ui.add_enabled(limited, egui::DragValue::new(&mut n).speed(0.05).range(0..=200));
+                if limited {
+                    v.max_branches = Some(n);
+                }
+                done(r.on_hover_text("0: one line, no branches"));
+                ui.label("side branches");
+                done(ui.add(egui::DragValue::new(&mut v.pieces).speed(0.03).range(1..=50)).on_hover_text("A segment in several separate pieces (a filling gap): trace this many, those with an end placed in them first, then the largest. The limit on side branches is for all of them together"));
+                ui.label(if v.pieces == 1 { "piece" } else { "pieces" });
+            });
+            ui.horizontal(|ui| {
+                done(ui.add(egui::DragValue::new(&mut v.min_branch_mm).speed(0.1).range(0.5..=200.0).suffix(" mm")).on_hover_text("Side branches reaching less than this out of the vessel they leave are dropped, so bumps of its wall do not count. One more than half as wide as that vessel must reach some way farther to be told from a bump"));
                 ui.label("shortest branch");
                 ui.add(egui::DragValue::new(&mut v.step_mm).speed(0.05).range(0.1..=10.0).suffix(" mm"));
                 ui.label("between sections");
@@ -107,8 +158,12 @@ impl SegmentationWorkspace {
                     v.ends.clear();
                 }
             });
+            v.refresh |= settled;
             extract = ui.add_enabled(idle, egui::Button::new("Extract centerline")).clicked();
             let Some(r) = &v.result else { return };
+            if let Some(name) = of {
+                ui.weak(format!("Of segment “{name}”"));
+            }
             if stale {
                 ui.weak("(the segments changed since: extract again)");
             }
@@ -156,6 +211,11 @@ impl SegmentationWorkspace {
         });
         if extract {
             self.extract_centerline(&ctx);
+        } else if idle && std::mem::take(&mut self.vessels.refresh) {
+            // The centerline shown, whichever segment is selected by now.
+            if let Some(label) = self.vessels.result.as_ref().map(|r| r.label) {
+                self.extract_centerline_of(label, &ctx);
+            }
         }
         if let Some((ras, tangent)) = go_to {
             self.go_to_section(ras, tangent);
@@ -287,4 +347,163 @@ fn diameter_plot(ui: &mut egui::Ui, sections: &[CrossSection], narrowest: Option
     painter.vline(at(s.distance_mm, 0.0).x, inner.y_range(), Stroke::new(1.0, text));
     painter.text(at(s.distance_mm, top * 0.95), egui::Align2::LEFT_TOP, format!(" {:.1} mm: ⌀ {:.2} ({:.2}–{:.2}), {:.1} mm²", s.distance_mm, s.equivalent_diameter_mm, s.min_diameter_mm, s.max_diameter_mm, s.area_mm2), egui::FontId::proportional(10.0), ui.visuals().text_color());
     response.clicked().then_some(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_segment::Mask;
+    use mm_volume::geometry::Geometry;
+    use mm_volume::load::LoadedVolume;
+    use polymix_workspace::Workspace;
+
+    const DIMS: [usize; 3] = [70, 50, 21];
+
+    fn grid() -> Geometry {
+        Geometry::from_axes([DIMS[0], DIMS[1], DIMS[2], 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO)
+    }
+
+    /// Whether `p` is within `r` of the segment from `a` to `b`.
+    fn tube(p: DVec3, a: [f64; 3], b: [f64; 3], r: f64) -> bool {
+        let (a, b) = (DVec3::from(a), DVec3::from(b));
+        (p - a.lerp(b, ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0))).length() <= r
+    }
+
+    /// A workspace with a segment for each of `segments` (labels from 1), the last selected.
+    fn workspace(ctx: &egui::Context, segments: &[(&str, &dyn Fn(DVec3) -> bool)]) -> SegmentationWorkspace {
+        let mut ws = SegmentationWorkspace::new(ctx, None);
+        ws.finish_loading(Ok(LoadedVolume::from_values("t", DIMS, vec![0.0; DIMS.iter().product()], grid())), false);
+        let seg = ws.seg.as_mut().unwrap();
+        for (name, inside) in segments {
+            let k = seg.add_segment(Some(name.to_string())).unwrap();
+            let label = seg.segments[k].label;
+            for (n, l) in seg.labels.iter_mut().enumerate() {
+                if inside(DVec3::new((n % DIMS[0]) as f64, ((n / DIMS[0]) % DIMS[1]) as f64, (n / (DIMS[0] * DIMS[1])) as f64)) {
+                    *l = label;
+                }
+            }
+        }
+        seg.changed(true);
+        ws
+    }
+
+    /// A vessel with a side branch some 12 mm long, and a bone beside it.
+    fn vessel_and_bone(ctx: &egui::Context) -> SegmentationWorkspace {
+        let vessel = |p| tube(p, [8.0, 12.0, 10.0], [60.0, 12.0, 10.0], 3.0) || tube(p, [30.0, 12.0, 10.0], [30.0, 28.0, 10.0], 2.0);
+        workspace(ctx, &[("vessel", &vessel), ("bone", &|p| tube(p, [10.0, 42.0, 10.0], [50.0, 42.0, 10.0], 3.0))])
+    }
+
+    fn finish(ws: &mut SegmentationWorkspace, ctx: &egui::Context) {
+        while ws.running.is_some() {
+            ws.tick(ctx, true);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// A frame of the Vessels section; the texts drawn and where.
+    fn frame(ws: &mut SegmentationWorkspace, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let time = ctx.input(|i| i.time) + 0.1;
+        let input = egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 1000.0))), events, ..Default::default() };
+        let mut out = Vec::new();
+        ctx.run_ui(input, |ui| ws.vessels_section(ui)).shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        out
+    }
+
+    /// Click the text that starts with `text`.
+    fn click(ws: &mut SegmentationWorkspace, ctx: &egui::Context, text: &str) {
+        let shown = frame(ws, ctx, Vec::new());
+        let at = shown.iter().find(|t| t.0.starts_with(text)).unwrap_or_else(|| panic!("no “{text}” in {shown:?}")).1;
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(ws, ctx, vec![egui::Event::PointerMoved(at), press(true)]);
+        frame(ws, ctx, vec![press(false)]);
+        frame(ws, ctx, Vec::new());
+    }
+
+    fn shown(ws: &SegmentationWorkspace) -> (u8, usize) {
+        let r = ws.vessels.result.as_ref().unwrap();
+        (r.label, r.tree.branches.len())
+    }
+
+    #[test]
+    fn a_setting_changed_while_the_centerline_is_extracted_counts_after_it() {
+        let ctx = egui::Context::default();
+        let mut ws = vessel_and_bone(&ctx);
+        ws.seg.as_mut().unwrap().selected = Some(0);
+        ws.extract_centerline(&ctx);
+        finish(&mut ws, &ctx);
+        assert_eq!(shown(&ws), (1, 2));
+        frame(&mut ws, &ctx, Vec::new());
+        click(&mut ws, &ctx, "Centerline (2 branches)");
+        // 20 typed into the shortest branch: the 2 starts an extraction, the 0 comes during it.
+        click(&mut ws, &ctx, "5.0");
+        frame(&mut ws, &ctx, vec![egui::Event::Text("2".into())]);
+        assert!(ws.running.is_some() && ws.vessels.min_branch_mm == 2.0, "{}", ws.vessels.min_branch_mm);
+        frame(&mut ws, &ctx, vec![egui::Event::Text("0".into())]);
+        assert_eq!(ws.vessels.min_branch_mm, 20.0);
+        finish(&mut ws, &ctx);
+        assert_eq!(shown(&ws), (1, 2), "the first, at 2 mm");
+        frame(&mut ws, &ctx, Vec::new());
+        finish(&mut ws, &ctx);
+        assert_eq!(shown(&ws), (1, 1), "at 20 mm");
+        // Then it is settled.
+        frame(&mut ws, &ctx, Vec::new());
+        assert!(ws.running.is_none());
+    }
+
+    #[test]
+    fn changing_a_setting_extracts_the_segment_shown_again_not_the_one_selected() {
+        let ctx = egui::Context::default();
+        let mut ws = vessel_and_bone(&ctx);
+        ws.seg.as_mut().unwrap().selected = Some(0);
+        ws.extract_centerline(&ctx);
+        finish(&mut ws, &ctx);
+        ws.seg.as_mut().unwrap().selected = Some(1);
+        frame(&mut ws, &ctx, Vec::new());
+        click(&mut ws, &ctx, "Centerline (2 branches)");
+        assert!(frame(&mut ws, &ctx, Vec::new()).iter().any(|t| t.0 == "Of segment “vessel”"));
+        ws.vessels.max_branches = Some(0);
+        click(&mut ws, &ctx, "At most");
+        assert!(ws.running.is_some() && ws.vessels.max_branches.is_none());
+        finish(&mut ws, &ctx);
+        assert_eq!(shown(&ws), (1, 2));
+        // The button is for the segment selected.
+        click(&mut ws, &ctx, "Extract centerline");
+        finish(&mut ws, &ctx);
+        assert_eq!(shown(&ws), (2, 1));
+    }
+
+    #[test]
+    fn sections_and_stations_are_whole_where_the_centerline_crosses_a_cavity() {
+        let ctx = egui::Context::default();
+        let hole = |p: DVec3| (p - DVec3::new(35.0, 15.0, 10.0)).length();
+        // A cavity with a stray voxel on the vessel's axis.
+        let vessel = |p: DVec3| tube(p, [8.0, 15.0, 10.0], [60.0, 15.0, 10.0], 6.0) && (hole(p) > 3.5 || hole(p) == 0.0);
+        let mut ws = workspace(&ctx, &[("beside", &|p| tube(p, [8.0, 40.0, 10.0], [60.0, 40.0, 10.0], 3.0)), ("vessel", &vessel)]);
+        ws.extract_centerline(&ctx);
+        finish(&mut ws, &ctx);
+        let r = ws.vessels.result.as_ref().unwrap();
+        assert_eq!(r.tree.branches.len(), 1);
+        for s in r.sections[0].iter().filter(|s| (s.ras[0] - 35.0).abs() < 10.0) {
+            assert!((s.equivalent_diameter_mm - 12.0).abs() < 0.6 && (s.radius_mm - 6.0).abs() < 0.6, "{s:?}");
+        }
+        assert!(r.narrowest[0].is_none_or(|n| n.1 < 5.0), "{:?}", r.narrowest);
+        // Compare along the centerline cuts the same.
+        ws.compare.source = crate::compare::Source::Segment;
+        ws.compare.segment = Some(1);
+        ws.start_compare(&ctx, None, None);
+        finish(&mut ws, &ctx);
+        let stations = &ws.compare.result.as_ref().expect("compared").stations[0];
+        let near: Vec<f64> = stations.iter().filter(|s| (s.ras[0] - 35.0).abs() < 10.0).map(|s| s.reference.equivalent_diameter_mm).collect();
+        assert!(near.len() > 20 && near.iter().all(|d| (d - 12.0).abs() < 0.6), "{near:?}");
+        // The segment itself keeps its cavity.
+        let mask: Mask = ws.seg.as_ref().unwrap().mask_of(2);
+        assert!(!mask.get(35, 15, 12));
+    }
 }

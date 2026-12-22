@@ -14,6 +14,7 @@ pub mod lasso;
 pub mod add_tube;
 pub mod align;
 pub mod point_pairs;
+pub mod register_centerlines;
 pub mod clearance;
 pub mod mesh_query;
 pub mod surface_lasso;
@@ -298,6 +299,19 @@ pub trait Tool {
     fn rigid_previews(&self) -> Vec<(ObjectId, glam::DMat4)> {
         Vec::new()
     }
+    /// Whether the object can be moved through this tool with the 3D mouse (see
+    /// [`Tool::move_by`]).
+    fn can_move_by(&self) -> bool {
+        false
+    }
+    /// Where the object is in the preview, as the map from its own mesh (with
+    /// [`Tool::can_move_by`]).
+    fn moved_by(&self) -> glam::DMat4 {
+        glam::DMat4::IDENTITY
+    }
+    /// Move the preview of the whole object further by `x ↦ turn x + by` (the 3D mouse, while
+    /// its key is held).
+    fn move_by(&mut self, _turn: glam::DQuat, _by: glam::DVec3) {}
     /// Keyboard shortcuts while the tool is active. Return true if a key was used (the app
     /// then skips its own shortcuts for it).
     fn keys(&mut self, _input: &egui::InputState, _cx: &mut ToolCx) -> bool {
@@ -338,6 +352,17 @@ pub trait Tool {
     /// Enter pressed. Return true to close the tool (after committing its result).
     fn accept(&mut self, _cx: &mut ToolCx) -> bool {
         false
+    }
+    /// The user goes on to something else (another tool, a menu command) with this one open:
+    /// what it shows is applied, as Enter would. A tool whose result needs a look first may
+    /// leave it instead (false, and say so); it is closed either way.
+    fn leave(&mut self, cx: &mut ToolCx) -> bool {
+        self.accept(cx)
+    }
+    /// Enter (or an agent's accept) while the tool computes applies the result once it is
+    /// there. Not for a result that must be looked at first.
+    fn accepts_when_done(&self) -> bool {
+        true
     }
     /// Called whenever the tool is removed (closed, replaced, or invalidated).
     fn on_close(&mut self, _cx: &mut ToolCx) {}

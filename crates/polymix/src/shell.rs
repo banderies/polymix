@@ -327,7 +327,7 @@ impl PolymixApp {
                     });
                 }
                 Slot::Crashed(report) => {
-                    if guard::crash_card(ui, report, "Restart opens an empty Segmentation workspace; it reloads the volume selected in Volume.") == CardAction::Restart || restart {
+                    if guard::crash_card(ui, report, "Restart opens Segmentation again with its work as last saved or autosaved, if it was, or else empty with the volume selected in Volume.") == CardAction::Restart || restart {
                         self.segmentation = slot("Segmentation", || SegmentationWorkspace::new(&ctx, frame.storage()));
                     }
                 }
@@ -749,6 +749,11 @@ impl eframe::App for PolymixApp {
         }
         self.volume.call(|w| w.tick(ctx, active == Tab::Volume));
         self.segmentation.call(|w| w.tick(ctx, active == Tab::Segmentation));
+        let volume = &mut self.volume;
+        if let Some(tab) = pass_project_work(&mut self.segmentation, &mut self.mesh, &mut || volume.call(|w| w.current_volume()).flatten(), ctx) {
+            self.active = tab;
+            self.sync_mesh_mode(ctx);
+        }
         self.mesh.call(|w| w.tick(ctx, active.is_mesh()));
         // Agents' calls see the tab as it is now, even when no frame is drawn.
         self.sync_mesh_mode(ctx);
@@ -838,6 +843,69 @@ impl eframe::App for PolymixApp {
     }
 }
 
+/// Project files hold the work of Segmentation beside Mesh's and Assembly's: pass it to the Mesh
+/// workspace, which writes and reads them, and an opened project's back. `selected`: the image
+/// selected in Volume. Gives the tab to show, when another is to be.
+fn pass_project_work(segmentation: &mut Slot<SegmentationWorkspace>, mesh: &mut Slot<MeshWorkspace>, selected: &mut dyn FnMut() -> Option<(Arc<Catalog>, usize, String)>, ctx: &egui::Context) -> Option<Tab> {
+    let mut show = None;
+    // (First: what a save just done holds is not unsaved when a project is opened below.)
+    if let Some(content) = mesh.call(|w| w.take_work_saved()).flatten() {
+        segmentation.call(|w| w.work_saved(content));
+    }
+    // Asked for in Segmentation.
+    if let Some(r) = segmentation.call(|w| w.take_project_request()).flatten() {
+        if mesh.call(|w| w.project_request(r, ctx)).is_none() {
+            segmentation.call(|w| w.project_note("The Mesh workspace, which keeps project files, has stopped: restart it in its tab".into(), true));
+        }
+    }
+    // A project was opened: its segmentation is taken up, and shown if there is nothing else in
+    // it. (With Segmentation stopped it stays with the project.)
+    if segmentation.live().is_some() {
+        while let Some(work) = mesh.call(|w| w.take_work_to_open()).flatten() {
+            let selected = selected();
+            let asks = segmentation.call(|w| w.open_work(work.clone(), selected.as_ref().map(|(c, k, _)| &c.volumes[*k]), ctx)) == Some(true);
+            if asks || (work.is_some() && mesh.call(|w| w.is_empty()) == Some(true)) {
+                show = Some(Tab::Segmentation);
+            } else if mesh.call(|w| w.take_show_mesh()) == Some(true) {
+                show = Some(Tab::Mesh);
+            }
+            // Should Segmentation stop before the next save, this is its work, or the project's.
+            if asks {
+                mesh.call(|w| w.segmentation_offered(work));
+            } else if work.is_some() {
+                mesh.call(|w| w.take_segmentation_work(work));
+            }
+        }
+    }
+    if segmentation.call(|w| w.take_not_opened()) == Some(true) {
+        mesh.call(|w| w.segmentation_not_opened());
+    }
+    if let Some(asking) = segmentation.call(|w| w.asking()) {
+        mesh.call(|w| w.segmentation_asks(asking));
+        if asking && mesh.call(|w| w.take_show_question()) == Some(true) {
+            show = Some(Tab::Segmentation);
+        }
+    }
+    // What there is to save, and the work itself when a save waits for it.
+    match segmentation.call(|w| w.work_version()) {
+        Some(v) => {
+            mesh.call(|w| w.segmentation_is_at(v));
+            if mesh.call(|w| w.wants_segmentation_work()) == Some(true) {
+                if let Some(work) = segmentation.call(|w| w.work()) {
+                    mesh.call(|w| w.take_segmentation_work(work));
+                }
+            }
+        }
+        None => {
+            mesh.call(|w| w.segmentation_stopped());
+        }
+    }
+    for (text, error) in mesh.call(|w| w.take_project_notes()).unwrap_or_default() {
+        segmentation.call(|w| w.project_note(text, error));
+    }
+    show
+}
+
 /// The frames of a `pointer:` script step: move to the start, press the buttons one frame
 /// apart (as hands do), move to the end, release, and one quiet frame. With `hold` last the
 /// buttons stay down (for a screenshot mid-drag) until a `pointer:release,x,y,x,y` step.
@@ -906,5 +974,399 @@ mod tests {
         drop(a);
         let later: Vec<Arc<Catalog>> = (0..64).map(|_| Arc::new(Catalog::default())).collect();
         assert!(later.iter().all(|c| !key.is(c, 3, false)));
+    }
+
+    /// Both workspaces without a window, with the project work passed between them.
+    struct Both {
+        segmentation: Slot<SegmentationWorkspace>,
+        mesh: Slot<MeshWorkspace>,
+        ctx: egui::Context,
+        shown: Option<Tab>,
+    }
+
+    impl Both {
+        fn new() -> Self {
+            let (mesh, ctx, _) = crate::app::test_workspace();
+            Self { segmentation: Slot::Live(SegmentationWorkspace::new(&ctx, None)), mesh: Slot::Live(mesh), ctx, shown: None }
+        }
+
+        /// Frames until both are idle.
+        fn settle(&mut self) {
+            let ctx = self.ctx.clone();
+            let mut quiet = 0;
+            for _ in 0..8000 {
+                self.segmentation.call(|w| w.tick(&ctx, true));
+                self.shown = pass_project_work(&mut self.segmentation, &mut self.mesh, &mut || None, &ctx).or(self.shown);
+                self.mesh.call(|w| w.tick(&ctx, false));
+                let idle = self.segmentation.live().is_none_or(|w| w.script_idle()) && self.mesh.live().is_none_or(|w| w.script_idle());
+                quiet = if idle { quiet + 1 } else { 0 };
+                if quiet > 3 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("still busy");
+        }
+
+        fn segment(&mut self, image: &mm_volume::model::Volume, name: &str) {
+            let ctx = self.ctx.clone();
+            self.segmentation.call(|w| w.show_volume(image, "an image", None, &ctx));
+            self.settle();
+            for step in [format!("seg.add:{name}"), "seg.effect:threshold".into(), "seg.apply".into()] {
+                self.segmentation.call(|w| w.script_push(step));
+            }
+            self.settle();
+        }
+
+        /// The segments' names and sizes.
+        fn segments(&mut self) -> Vec<(String, u64)> {
+            let ctx = self.ctx.clone();
+            let Some(AgentReply::Now(Ok(s))) = self.segmentation.call(|w| w.agent_call("segmentation_state", &json!({}), &ctx)) else { return Vec::new() };
+            s["segmentation"]["segments"].as_array().into_iter().flatten().map(|s| (s["name"].as_str().unwrap().to_string(), s["voxels"].as_u64().unwrap_or(0))).collect()
+        }
+
+        fn ask(&mut self, step: String) {
+            self.segmentation.call(|w| w.script_push(step));
+            self.settle();
+        }
+
+        fn open(&mut self, path: &std::path::Path) {
+            let ctx = self.ctx.clone();
+            self.mesh.call(|w| w.open(vec![path.to_path_buf()], &ctx));
+            self.settle();
+        }
+
+        fn objects(&self) -> usize {
+            self.mesh.live().map_or(0, |w| w.object_count())
+        }
+    }
+
+    /// An image file: a bright ball.
+    fn image(dir: &std::path::Path) -> mm_volume::model::Volume {
+        std::fs::create_dir_all(dir).unwrap();
+        let g = mm_volume::geometry::Geometry::from_axes([24, 24, 24, 1], [1.0; 3], [glam::DVec3::X, glam::DVec3::Y, glam::DVec3::Z], glam::DVec3::ZERO);
+        let at = |n: usize| glam::DVec3::new((n % 24) as f64, (n / 24 % 24) as f64, (n / 576) as f64);
+        let values: Vec<f32> = (0..24 * 24 * 24).map(|n| if at(n).distance(glam::DVec3::splat(12.0)) < 6.0 { 300.0 } else { 10.0 }).collect();
+        let path = dir.join("ball.nii");
+        mm_volume::write::nifti(&path, mm_volume::write::Data::F32(&values), [24; 3], &g, "", mm_volume::write::Intent::None).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mm_volume::scan::Found::Volume(v) = mm_volume::scan::classify(&path, size) else { panic!("an image") };
+        *v
+    }
+
+    #[test]
+    fn a_project_saved_in_either_tab_holds_the_work_of_both() {
+        let dir = std::env::temp_dir().join(format!("polymix-both-{}", std::process::id()));
+        let img = image(&dir);
+        let mut a = Both::new();
+        a.segment(&img, "sinus");
+        let segments = a.segments();
+        assert!(segments.len() == 1 && segments[0].1 > 100, "{segments:?}");
+        // Segments alone, saved from Segmentation: no mesh is needed.
+        let alone = dir.join("alone.polymix");
+        a.ask(format!("seg.save_project:{}", alone.display()));
+        let p = crate::project::load(&alone).unwrap();
+        assert!(p.objects.is_empty() && p.segmentation.is_some());
+        // With objects in Mesh, from either tab.
+        a.mesh.call(|w| w.add_test_cube());
+        let (from_seg, from_mesh) = (dir.join("seg.polymix"), dir.join("mesh.polymix"));
+        a.ask(format!("seg.save_project:{}", from_seg.display()));
+        a.ask("seg.add:another".into());
+        let ctx = a.ctx.clone();
+        a.mesh.call(|w| w.save_project_for_test(from_mesh.clone(), &ctx)).unwrap().unwrap();
+        assert!(!a.mesh.live().unwrap().script_idle(), "a save under way is not idle");
+        a.settle();
+        for (path, n) in [(&from_seg, 1), (&from_mesh, 2)] {
+            let mut b = Both::new();
+            b.open(path);
+            assert_eq!((b.objects(), b.segments().len()), (1, n), "{}", path.display());
+            assert_eq!(b.segments()[0], segments[0]);
+            assert_eq!(b.shown, None, "Mesh has objects: it stays shown");
+        }
+        // Nothing but segments: Segmentation is shown.
+        let mut b = Both::new();
+        b.open(&alone);
+        assert_eq!((b.shown, b.segments()), (Some(Tab::Segmentation), segments.clone()));
+        // Saved, they are replaced by another project's without asking.
+        b.open(&from_mesh);
+        assert_eq!(b.segments().len(), 2);
+        // Segmentation stopped: a save has its work as last taken, not none.
+        b.ask(format!("seg.save_project:{}", dir.join("again.polymix").display()));
+        b.segmentation.call(|_| panic!("crash test"));
+        let after = dir.join("after.polymix");
+        b.mesh.call(|w| w.save_project_for_test(after.clone(), &ctx)).unwrap().unwrap();
+        b.settle();
+        assert!(crate::project::load(&after).unwrap().segmentation.is_some());
+        // Started again, it has that work back, and a save still holds it.
+        b.segmentation = Slot::Live(SegmentationWorkspace::new(&ctx, None));
+        b.settle();
+        assert_eq!(b.segments().len(), 2);
+        b.mesh.call(|w| w.save_project_for_test(after.clone(), &ctx)).unwrap().unwrap();
+        b.settle();
+        assert!(crate::project::load(&after).unwrap().segmentation.is_some());
+        // So it is when it stops before anything was saved.
+        let mut c = Both::new();
+        c.open(&from_mesh);
+        c.segmentation.call(|_| panic!("crash test"));
+        c.mesh.call(|w| w.save_project_for_test(after.clone(), &ctx)).unwrap().unwrap();
+        c.settle();
+        assert!(crate::project::load(&after).unwrap().segmentation.is_some());
+        // Nothing anywhere: nothing is written.
+        let mut none = Both::new();
+        let path = dir.join("none.polymix");
+        none.ask(format!("seg.save_project:{}", path.display()));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_does_not_get_the_segments_of_the_one_before_nor_lose_the_users() {
+        let dir = std::env::temp_dir().join(format!("polymix-both-ask-{}", std::process::id()));
+        let img = image(&dir);
+        let file = |n: &str| dir.join(format!("{n}.polymix"));
+        let save = |b: &mut Both, path: &std::path::Path| {
+            let ctx = b.ctx.clone();
+            let r = b.mesh.call(|w| w.save_project_for_test(path.to_path_buf(), &ctx)).unwrap();
+            b.settle();
+            r
+        };
+        let held = |path: &std::path::Path| {
+            let mut b = Both::new();
+            b.open(path);
+            b.segments().into_iter().map(|s| s.0).collect::<Vec<_>>()
+        };
+        let mut a = Both::new();
+        a.mesh.call(|w| w.add_test_cube());
+        save(&mut a, &file("meshes")).unwrap();
+        a.segment(&img, "theirs");
+        save(&mut a, &file("both")).unwrap();
+        // What is in the last project is closed with it.
+        a.open(&file("meshes"));
+        assert!(a.segments().is_empty() && a.shown.is_none());
+        save(&mut a, &file("meshes")).unwrap();
+        assert!(held(&file("meshes")).is_empty());
+        // The user's unsaved segments are asked about, in the tab they are in, whatever is
+        // opened and however often; until then the project cannot be saved.
+        for (project, before) in [("both", vec!["theirs"]), ("meshes", vec![])] {
+            for (answer, after) in [("mine", vec!["mine"]), ("project", before.clone())] {
+                let mut b = Both::new();
+                b.segment(&img, "mine");
+                b.open(&file(project));
+                b.open(&file(project));
+                assert_eq!((b.shown.take(), b.segments()[0].0.as_str()), (Some(Tab::Segmentation), "mine"));
+                assert!(save(&mut b, &file("asked")).is_err() && !file("asked").exists());
+                assert_eq!(b.shown, Some(Tab::Segmentation), "the question is shown again");
+                b.ask(format!("seg.answer:{answer}"));
+                save(&mut b, &file("answered")).unwrap();
+                assert_eq!(held(&file("answered")), after, "{project}, {answer}");
+            }
+        }
+        assert_eq!(held(&file("both")), ["theirs"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second save while the first is written waits for it: the later state is what stays.
+    #[test]
+    fn saves_close_together_end_in_order() {
+        let dir = std::env::temp_dir().join(format!("polymix-both-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("a.polymix"), dir.join("b.polymix"));
+        let mut a = Both::new();
+        let ctx = a.ctx.clone();
+        a.mesh.call(|w| w.save_project_for_test(other.clone(), &ctx)).unwrap().unwrap_err();
+        a.mesh.call(|w| w.add_test_cube());
+        a.mesh.call(|w| w.save_project_for_test(other.clone(), &ctx)).unwrap().unwrap();
+        a.settle();
+        a.mesh.call(|w| w.add_test_cube());
+        a.mesh.call(|w| w.save_project_for_test(path.clone(), &ctx)).unwrap().unwrap();
+        a.mesh.call(|w| w.add_test_cube());
+        a.mesh.call(|w| w.save_project_for_test(path.clone(), &ctx)).unwrap().unwrap();
+        assert!(a.mesh.live().unwrap().waiting_to_save());
+        // Another project opened meanwhile comes after the save.
+        a.open(&other);
+        assert_eq!((crate::project::load(&path).unwrap().objects.len(), a.objects()), (3, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_whose_segmentation_cannot_be_read_still_opens_and_is_not_saved_over() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("polymix-both-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.polymix");
+        let mut a = Both::new();
+        a.mesh.call(|w| w.add_test_cube());
+        let ctx = a.ctx.clone();
+        a.mesh.call(|w| w.save_project_for_test(good.clone(), &ctx)).unwrap().unwrap();
+        a.settle();
+        let bad = dir.join("bad.polymix");
+        std::fs::copy(&good, &bad).unwrap();
+        let mut zip = zip::ZipWriter::new_append(std::fs::OpenOptions::new().read(true).write(true).open(&bad).unwrap()).unwrap();
+        zip.start_file("segmentation/work.json", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"{\"version\": 99}").unwrap();
+        zip.finish().unwrap();
+        let mut b = Both::new();
+        b.open(&bad);
+        assert_eq!(b.objects(), 1);
+        assert!(!b.mesh.live().unwrap().has_project_file(), "Save asks for another file");
+        b.open(&good);
+        assert!(b.mesh.live().unwrap().has_project_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files and steps for the tests below. "theirs" is the segment of a project with one cube,
+    /// "mine" the user's, in no file.
+    struct Desk {
+        dir: PathBuf,
+        img: mm_volume::model::Volume,
+        both: PathBuf,
+        meshes: PathBuf,
+    }
+
+    impl Desk {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("polymix-desk-{name}-{}", std::process::id()));
+            let img = image(&dir);
+            let (both, meshes) = (dir.join("both.polymix"), dir.join("meshes.polymix"));
+            let mut a = Both::new();
+            a.mesh.call(|w| w.add_test_cube());
+            a.save_to(&meshes);
+            a.segment(&img, "theirs");
+            a.save_to(&both);
+            Self { dir, img, both, meshes }
+        }
+
+        /// The objects and segments in a file.
+        fn held(&self, path: &std::path::Path) -> (usize, Vec<String>) {
+            let mut b = Both::new();
+            b.open(path);
+            (b.objects(), b.names())
+        }
+    }
+
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Both {
+        fn save_to(&mut self, path: &std::path::Path) {
+            let ctx = self.ctx.clone();
+            self.mesh.call(|w| w.save_project_for_test(path.to_path_buf(), &ctx)).unwrap().unwrap();
+            self.settle();
+        }
+
+        fn save_again(&mut self) -> bool {
+            let ctx = self.ctx.clone();
+            let saved = self.mesh.call(|w| w.save_again_for_test(&ctx)).unwrap();
+            self.settle();
+            saved
+        }
+
+        fn names(&mut self) -> Vec<String> {
+            self.segments().into_iter().map(|s| s.0).collect()
+        }
+
+        fn asks(&self) -> bool {
+            self.segmentation.live().unwrap().asking()
+        }
+
+        fn stop_segmentation(&mut self) {
+            self.segmentation.call(|_| panic!("crash test"));
+            self.settle();
+        }
+
+        fn restart_segmentation(&mut self) {
+            self.segmentation = Slot::Live(SegmentationWorkspace::new(&self.ctx, None));
+            self.settle();
+        }
+    }
+
+    #[test]
+    fn segmentation_stopping_at_a_projects_question_costs_neither_the_project_nor_the_user() {
+        let d = Desk::new("question");
+        for (project, theirs) in [(&d.both, vec!["theirs"]), (&d.meshes, vec![])] {
+            // Before it was answered.
+            let mut b = Both::new();
+            b.segment(&d.img, "mine");
+            b.open(project);
+            assert!(b.asks());
+            b.stop_segmentation();
+            assert!(b.save_again());
+            assert_eq!(d.held(project), (1, theirs.iter().map(|s| s.to_string()).collect()));
+            // Started again: the user's work, and the question.
+            b.restart_segmentation();
+            assert_eq!((b.names(), b.asks()), (vec!["mine".to_string()], true));
+            b.ask("seg.answer:project".into());
+            assert_eq!(b.names(), theirs);
+            // After it was.
+            b.stop_segmentation();
+            assert!(b.save_again());
+            assert_eq!(d.held(project).1, theirs);
+        }
+        // Opened while it has stopped, a project comes after the user's work too.
+        for project in [&d.both, &d.meshes] {
+            let mut b = Both::new();
+            b.segment(&d.img, "mine");
+            b.save_to(&d.dir.join("first.polymix"));
+            b.ask("seg.add:mine too".into());
+            let ctx = b.ctx.clone();
+            // (An autosave takes the work.)
+            b.mesh.call(|w| w.autosave_for_test(d.dir.join("auto.polymix"), 1));
+            for _ in 0..3 {
+                let _ = ctx.run_ui(Default::default(), |_| {});
+                b.settle();
+            }
+            b.stop_segmentation();
+            b.open(project);
+            b.restart_segmentation();
+            assert_eq!((b.names(), b.asks()), (vec!["mine".to_string(), "mine too".into()], true));
+        }
+    }
+
+    #[test]
+    fn undoing_the_opening_of_a_project_lets_go_of_its_file() {
+        let d = Desk::new("undo");
+        let mut b = Both::new();
+        b.mesh.call(|w| w.add_test_cube());
+        b.mesh.call(|w| w.add_test_cube());
+        b.save_to(&d.dir.join("two.polymix"));
+        b.open(&d.both);
+        let ctx = b.ctx.clone();
+        b.mesh.call(|w| w.undo_for_test(&ctx));
+        assert_eq!(b.objects(), 2);
+        assert!(!b.save_again(), "Save asks for a file");
+        assert_eq!(d.held(&d.both), (1, vec!["theirs".into()]));
+    }
+
+    #[test]
+    fn work_recovered_with_the_mesh_tab_does_not_replace_what_is_open_unasked() {
+        let d = Desk::new("recovered");
+        for (auto, asks) in [(&d.meshes, false), (&d.both, true)] {
+            let mut b = Both::new();
+            b.segment(&d.img, "mine");
+            b.ask(format!("seg.save:{}", d.dir.join("mine.seg.nrrd").display()));
+            b.mesh.call(|_| panic!("crash test"));
+            let (mut mesh, _, _) = crate::app::test_workspace();
+            mesh.autosave_for_test(auto.clone(), 0);
+            b.mesh = Slot::Live(mesh);
+            b.settle();
+            b.open(auto);
+            assert_eq!((b.objects(), b.names(), b.asks()), (1, vec!["mine".to_string()], asks));
+        }
+    }
+
+    #[test]
+    fn work_just_saved_is_not_asked_about() {
+        let d = Desk::new("saved");
+        let mut b = Both::new();
+        let ctx = b.ctx.clone();
+        b.segment(&d.img, "mine");
+        // A project opened while the save is still being written.
+        b.mesh.call(|w| w.save_project_for_test(d.dir.join("s.polymix"), &ctx)).unwrap().unwrap();
+        b.open(&d.both);
+        assert_eq!((b.asks(), b.names()), (false, vec!["theirs".to_string()]));
+        assert_eq!(d.held(&d.dir.join("s.polymix")).1, ["mine"]);
     }
 }

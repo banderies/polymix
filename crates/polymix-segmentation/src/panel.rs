@@ -864,6 +864,19 @@ impl SegmentationWorkspace {
         let save = ui.add_enabled(idle && has_segments, egui::Button::new("Save segmentation…")).on_hover_text("3D Slicer .seg.nrrd (names and colours) or a NIfTI label map").clicked();
         let load = ui.add_enabled(idle, egui::Button::new("Load segmentation…")).on_hover_text("Add the segments of a 3D Slicer .seg.nrrd or a NIfTI label map (read onto this volume's grid)").clicked();
         ui.weak("Meshes come in from the Mesh tab: right-click an object → Send to Segmentation.");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let about = "One .polymix file with the segments of this tab (both scans') and the objects of Mesh and Assembly. The images stay where they are and are read again when it is opened";
+            if ui.button("Save project   ⌘S").on_hover_text(about).clicked() {
+                self.project_request = Some(crate::ProjectRequest::Save);
+            }
+            if ui.button("Save as…").on_hover_text("⇧⌘S").clicked() {
+                self.project_request = Some(crate::ProjectRequest::SaveAs);
+            }
+            if ui.button("Open…").on_hover_text("Open project (⌘O)").clicked() {
+                self.project_request = Some(crate::ProjectRequest::Open);
+            }
+        });
         if make {
             self.make_mesh(&ctx);
         }

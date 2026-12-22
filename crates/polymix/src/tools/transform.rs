@@ -1158,6 +1158,25 @@ impl Tool for TransformTool {
         self.cache.moves.clear(now);
     }
 
+    fn can_move_by(&self) -> bool {
+        self.object.is_some() && self.region.is_none()
+    }
+
+    fn moved_by(&self) -> DMat4 {
+        self.matrix() * self.baked
+    }
+
+    fn move_by(&mut self, turn: DQuat, by: DVec3) {
+        // An uneven scale along the world's axes comes after the turn: made part of the start,
+        // so what follows turns it too.
+        if self.space == Space::World && self.scale != DVec3::splat(self.scale.x) {
+            self.bake();
+        }
+        self.translate = turn * (self.pivot + self.translate) + by - self.pivot;
+        self.rotation = (turn * self.rotation).normalize();
+        self.dirty = true;
+    }
+
     fn preview_transform(&self) -> Option<DMat4> {
         // The whole object, rebuilt for the current values, straight from the object's mesh.
         let current = self.region.is_none()

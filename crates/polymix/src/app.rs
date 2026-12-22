@@ -2,7 +2,12 @@
 
 mod agent;
 mod command;
+#[cfg(test)]
+pub(crate) use command::tests::workspace as test_workspace;
+mod hand_move;
+mod segmentation_work;
 pub(crate) mod slices;
+mod transforms_panel;
 
 pub use command::{MeshCommand, Shape, STANDARD_VIEWS};
 
@@ -179,6 +184,8 @@ struct Autosave {
     file: PathBuf,
     marker: PathBuf,
     saved_generation: u64,
+    /// The state of Segmentation's work saved last.
+    saved_segmentation: Option<u64>,
     last_time: f64,
     job: Option<Job<()>>,
 }
@@ -591,8 +598,10 @@ const DEFAULT_CREASE_DEG: f32 = 40.0;
 /// How often a view showing work in progress (a tool computing, files loading) is redrawn:
 /// about 15 times a second, like the throttled spinner.
 const BUSY_REPAINT: std::time::Duration = std::time::Duration::from_millis(66);
+/// The undo step of opening a project.
+const OPEN_STEP: &str = "Open project";
 /// Keys of the Mesh workspace's file panels (see [`file_dialog`]); their answers are taken in
-/// [`MeshWorkspace::file_dialog_answers`].
+/// [`MeshWorkspace::project_dialog_answers`] and [`MeshWorkspace::file_dialog_answers`].
 const OPEN_PROJECT: &str = "mesh.open_project";
 const SAVE_PROJECT: &str = "mesh.save_project";
 const IMPORT: &str = "mesh.import";
@@ -647,6 +656,7 @@ fn button_action_label(a: &spacemouse::ButtonAction) -> String {
         A::Tool(name) => command::TOOLS.iter().find(|t| t.name == name).map_or(format!("Tool {name}"), |t| t.title.to_string()),
         A::Hold(k) => format!("Hold {}", k.label()),
         A::Key { key, modifiers } => format!("Key {}", spacemouse::key_label(*key, *modifiers)),
+        A::MoveObject => "Hold to move the object".into(),
         A::Nothing => "Nothing".into(),
     }
 }
@@ -680,7 +690,7 @@ fn button_action_menu(ui: &mut egui::Ui, button: u32, action: &mut spacemouse::B
         }
         ui.separator();
         ui.weak("Edit");
-        for a in [A::Undo, A::Redo, A::Accept, A::Cancel] {
+        for a in [A::MoveObject, A::Undo, A::Redo, A::Accept, A::Cancel] {
             choice(ui, a);
         }
         ui.separator();
@@ -705,6 +715,7 @@ pub(crate) fn make_tool(name: &str, cx: &mut ToolCx) -> Option<Box<dyn Tool>> {
         "warp" => Box::new(tools::warp::WarpTool::new(cx)),
         "align" => Box::new(tools::align::AlignTool::new(cx)),
         "pointpairs" => Box::new(tools::point_pairs::PointPairsTool::new(cx)),
+        "registercenterlines" => Box::new(tools::register_centerlines::RegisterCenterlinesTool::new(cx)),
         "attracttotarget" => Box::new(tools::ops::AttractToTargetTool::new(cx)),
         "aligntotarget" => Box::new(tools::ops::AlignToTargetTool::new(cx)),
         "fitprimitive" => Box::new(tools::ops::FitPrimitiveTool::new(cx)),
@@ -882,10 +893,14 @@ pub struct MeshWorkspace {
     /// Scripts normally skip the import prompts; `prompts:on` shows them (for screenshots).
     script_prompts: bool,
     export_job: Option<Job<String>>,
+    /// A project being saved: one at a time, so that an older one cannot end last.
+    save_job: Option<Job<String>>,
     /// Project being opened (with its objects' textures), and the file the scene was last
     /// saved to / opened from.
     project_job: Option<(PathBuf, Job<OpenedProject>)>,
     project_path: Option<PathBuf>,
+    /// The Segmentation tab's work, saved in the same projects.
+    segmentation: segmentation_work::SegmentationWork,
     autosave: Option<Autosave>,
     /// An autosave left by a session that did not exit cleanly.
     recovery: Option<PathBuf>,
@@ -919,6 +934,18 @@ pub struct MeshWorkspace {
     space_buttons: Vec<(u32, spacemouse::ButtonAction)>,
     /// The next button pressed is added to `space_buttons` (Preferences → 3D mouse).
     space_capture: bool,
+    /// The object moved with the 3D mouse while its key is held (see [`hand_move`]), and how.
+    hand: Option<hand_move::HandMove>,
+    hand_cfg: hand_move::HandSettings,
+    /// The settings wait for the key to hold.
+    hand_key_capture: bool,
+    /// A script holds the key.
+    script_hold: bool,
+    /// The object was just let go: the cap moves the view again once it has come to rest.
+    space_wait_rest: bool,
+    /// Record the transforms made to the Mesh tab's objects, and show the Transforms browser.
+    tracking: bool,
+    transforms_folded: bool,
     /// The last 3D mouse button pressed, for the settings.
     space_last_button: Option<u32>,
     /// The button whose key the settings wait for (the next key typed).
@@ -1034,8 +1061,10 @@ impl MeshWorkspace {
             pending_import: None,
             import_job: None,
             export_job: None,
+            save_job: None,
             project_job: None,
             project_path: None,
+            segmentation: Default::default(),
             autosave: None,
             recovery: None,
             nav_drag: None,
@@ -1054,6 +1083,13 @@ impl MeshWorkspace {
             space: SpaceMouse::start(ctx),
             space_cfg: spacemouse::Settings::default(),
             space_buttons: spacemouse::default_buttons(),
+            hand: None,
+            hand_cfg: Default::default(),
+            hand_key_capture: false,
+            script_hold: false,
+            space_wait_rest: false,
+            tracking: false,
+            transforms_folded: false,
             space_capture: false,
             space_last_button: None,
             space_key_capture: None,
@@ -1143,6 +1179,11 @@ impl MeshWorkspace {
                 app.space_buttons = spacemouse::buttons_from_pref(&v);
             }
             app.sync_held_keys();
+            if let Some(cfg) = st.get_string("move_object").and_then(|v| hand_move::HandSettings::from_pref(&v)) {
+                app.hand_cfg = cfg;
+            }
+            app.tracking = flag("track_transforms", false);
+            app.transforms_folded = flag("transforms_folded", false);
             app.view.crease_deg = st.get_string("crease_deg").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CREASE_DEG);
             app.show_objects = flag("show_objects", true);
             app.objects_folded = flag("objects_folded", false);
@@ -1183,7 +1224,7 @@ impl MeshWorkspace {
                     app.recovery = Some(file.clone());
                 }
                 let _ = std::fs::write(&marker, std::process::id().to_string());
-                app.autosave = Some(Autosave { file, marker, saved_generation: 0, last_time: 0.0, job: None });
+                app.autosave = Some(Autosave { file, marker, saved_generation: 0, saved_segmentation: None, last_time: 0.0, job: None });
             }
         }
         app
@@ -1244,10 +1285,17 @@ impl MeshWorkspace {
         if ctx.input(|i| i.pointer.any_down()) {
             return;
         }
-        let generation = self.edits();
-        let project = self.autosave_project();
+        // Segmentation's work as it is now comes in the next frame.
+        let Some(work) = self.segmentation.to_autosave() else {
+            self.segmentation.wait_to_autosave();
+            ctx.request_repaint();
+            return;
+        };
+        let (generation, segmentation) = (self.edits(), work.as_ref().map(|w| w.version));
+        let project = self.autosave_project(work);
         let Some(auto) = &mut self.autosave else { return };
         auto.saved_generation = generation;
+        auto.saved_segmentation = segmentation;
         auto.last_time = now;
         let file = auto.file.clone();
         auto.job = Some(Job::spawn("Autosave", ctx.clone(), move |_| crate::project::save_shared(&file, &project, crate::project::Compression::Fast)));
@@ -1258,8 +1306,8 @@ impl MeshWorkspace {
     fn autosave_wait(&self, now: f64) -> Option<f64> {
         let auto = self.autosave.as_ref()?;
         let minutes = self.prefs.autosave_minutes;
-        let ((mesh, _), (asm, _)) = self.desks();
-        if auto.job.is_some() || self.recovery.is_some() || minutes == 0 || self.edits() == auto.saved_generation || (mesh.is_empty() && asm.is_empty()) {
+        let changed = self.edits() != auto.saved_generation || self.segmentation.state() != auto.saved_segmentation;
+        if auto.job.is_some() || self.recovery.is_some() || minutes == 0 || !changed || (self.is_empty() && !self.segmentation.any()) {
             return None;
         }
         let (elapsed, period) = (now - auto.last_time, minutes as f64 * 60.0);
@@ -1341,12 +1389,12 @@ impl MeshWorkspace {
     }
 
     /// The scene as an autosave project. It shares the scene's meshes and UVs: nothing is
-    /// copied here, on the UI thread.
-    fn autosave_project(&self) -> crate::project::SaveProject {
+    /// copied here, on the UI thread. `segmentation`: the Segmentation tab's work.
+    fn autosave_project(&self, segmentation: Option<polymix_segmentation::SavedWork>) -> crate::project::SaveProject {
         let ((mesh, _), _) = self.desks();
         let objects = mesh.objects.iter().map(|o| save_object(o, o.group_names.iter().map(|(g, n)| (*g, n.clone())).collect())).collect();
         let view = if self.assembly_mode { &self.other.camera } else { &self.camera }.view_state();
-        crate::project::SaveProject { objects, active: None, target: None, view: Some(view), assembly_tab: self.save_assembly(false), scans: crate::scan_place::to_text(mesh.objects.iter()) }
+        crate::project::SaveProject { objects, active: None, target: None, view: Some(view), assembly_tab: self.save_assembly(false), scans: crate::scan_place::to_text(mesh.objects.iter()), transforms: crate::transforms::to_text(mesh), segmentation }
     }
 
     /// The Assembly tab's scene for a project (`None` without parts), sharing its meshes.
@@ -1416,8 +1464,6 @@ impl MeshWorkspace {
             Some(true) => {
                 self.recovery = None;
                 self.open_project(path, ctx);
-                // Recovered work is unsaved: Save asks for a file.
-                self.project_path = None;
             }
             Some(false) => {
                 self.recovery = None;
@@ -1480,6 +1526,10 @@ impl MeshWorkspace {
     /// Scan 2's placement sent to the Segmentation workspace (Send placement to
     /// Segmentation), taken by the shell.
     pub fn take_placement_for_segmentation(&mut self) -> Option<([String; 2], glam::DMat4)> {
+        // Asked for by a tool as it was accepted (Register Centerlines).
+        if let Some(p) = self.scene.send_placement.take() {
+            self.to_segmentation_placement = Some(p);
+        }
         self.to_segmentation_placement.take()
     }
 
@@ -1551,23 +1601,33 @@ impl MeshWorkspace {
                 }
             }
         }
-        if let Some((path, job)) = &self.project_job {
+        if let Some(job) = &self.save_job {
+            if let Some(res) = job.poll() {
+                self.save_job = None;
+                match res {
+                    Ok(msg) => self.project_note(msg, false),
+                    Err(e) => self.project_note(format!("Save failed: {e:#}"), true),
+                }
+            }
+        }
+        // (A save under way or still waiting is of what is open now: it goes first.)
+        if let Some((path, job)) = self.project_job.as_ref().filter(|_| !self.segmentation.waiting() && self.save_job.is_none()) {
             if let Some(res) = job.poll() {
                 let path = path.clone();
                 self.project_job = None;
                 match res {
                     Ok(p) => self.apply_project(p, path),
-                    Err(e) => self.status = format!("Open failed: {e:#}"),
+                    Err(e) => self.project_note(format!("Open failed: {e:#}"), true),
                 }
             }
         }
         if let Some(job) = &self.export_job {
             if let Some(res) = job.poll() {
                 self.export_job = None;
-                self.status = match res {
-                    Ok(msg) => msg,
-                    Err(e) => format!("Export failed: {e:#}"),
-                };
+                match res {
+                    Ok(msg) => self.status = msg,
+                    Err(e) => self.status = format!("Export failed: {e:#}"),
+                }
             }
         }
         if let Some((changes, job)) = &self.library_job {
@@ -1754,16 +1814,20 @@ impl MeshWorkspace {
     }
 
     fn apply_project(&mut self, (p, textures): OpenedProject, path: PathBuf) {
-        let crate::project::Project { objects, active, target, view, assembly, assembly_tab, scans } = p;
+        let recovered = self.autosave.as_ref().is_some_and(|a| a.file == path);
+        let crate::project::Project { objects, active, target, view, assembly, assembly_tab, scans, transforms, segmentation, segmentation_error } = p;
         let (n, mut textures) = (objects.len(), textures.into_iter());
         let mesh_textures: Vec<_> = textures.by_ref().take(n).collect();
         // The Mesh tab's objects.
         let ids = self.with_desk(false, |ws| {
-            ws.history.push("Open project", &ws.scene);
+            ws.history.push(OPEN_STEP, &ws.scene);
             ws.scene = Scene::default();
             let ids = add_project_objects(&mut ws.scene, objects, mesh_textures);
             if let Some(t) = &scans {
                 crate::scan_place::apply_text(&mut ws.scene, &ids, t);
+            }
+            if let Some(t) = &transforms {
+                crate::transforms::apply_text(&mut ws.scene, &ids, t);
             }
             ws.scene.active = active.and_then(|i| ids.get(i).copied()).or(ids.last().copied());
             ws.scene.target = target.and_then(|i| ids.get(i).copied());
@@ -1776,7 +1840,7 @@ impl MeshWorkspace {
         // The Assembly tab's parts.
         let mesh_view = view;
         self.with_desk(true, |ws| {
-            ws.history.push("Open project", &ws.scene);
+            ws.history.push(OPEN_STEP, &ws.scene);
             ws.scene = Scene::default();
             debug_assert!(ws.assembly_mode);
             let (mesh, asm) = (&mut ws.other.scene, &mut ws.scene);
@@ -1818,25 +1882,47 @@ impl MeshWorkspace {
         });
         let ((_, mh), (_, ah)) = self.desks();
         self.links_synced = (mh.generation(), ah.generation());
-        self.status = format!("Opened {}", path.display());
-        self.project_path = Some(path);
+        // Moves are told from where the objects are now.
+        let tracking = self.tracking;
+        crate::transforms::track(self.scenes_mut().0, tracking, "");
+        let note = format!("Opened {}", path.display());
+        // (What this workspace had at hand when it stopped may lack what is open in
+        // Segmentation, which did not: that is not closed for it.)
+        if segmentation.is_some() || !recovered {
+            self.segmentation.open(segmentation.map(|mut w| {
+                w.unsaved = recovered;
+                w
+            }));
+        }
+        // Recovered work is unsaved: Save asks for a file. So it does when part of the project
+        // could not be read, which saving over it would lose.
+        self.project_path = (!recovered && segmentation_error.is_none()).then_some(path);
+        match segmentation_error {
+            None => self.project_note(note, false),
+            Some(e) => self.project_note(format!("{note}, but not its segmentation ({e}). Save asks for a new file, so that it is not lost"), true),
+        }
     }
 
     fn open_project_dialog(&mut self, ctx: &egui::Context) {
         file_dialog::pick_file(ctx, OPEN_PROJECT, file_dialog::FileDialog::new().add_filter("Polymix project", &[crate::project::EXTENSION]));
     }
 
-    /// What the file panels (Open project, Save project as, Import, Import reference, Import
-    /// parts folder, Export, Texture) chose, once they close.
-    fn file_dialog_answers(&mut self, ctx: &egui::Context) {
+    /// What the project file panels chose, once they close (whichever tab is shown: they can be
+    /// opened from Segmentation too).
+    fn project_dialog_answers(&mut self, ctx: &egui::Context) {
         if let Some(path) = file_dialog::take(ctx, OPEN_PROJECT) {
             self.open_project(path, ctx);
         }
         if let Some(path) = file_dialog::take(ctx, SAVE_PROJECT) {
             if let Err(e) = self.save_project_to(path, ctx) {
-                self.status = e;
+                self.project_note(e, true);
             }
         }
+    }
+
+    /// What the other file panels (Import, Import reference, Import parts folder, Export,
+    /// Texture) chose, once they close.
+    fn file_dialog_answers(&mut self, ctx: &egui::Context) {
         if let Some(files) = file_dialog::take_all(ctx, IMPORT) {
             self.start_import(files, ctx);
         }
@@ -1867,12 +1953,11 @@ impl MeshWorkspace {
         }
     }
 
-    /// Save the scene as a project (asking for a file when there is none yet or `save_as`; the
-    /// file comes back in [`Self::file_dialog_answers`]).
+    /// Save the scene and Segmentation's work as a project (asking for a file when there is
+    /// none yet or `save_as`; the file comes back in [`Self::project_dialog_answers`]).
     fn save_project(&mut self, ctx: &egui::Context, save_as: bool) {
-        let ((mesh, _), (asm, _)) = self.desks();
-        if mesh.is_empty() && asm.is_empty() {
-            self.status = "Nothing to save.".into();
+        if self.is_empty() && !self.segmentation.any() {
+            self.project_note("Nothing to save.".into(), true);
             return;
         }
         let path = match (&self.project_path, save_as) {
@@ -1888,16 +1973,26 @@ impl MeshWorkspace {
             }
         };
         if let Err(e) = self.save_project_to(path, ctx) {
-            self.status = e;
+            self.project_note(e, true);
         }
     }
 
-    /// Save the scene as a project at `path` (in the background).
+    /// Save the scene and Segmentation's work as a project at `path` (in the background).
     fn save_project_to(&mut self, path: PathBuf, ctx: &egui::Context) -> Result<String, String> {
-        let ((mesh, _), (asm, _)) = self.desks();
-        if mesh.is_empty() && asm.is_empty() {
+        if self.is_empty() && !self.segmentation.any() {
             return Err("Nothing to save.".into());
         }
+        if let Some(why) = self.segmentation.hold_save() {
+            return Err(why);
+        }
+        let msg = format!("Saving the project to {}", path.display());
+        let Some(segmentation) = self.segmentation.current().filter(|_| self.save_job.is_none()) else {
+            // Segmentation's work as it is now comes in the next frame. (Or another save is
+            // under way.)
+            self.segmentation.wait_to_save(path);
+            ctx.request_repaint();
+            return Ok(msg);
+        };
         // The parts as they are after every edit made in Mesh.
         self.sync_links(true, None);
         let ((mesh, _), _) = self.desks();
@@ -1913,11 +2008,12 @@ impl MeshWorkspace {
             })
             .collect();
         let view = if self.assembly_mode { &self.other.camera } else { &self.camera }.view_state();
-        let project = crate::project::SaveProject { objects, active: index(mesh.active), target: index(mesh.target), view: Some(view), assembly_tab: self.save_assembly(true), scans: crate::scan_place::to_text(mesh.objects.iter()) };
+        let project = crate::project::SaveProject { objects, active: index(mesh.active), target: index(mesh.target), view: Some(view), assembly_tab: self.save_assembly(true), scans: crate::scan_place::to_text(mesh.objects.iter()), transforms: crate::transforms::to_text(mesh), segmentation };
         self.project_path = Some(path.clone());
-        let msg = format!("Saving the project to {}", path.display());
-        self.export_job = Some(Job::spawn("Saving", ctx.clone(), move |_| {
+        let done = self.segmentation.saving(project.segmentation.as_ref());
+        self.save_job = Some(Job::spawn("Saving", ctx.clone(), move |_| {
             crate::project::save_shared(&path, &project, crate::project::Compression::Default)?;
+            done.store(true, std::sync::atomic::Ordering::Release);
             Ok(format!("Saved {}", path.display()))
         }));
         Ok(msg)
@@ -2071,6 +2167,8 @@ impl MeshWorkspace {
     /// *accepts* it; only Cancel / Esc discards. A tool that is still computing finishes
     /// first and the switch happens when its result has been accepted.
     fn switch_to(&mut self, to: SwitchTo, ctx: &egui::Context, vp: Viewport) {
+        // A tool starts from the object as it was moved.
+        self.let_go();
         // Assemble already open: go back to it, closing what is over it (the joint-surface
         // Select) without accepting anything. Reopening it would accept it, which connects
         // what is picked.
@@ -2190,7 +2288,7 @@ impl MeshWorkspace {
             let mut t = self.tools.pop().unwrap();
             let mut cx = self.tool_cx(ctx, vp);
             // `accept` may start computing an out-of-date result; wait for it in that case.
-            if t.busy().is_some() || (!t.accept(&mut cx) && t.busy().is_some()) {
+            if t.busy().is_some() || (!t.leave(&mut cx) && t.busy().is_some()) {
                 self.tools.push(t);
                 return false;
             }
@@ -2202,6 +2300,7 @@ impl MeshWorkspace {
     /// Accept the open tools before a command that changes the scene (menu actions). False
     /// (with a status message) while a tool is still computing.
     fn accept_tools_for_command(&mut self, ctx: &egui::Context, vp: Viewport) -> bool {
+        self.let_go();
         if self.accept_tools(0, ctx, vp) {
             return true;
         }
@@ -2239,9 +2338,11 @@ impl MeshWorkspace {
         if self.tool_busy() {
             return;
         }
+        self.let_go();
         if let Some(l) = self.history.undo(&mut self.scene) {
             self.scene.after_restore();
             self.status = format!("Undo: {l}");
+            self.crossed_opening(&l);
             self.scene_changed(ctx, self.vp_prev(ctx));
         }
     }
@@ -2249,10 +2350,20 @@ impl MeshWorkspace {
         if self.tool_busy() {
             return;
         }
+        self.let_go();
         if let Some(l) = self.history.redo(&mut self.scene) {
             self.scene.after_restore();
             self.status = format!("Redo: {l}");
+            self.crossed_opening(&l);
             self.scene_changed(ctx, self.vp_prev(ctx));
+        }
+    }
+
+    /// Step `label` was undone or redone. Past the opening of a project the objects are another
+    /// project's than the file (and Segmentation's work) that is open: Save asks for a file.
+    fn crossed_opening(&mut self, label: &str) {
+        if label == OPEN_STEP && self.project_path.take().is_some() {
+            self.status += ". The objects are no longer the open project's: Save asks for a file";
         }
     }
 
@@ -2270,14 +2381,17 @@ impl MeshWorkspace {
             ui.menu_button("File", |ui| {
                 if ui.button("Open project…").clicked() {
                     ui.close();
+                    self.project_asked_here();
                     self.open_project_dialog(&ctx);
                 }
-                if ui.button("Save project   ⌘S").clicked() {
+                if ui.button("Save project   ⌘S").on_hover_text("The Mesh, Assembly and Segmentation tabs' work, in one file").clicked() {
                     ui.close();
+                    self.project_asked_here();
                     self.save_project(&ctx, false);
                 }
                 if ui.button("Save project as…   ⇧⌘S").clicked() {
                     ui.close();
+                    self.project_asked_here();
                     self.save_project(&ctx, true);
                 }
                 ui.separator();
@@ -2419,6 +2533,11 @@ impl MeshWorkspace {
                 ui.checkbox(&mut self.camera.free_orbit, "Free rotation")
                     .on_hover_text("On: tumble freely in every direction (trackball). Off: turntable that keeps the up axis vertical.");
                 ui.checkbox(&mut self.show_objects, "Object browser");
+                let mut track = self.tracking;
+                if ui.add_enabled(!self.assembly_mode, egui::Checkbox::new(&mut track, "Track transforms")).on_hover_text("Record every move, turn and scale made to the objects from now on, in a Transforms browser under the object browser: copy one, use it on another object, or put an object back before it").changed() {
+                    ui.close();
+                    self.run(MeshCommand::TrackTransforms(track), &ctx, vp);
+                }
                 ui.checkbox(&mut self.view.show_stats, "Statistics");
                 let image = self.slices.source.as_ref().map(|s| s.name.clone());
                 let mut show = self.slices.show;
@@ -2523,6 +2642,8 @@ impl MeshWorkspace {
     /// an Assembly tab that has no tool open.
     pub fn set_assembly_mode(&mut self, on: bool, ctx: &egui::Context) {
         if on != self.assembly_mode {
+            // An object held with the 3D mouse stays where it is.
+            self.let_go();
             self.swap_desks();
             // A drag, glide or 3D-mouse move of the view going on was the other tab's.
             self.nav_drag = None;
@@ -2612,10 +2733,12 @@ impl MeshWorkspace {
         if !force && (generations == self.links_synced || ctx.is_some_and(|c| c.input(|i| i.pointer.any_down()))) {
             return;
         }
+        let (tracking, how) = (self.tracking, mh.undo_label().unwrap_or("Moved").to_string());
         self.links_synced = generations;
         let (mesh, asm) = self.scenes_mut();
         // Moves made to meshes from two scans (their placement can go back to Segmentation).
         crate::scan_place::track(mesh);
+        crate::transforms::track(mesh, tracking, &how);
         let edited = crate::link::sync(mesh, asm);
         if !edited.is_empty() {
             log::info!("{} Assembly part(s) took edits made in the Mesh tab", edited.len());
@@ -2896,6 +3019,9 @@ impl MeshWorkspace {
                     if ui.button("Point Pairs").on_hover_text("Move and turn the object so points clicked on it land on the same places Shift+clicked on another object (three pairs or more)").clicked() {
                         open = Some("pointpairs");
                     }
+                    if ui.button("Register Centerlines").on_hover_text("Place this vessel model on another of the same vessels by their centerlines alone, wherever and whichever way round it lies: for scans too unlike to register otherwise").clicked() {
+                        open = Some("registercenterlines");
+                    }
                     if ui.button("Align To Target").on_hover_text("Register the object to the target surface (iterative closest point)").clicked() {
                         open = Some("aligntotarget");
                     }
@@ -3009,6 +3135,9 @@ impl MeshWorkspace {
                     }
                     if ui.button("Centerline").on_hover_text("Vessel centerline tree with branch lengths and diameters; export CSV/VTK").clicked() {
                         open = Some("centerline");
+                    }
+                    if ui.button("Register Centerlines").on_hover_text("Place this vessel model on another of the same vessels by their centerlines alone (an MRI's venous sinuses and a cone-beam CT's), then send the placement to Segmentation").clicked() {
+                        open = Some("registercenterlines");
                     }
                     if ui.button("Virtual stent").on_hover_text("Place a bare or covered stent between two cross-sections and reshape the vessel around it").clicked() {
                         open = Some("stent");
@@ -3856,7 +3985,7 @@ impl MeshWorkspace {
                     ("Enter or A / Esc", "Accept / Cancel tool"),
                     ("Cmd+Z / Shift+Cmd+Z (Cmd+Y) / Alt+← Alt+→", "Undo / Redo"),
                     ("Cmd+Shift+O", "Object browser"),
-                ].map(|(k, v)| (k.to_string(), v))) {
+                ].map(|(k, v)| (k.to_string(), v))).chain(self.hand_cfg.key.map(|k| (format!("Hold {} + 3D mouse", k.symbol_or_name()), "Move the active object, not the view"))) {
                     ui.label(RichText::new(k).monospace());
                     ui.label(v);
                     ui.end_row();
@@ -4090,10 +4219,19 @@ impl MeshWorkspace {
     fn space_mouse(&mut self, ctx: &egui::Context, vp: Viewport) {
         let (motion, pressed) = self.space.poll();
         if !self.space_cfg.enabled {
+            self.let_go();
             return;
         }
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f64;
-        if self.space_motion(motion, dt, vp) {
+        // While its key is held the cap moves the object; then the view, from rest.
+        let moved = if self.holding_object(ctx) {
+            self.hand_motion(motion, dt, vp)
+        } else {
+            self.let_go();
+            self.space_wait_rest &= !motion.is_zero();
+            !self.space_wait_rest && self.space_motion(motion, dt, vp)
+        };
+        if moved {
             // Keep animating while the cap is deflected.
             ctx.request_repaint();
         }
@@ -4101,6 +4239,7 @@ impl MeshWorkspace {
         if !(self.show_prefs && self.prefs_tab == PREFS_TAB_3D_MOUSE) {
             self.space_capture = false;
             self.space_key_capture = None;
+            self.hand_key_capture = false;
         }
         for b in pressed {
             self.space_button(b, ctx, vp);
@@ -4152,7 +4291,7 @@ impl MeshWorkspace {
     /// What a 3D mouse move starting now turns about (see [`spacemouse::Centre`]).
     fn space_move_centre(&mut self, vp: Viewport) -> DVec3 {
         let in_view = match self.space_cfg.centre {
-            spacemouse::Centre::View => self.centre_in_view(vp),
+            spacemouse::Centre::View => self.centre_in_view(vp, None),
             spacemouse::Centre::Object => None,
         };
         in_view.or_else(|| self.center_of_mass()).unwrap_or(self.camera.target)
@@ -4163,14 +4302,20 @@ impl MeshWorkspace {
     /// the view, half the field of view across, the one nearest the camera, so a near part a
     /// little off the middle wins over what lies far behind the middle; with none in the
     /// circle, the vertex seen nearest the middle.
-    fn centre_in_view(&mut self, vp: Viewport) -> Option<DVec3> {
+    ///
+    /// With `of`: of that object alone, placed by the matrix.
+    fn centre_in_view(&mut self, vp: Viewport, of: Option<(ObjectId, glam::DMat4)>) -> Option<DVec3> {
         use rayon::prelude::*;
         let aspect = vp.aspect();
-        let b = self.scene.bounds();
+        let b = match of {
+            Some((id, _)) => self.scene.get(id)?.bounds(),
+            None => self.scene.bounds(),
+        };
         if b.is_empty() {
             return None;
         }
-        let corner = |k: usize| DVec3::new([b.min.x, b.max.x][k & 1], [b.min.y, b.max.y][(k >> 1) & 1], [b.min.z, b.max.z][k >> 2]);
+        let place = |p: DVec3| of.map_or(p, |(_, m)| m.transform_point3(p));
+        let corner = |k: usize| place(DVec3::new([b.min.x, b.max.x][k & 1], [b.min.y, b.max.y][(k >> 1) & 1], [b.min.z, b.max.z][k >> 2]));
         let shown = |p: DVec3| self.camera.project(p, aspect).is_some_and(|n| n.x.abs() <= 1.0 && n.y.abs() <= 1.0 && (0.0..=1.0).contains(&n.z));
         if (0..8).all(|k| shown(corner(k))) {
             return None;
@@ -4189,7 +4334,7 @@ impl MeshWorkspace {
             (x, y) => x.or(y),
         };
         let mut best: Best = (None, None);
-        for o in self.scene.objects.iter().filter(|o| o.visible && !o.reference) {
+        for o in self.scene.objects.iter().filter(|o| of.map_or(o.visible && !o.reference, |(id, _)| o.id == id)) {
             let m = &o.mesh;
             let found: Best = m
                 .positions()
@@ -4197,6 +4342,7 @@ impl MeshWorkspace {
                 .enumerate()
                 .filter(|(i, _)| m.is_vertex(*i as u32))
                 .map(|(_, &p)| {
+                    let p = place(p);
                     let v = p - eye;
                     let z = v.dot(fwd);
                     if z <= 1e-9 && !ortho {
@@ -4250,7 +4396,9 @@ impl MeshWorkspace {
                 return;
             }
             // Held keys act while held, in the app's input (see `spacemouse::with_held_keys`).
-            A::Nothing | A::Hold(_) => return,
+            A::Nothing | A::Hold(_) | A::MoveObject => return,
+            // Nothing else is done to an object being moved.
+            _ if self.hand.is_some() => return,
             // The key goes into the app's input, so it does what it does wherever it is pressed.
             A::Key { key, modifiers } => {
                 spacemouse::press_key(key, modifiers);
@@ -4343,6 +4491,7 @@ impl MeshWorkspace {
                 ui.checkbox(&mut c.invert[i], *name);
             }
         });
+        self.hand_settings_ui(ui);
         let (axis, buttons) = self.space.raw();
         ui_util::section(ui, "Buttons");
         ui.small("Polymix takes the device's buttons over from 3DxWare, so the button settings in 3Dconnexion's own app do not apply here: give the buttons actions below.");
@@ -4623,6 +4772,7 @@ impl MeshWorkspace {
         // --- boundaries overlay (cached per topology and mesh version) -------------
         let mut lines = std::mem::take(&mut self.lines_buf);
         lines.clear();
+        let in_hand = self.hand.as_ref().map(|h| h.moved()).unwrap_or_default();
         if self.view.boundaries {
             let preview = self.tools.last().and_then(|t| t.preview());
             // Objects come and go with history steps: forget those no longer in the scene
@@ -4637,7 +4787,13 @@ impl MeshWorkspace {
                     Some((_, pm)) => pm,
                     None => &*o.mesh,
                 };
+                let from = lines.len();
                 lines.extend_from_slice(boundary_lines(self.boundary_cache.entry(o.id).or_default(), m));
+                if let Some((_, by)) = in_hand.iter().find(|(id, _)| *id == o.id) {
+                    for v in &mut lines[from..] {
+                        v.position = by.transform_point3(glam::Vec3::from(v.position).as_dvec3()).as_vec3().to_array();
+                    }
+                }
             }
         }
         if self.view.show_grid {
@@ -4840,7 +4996,9 @@ impl MeshWorkspace {
         let multiple = self.scene.objects.iter().filter(|o| o.visible).count() > 1;
         let preview = self.tools.last().and_then(|t| t.preview());
         // Objects a tool shows moved without changing them (Assemble's drags).
-        let rigid = self.tools.last().map(|t| t.rigid_previews()).unwrap_or_default();
+        let mut rigid = self.tools.last().map(|t| t.rigid_previews()).unwrap_or_default();
+        // And the object held with the 3D mouse.
+        rigid.extend(self.hand.iter().flat_map(|h| h.moved()));
         if preview.is_none() {
             // The preview has ended. When the object now holds the very mesh it showed (the
             // tool's result was accepted), its GPU copy takes over the object's: accepting
@@ -5085,6 +5243,23 @@ impl MeshWorkspace {
             }
             "undo" => self.run(MeshCommand::Undo, ctx, vp),
             "redo" => self.run(MeshCommand::Redo, ctx, vp),
+            "track_transforms" => self.run(MeshCommand::TrackTransforms(arg != "off"), ctx, vp),
+            // hold_object:on / off, then cap:<x,y,z,tilt,spin,roll>,<frames>: the 3D mouse.
+            "hold_object" => {
+                self.script_hold = arg != "off";
+                if !self.script_hold {
+                    self.let_go();
+                }
+            }
+            "cap" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [x, y, z, a, b, c, n] = v[..] {
+                    let motion = spacemouse::Motion { t: [x, y, z], r: [a, b, c] };
+                    for _ in 0..n as usize {
+                        if self.script_hold { self.hand_motion(motion, 1.0 / 60.0, vp) } else { self.space_motion(motion, 1.0 / 60.0, vp) };
+                    }
+                }
+            }
             // send_placement:<index in the object list> (Send placement to Segmentation)
             "send_placement" => {
                 if let Some(id) = arg.parse::<usize>().ok().and_then(|i| self.scene.objects.get(i)).map(|o| o.id) {
@@ -5141,10 +5316,17 @@ impl MeshWorkspace {
 
     fn handle_keys(&mut self, ctx: &egui::Context, vp: Viewport) {
         // A key typed for a 3D mouse button (Preferences → 3D mouse) does nothing else.
-        if ctx.egui_wants_keyboard_input() || self.space_key_capture.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.space_key_capture.is_some() || self.hand_key_capture {
             return;
         }
         let i = ctx.input(|i| i.clone());
+        // While the 3D mouse moves an object: Esc puts it back, other keys wait.
+        if self.hand.is_some() {
+            if i.key_pressed(Key::Escape) {
+                self.drop_hold();
+            }
+            return;
+        }
         let cmd = i.modifiers.command;
         // Undo / redo: Cmd+Z, Shift+Cmd+Z / Cmd+Y, Alt+Left / Alt+Right. Alt+Shift+arrows
         // ("skip tool changes" in Meshmixer) behave the same: tools add no history entries
@@ -5178,6 +5360,7 @@ impl MeshWorkspace {
             return;
         }
         if i.key_pressed(Key::S) && cmd {
+            self.project_asked_here();
             self.save_project(ctx, i.modifiers.shift);
             return;
         }
@@ -5299,6 +5482,8 @@ impl polymix_workspace::Workspace for MeshWorkspace {
 
     fn tick(&mut self, ctx: &egui::Context, active: bool) {
         self.poll_jobs();
+        self.project_dialog_answers(ctx);
+        self.waiting_save(ctx);
         if self.agent_import {
             // An agent's import asks nothing, so it needs no drawn frame (the window may be
             // covered).
@@ -5323,6 +5508,7 @@ impl polymix_workspace::Workspace for MeshWorkspace {
             // 3D-mouse buttons meant for the Mesh view must not pile up while another
             // workspace is shown.
             let _ = self.space.poll();
+            self.let_go();
         }
     }
 
@@ -5347,7 +5533,7 @@ impl polymix_workspace::Workspace for MeshWorkspace {
     }
 
     fn script_idle(&self) -> bool {
-        let busy = self.import_job.is_some() || self.project_job.is_some() || self.export_job.is_some() || self.pending_import.is_some() || self.tool_busy() || self.tools.last().is_some_and(|t| t.pending()) || !self.synthetic.is_empty();
+        let busy = self.import_job.is_some() || self.project_job.is_some() || self.export_job.is_some() || self.save_job.is_some() || self.segmentation.waiting() || self.pending_import.is_some() || self.tool_busy() || self.tools.last().is_some_and(|t| t.pending()) || !self.synthetic.is_empty();
         !busy && self.script.as_ref().is_none_or(|s| s.steps.is_empty() && s.wait == 0)
     }
 
@@ -5372,13 +5558,16 @@ impl polymix_workspace::Workspace for MeshWorkspace {
     fn emergency_save(&mut self) {
         // After a crash: keep unsaved work where the restarted workspace offers to recover it.
         let Some(auto) = &self.autosave else { return };
-        let ((mesh, _), (asm, _)) = self.desks();
-        if (mesh.is_empty() && asm.is_empty()) || self.edits() == auto.saved_generation || self.recovery.is_some() {
+        // (Segmentation's as last taken: this workspace has stopped, that one has not, and
+        // keeps its own.)
+        let work = self.segmentation.latest();
+        let changed = self.edits() != auto.saved_generation || work.as_ref().map(|w| w.version) != auto.saved_segmentation;
+        if (self.is_empty() && work.is_none()) || !changed || self.recovery.is_some() {
             return;
         }
         let file = auto.file.clone();
         // Right away, on this thread: no compression.
-        if let Err(e) = crate::project::save_shared(&file, &self.autosave_project(), crate::project::Compression::Stored) {
+        if let Err(e) = crate::project::save_shared(&file, &self.autosave_project(work), crate::project::Compression::Stored) {
             log::error!("emergency save failed: {e:#}");
         }
     }
@@ -5422,6 +5611,9 @@ impl polymix_workspace::Workspace for MeshWorkspace {
         st.set_string("zoom_to_cursor", b(self.view.zoom_to_cursor));
         st.set_string("spacemouse", self.space_cfg.to_pref());
         st.set_string("spacemouse_buttons", spacemouse::buttons_to_pref(&self.space_buttons));
+        st.set_string("move_object", self.hand_cfg.to_pref());
+        st.set_string("track_transforms", b(self.tracking));
+        st.set_string("transforms_folded", b(self.transforms_folded));
         st.set_string("crease_deg", self.view.crease_deg.to_string());
         st.set_string("show_objects", b(self.show_objects));
         st.set_string("objects_folded", b(self.objects_folded));
@@ -5488,7 +5680,7 @@ impl polymix_workspace::Workspace for MeshWorkspace {
                     polymix_workspace::spinner(ui);
                     ui.label(&j.label);
                 }
-                if let Some(j) = &self.export_job {
+                for j in self.export_job.iter().chain(&self.save_job) {
                     polymix_workspace::spinner(ui);
                     ui.label(&j.label);
                 }
@@ -5540,9 +5732,11 @@ impl polymix_workspace::Workspace for MeshWorkspace {
             }
             self.tool_panel_rect = Some(rect);
         }
+        // Under the view cube, at the right.
+        let mut top = if self.view.show_view_cube { 118.0 } else { margin };
+        let show_transforms = self.tracking && !self.assembly_mode;
         if self.show_objects {
-            // Under the view cube, at the right; folded, just its title.
-            let top = if self.view.show_view_cube { 118.0 } else { margin };
+            // Folded, just its title.
             let r = egui::Area::new(egui::Id::NULL.with("floating_objects"))
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(vr.right_top() + egui::vec2(-margin, top))
@@ -5553,7 +5747,9 @@ impl polymix_workspace::Workspace for MeshWorkspace {
                         let strong = ui.visuals().strong_text_color();
                         // As tall as its content, scrolling once it reaches the bottom of the
                         // view. (An area offers its content last frame's size; allow it to grow.)
-                        let max_h = (vr.height() - top - margin - 20.0).max(80.0);
+                        // With the Transforms browser under it, it leaves room for that.
+                        let share = if show_transforms { if self.transforms_folded { 0.85 } else { 0.55 } } else { 1.0 };
+                        let max_h = ((vr.height() - top - margin - 20.0) * share).max(80.0);
                         if !self.objects_folded {
                             ui.set_width(self.objects_width);
                             ui.set_max_height(max_h);
@@ -5581,6 +5777,27 @@ impl polymix_workspace::Workspace for MeshWorkspace {
                     self.objects_width = (self.objects_width - handle.inner.drag_delta().x).clamp(OBJECTS_WIDTH.0, OBJECTS_WIDTH.1);
                 }
             }
+            top = r.response.rect.bottom() - vr.top() + margin;
+        }
+        if show_transforms {
+            egui::Area::new(egui::Id::NULL.with("floating_transforms")).pivot(egui::Align2::RIGHT_TOP).fixed_pos(vr.right_top() + egui::vec2(-margin, top)).order(egui::Order::Middle).show(&ctx, |ui| {
+                egui::Frame::window(ui.style()).show(ui, |ui| {
+                    let n = self.scene.transforms.steps.len();
+                    let title = if self.transforms_folded { format!("Transforms ({n})") } else { "Transforms".to_string() };
+                    let strong = ui.visuals().strong_text_color();
+                    let max_h = (vr.height() - top - margin - 20.0).max(80.0);
+                    if !self.transforms_folded {
+                        ui.set_width(self.objects_width);
+                        ui.set_max_height(max_h);
+                    }
+                    let header = egui::CollapsingHeader::new(RichText::new(title).strong().color(strong)).id_salt("transforms_header").open(Some(!self.transforms_folded)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height((max_h - 28.0).max(50.0)).show(ui, |ui| self.transforms_panel(ui, vp_prev));
+                    });
+                    if header.header_response.on_hover_text("The moves, turns and scales made to the objects since tracking was turned on (View → Track transforms), newest first").clicked() {
+                        self.transforms_folded = !self.transforms_folded;
+                    }
+                });
+            });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
@@ -5857,7 +6074,7 @@ mod autosave_tests {
         std::fs::create_dir_all(&dir).expect("scratch folder");
         let file = dir.join(format!("autosave.{}", crate::project::EXTENSION));
         ws.prefs.autosave_minutes = 1;
-        ws.autosave = Some(Autosave { file: file.clone(), marker: dir.join("session.lock"), saved_generation: ws.history.generation(), last_time: 0.0, job: None });
+        ws.autosave = Some(Autosave { file: file.clone(), marker: dir.join("session.lock"), saved_generation: ws.history.generation(), saved_segmentation: None, last_time: 0.0, job: None });
         // Nothing to save: no frame asked for (after egui's own first frames).
         for _ in 0..3 {
             frame(&mut ws, &ctx, 1.0);
@@ -5915,7 +6132,7 @@ mod autosave_tests {
         std::fs::create_dir_all(&dir).expect("scratch folder");
         let file = dir.join(format!("autosave.{}", crate::project::EXTENSION));
         ws.prefs.autosave_minutes = 1;
-        ws.autosave = Some(Autosave { file: file.clone(), marker: dir.join("session.lock"), saved_generation: ws.history.generation(), last_time: 0.0, job: None });
+        ws.autosave = Some(Autosave { file: file.clone(), marker: dir.join("session.lock"), saved_generation: ws.history.generation(), saved_segmentation: None, last_time: 0.0, job: None });
         ws.scene.add("cube", mm_core::primitives::cube(10.0, 2));
         ws.history.push("Add", &ws.scene);
         // Due, but the primary button is down (a stroke): nothing starts, nothing is recorded.

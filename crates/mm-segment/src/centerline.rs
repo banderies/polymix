@@ -4,13 +4,23 @@
 //! boundary, a shortest-path tree from a root under a step cost that rises steeply toward the
 //! wall, then, again and again, the farthest voxel not yet covered traced back along that tree
 //! to the centerline found so far, with the voxels within a multiple of the local radius of
-//! the new path covered, until every voxel is. Paths shorter than a minimum are dropped, ends
-//! that only run from the middle of a vessel out to its tip are cut, and the paths are
+//! the new path covered, until every voxel is.
+//!
+//! On a real segmentation most of those paths are not vessels: they run from the middle of a
+//! flattened lumen to its edge, or into a bump of a rough wall. So they are only candidates.
+//! The tree is built from the longest one, then the one reaching farthest out of the vessels
+//! already in the tree, and so on, a path's length counting only where it is outside them;
+//! that ends at the shortest branch wanted, or at the number of branches allowed. Cavities
+//! (voxels a threshold missed inside a vessel) are filled first, with any specks in them: each
+//! would otherwise look like a wall to go round.
+//!
+//! Ends that only run from the middle of a vessel out to its tip are cut, and the paths are
 //! smoothed to sub-voxel coordinates. Cross-sections sample the mask in planes perpendicular
 //! to a branch.
 
 use crate::mask::{Connectivity, Mask};
-use crate::ops::distance_sq;
+use crate::ops::{distance_sq, fill_holes};
+use crate::region::Region as VoxelBox;
 use anyhow::{bail, Result};
 use glam::{DMat4, DVec2, DVec3};
 use mm_volume::geometry::Geometry;
@@ -39,20 +49,31 @@ pub struct Branch {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Centerlines {
-    /// Parents come before their children; branch 0 starts at the root.
+    /// Parents come before their children; branch 0 starts at the root. A branch without a
+    /// parent starts a separate piece of the vessel.
     pub branches: Vec<Branch>,
+    /// The share of the mask's voxels in pieces that were not traced (0 to 1).
+    pub left_out: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CenterlineParams {
-    /// Branches shorter than this (mm) are dropped (default 5).
+    /// Branches reaching less than this (mm) out of the vessels they leave are dropped, as is a
+    /// piece whose longest line is shorter (default 5).
     pub min_branch_mm: f64,
+    /// How many times the centerline may branch: at most this many side branches in all,
+    /// those reaching farthest first (`None`: no limit; 0: one line per piece). `ends` are
+    /// reached whatever it says, and count.
+    pub max_branches: Option<usize>,
+    /// Trace at most this many separate pieces of the mask, the largest first (default 1).
+    /// Those holding `ends` are traced whatever it says, before the others, and count.
+    pub pieces: usize,
     /// Voxels within this × the local radius of a path are covered by it (default 1.75, at
     /// least 1).
     pub cover: f64,
     /// Points the centerline should start from / reach (voxel coordinates), e.g. the vessel's
-    /// ends; empty = found automatically. The first is the root; each is moved to the nearest
-    /// voxel of the vessel (the first picks the connected piece, the others snap to it).
+    /// ends; empty = found automatically. Each belongs to the piece nearest to it and is moved
+    /// to that piece's nearest voxel; the first in a piece is its root.
     pub ends: Vec<[f64; 3]>,
     /// Smoothing of the paths, mm (Gaussian σ along the path; 0 = none; default 1.5). About
     /// 1.5 voxels or more takes the voxel staircase out of the paths and their lengths.
@@ -61,7 +82,7 @@ pub struct CenterlineParams {
 
 impl Default for CenterlineParams {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, cover: 1.75, ends: Vec::new(), smoothing_mm: 1.5 }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, cover: 1.75, ends: Vec::new(), smoothing_mm: 1.5 }
     }
 }
 
@@ -83,6 +104,12 @@ pub struct CrossSection {
 }
 
 const NONE: u32 = u32::MAX;
+
+/// A side branch is thin beside the vessel it leaves up to this × its radius: half as wide, and
+/// a little for radii measured in whole voxels.
+const THIN: f64 = 0.55;
+/// A stretch more than this many times as wide as it is thick is a sheet.
+const SHEET: f64 = 3.0;
 
 /// Trilinear value at continuous voxel coordinates of a 0 / 1 grid given by `on`.
 pub(crate) fn trilinear(p: DVec3, on: impl Fn(i64, i64, i64) -> bool) -> f64 {
@@ -234,9 +261,19 @@ fn pieces(dims: [usize; 3], data: &[u8]) -> (Vec<u32>, Vec<usize>) {
     (label, sizes)
 }
 
-/// The 26-connected piece of `mask` containing the voxel nearest `root` (the largest piece
-/// without one), with each voxel's distance from the boundary.
-fn region(mask: &Mask, spacing: [f64; 3], root: Option<DVec3>) -> Result<Region> {
+/// The separate pieces of a mask, on its bounding box plus a voxel all round.
+struct Pieces {
+    origin: [i64; 3],
+    dims: [usize; 3],
+    /// The piece of each box voxel (0: none), cavities and specks inside them belonging to the
+    /// piece round them.
+    label: Vec<u32>,
+    /// Voxels in each, its cavities' too (index 0 unused).
+    sizes: Vec<usize>,
+}
+
+/// The 26-connected pieces of `mask`, their cavities filled.
+fn split(mask: &Mask) -> Result<Pieces> {
     let Some((lo, hi)) = mask.bounds() else { bail!("the segment is empty") };
     let origin = [0, 1, 2].map(|a| lo[a] as i64 - 1);
     let dims = [0, 1, 2].map(|a| hi[a] - lo[a] + 3);
@@ -257,29 +294,43 @@ fn region(mask: &Mask, spacing: [f64; 3], root: Option<DVec3>) -> Result<Region>
             }
         }
     });
-    let (label, sizes) = pieces(dims, &crop);
-    let pick = match root {
-        Some(e) => {
-            let q = (e - DVec3::new(origin[0] as f64, origin[1] as f64, origin[2] as f64)) * DVec3::from(spacing);
-            let at = |c: usize| DVec3::new((c % dims[0]) as f64, ((c / dims[0]) % dims[1]) as f64, (c / (dims[0] * dims[1])) as f64) * DVec3::from(spacing);
-            let best = (0..n).into_par_iter().filter(|&c| label[c] != 0).map(|c| ((at(c) - q).length_squared(), c)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            label[best.map_or(0, |(_, c)| c)]
-        }
-        None => (1..sizes.len()).max_by_key(|&c| sizes[c]).unwrap_or(0) as u32,
-    };
-    let at: Vec<usize> = (0..n).into_par_iter().filter(|&c| label[c] == pick).collect();
+    // A cavity filled joins what lies in it to the piece round it.
+    let mut filled = Mask { dims, data: crop };
+    fill_holes(&mut filled);
+    let (label, sizes) = pieces(dims, &filled.data);
+    Ok(Pieces { origin, dims, label, sizes })
+}
+
+/// Piece `pick` as a graph of its voxels, with each voxel's distance from the boundary, on its
+/// own bounding box plus a voxel all round: every piece traced is kept until the last is, and
+/// a box round them all for each would add up.
+fn region(p: &Pieces, spacing: [f64; 3], pick: u32) -> Result<Region> {
+    let piece = Mask { dims: p.dims, data: p.label.par_iter().map(|&l| (l == pick) as u8).collect() };
+    let Some((lo, hi)) = piece.bounds() else { bail!("the segment has no piece {pick}") };
+    let b = VoxelBox::around(lo, hi, [1; 3], p.dims);
+    let outside: Vec<u8> = b.gather(&piece.data, p.dims, |v| (v == 0) as u8);
+    drop(piece);
+    let at: Vec<usize> = (0..outside.len()).into_par_iter().filter(|&c| outside[c] == 0).collect();
     if at.len() >= NONE as usize {
         bail!("the segment has too many voxels");
     }
-    let mut node = vec![NONE; n];
+    let mut node = vec![NONE; outside.len()];
     for (i, &c) in at.iter().enumerate() {
         node[c] = i as u32;
     }
-    let outside: Vec<u8> = label.par_iter().map(|&l| (l != pick) as u8).collect();
-    drop(label);
-    let d2 = distance_sq(dims, &outside, spacing);
+    let d2 = distance_sq(b.dims, &outside, spacing);
     let dbf = at.par_iter().map(|&c| d2[c].sqrt()).collect();
-    Ok(Region { origin, dims, spacing, node, at, dbf })
+    let origin = [0, 1, 2].map(|a| p.origin[a] + b.lo[a] as i64);
+    Ok(Region { origin, dims: b.dims, spacing, node, at, dbf })
+}
+
+/// The piece with the voxel nearest to `e` (full-grid voxel coordinates).
+fn piece_at(p: &Pieces, spacing: [f64; 3], e: DVec3) -> u32 {
+    let ([nx, ny, _], s) = (p.dims, DVec3::from(spacing));
+    let q = (e - DVec3::new(p.origin[0] as f64, p.origin[1] as f64, p.origin[2] as f64)) * s;
+    let at = |c: usize| DVec3::new((c % nx) as f64, ((c / nx) % ny) as f64, (c / (nx * ny)) as f64) * s;
+    let best = (0..p.label.len()).into_par_iter().filter(|&c| p.label[c] != 0).map(|c| ((at(c) - q).length_squared(), c)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    p.label[best.map_or(0, |(_, c)| c)]
 }
 
 /// Shortest paths from `start` between 26-neighbouring nodes, a step of `len` mm from `a` to
@@ -378,6 +429,35 @@ fn trim_tip(r: &Region, path: &[u32]) -> usize {
     keep
 }
 
+/// How thick and how wide the piece is about node `v` of a path running along `way`: the
+/// shortest and longest chords through it across the path, followed `far` mm either way.
+fn thick_and_wide(r: &Region, v: u32, way: DVec3, far: f64) -> (f64, f64) {
+    let (c, step) = (r.mm(v), 0.5 * r.spacing.iter().copied().fold(f64::INFINITY, f64::min));
+    let (u, w) = way.normalize_or(DVec3::Z).any_orthonormal_pair();
+    let reach = |d: DVec3| {
+        let mut s = 0.0;
+        while s < far {
+            let q = ((c + d * (s + step)) / r.scale()).round();
+            if !r.is_in(q.x as i64, q.y as i64, q.z as i64) {
+                break;
+            }
+            s += step;
+        }
+        s + 0.5 * step
+    };
+    (0..12).map(|k| (k as f64 * std::f64::consts::PI / 12.0).sin_cos()).map(|(s, c)| u * c + w * s).map(|d| reach(d) + reach(-d)).fold((f64::INFINITY, 0.0), |(a, b), x| (a.min(x), b.max(x)))
+}
+
+/// How wide the piece is halfway along what of `path` is outside the vessels traced (`lumen`),
+/// if it is a sheet there. Looked at `far` mm either way.
+fn sheet(r: &Region, path: &[u32], lumen: &[bool], far: f64) -> Option<f64> {
+    let out: Vec<usize> = (0..path.len()).filter(|&i| !lumen[path[i] as usize]).collect();
+    let i = *out.get(out.len() / 2)?;
+    let way = r.mm(path[(i + 3).min(path.len() - 1)]) - r.mm(path[i.saturating_sub(3)]);
+    let (thick, wide) = thick_and_wide(r, path[i], way, far);
+    (wide > SHEET * thick).then_some(wide)
+}
+
 fn path_mm(r: &Region, path: &[u32]) -> f64 {
     path.windows(2).map(|w| (r.mm(w[1]) - r.mm(w[0])).length()).sum()
 }
@@ -428,7 +508,7 @@ fn smooth(r: &Region, pts: &mut [DVec3], sigma: f64) {
     });
 }
 
-/// A traced path: nodes from its root or junction to its tip.
+/// A path of the tree: nodes from its root or junction to its tip.
 struct Path {
     nodes: Vec<u32>,
     /// Parent branch and the index of the junction among its nodes.
@@ -436,22 +516,27 @@ struct Path {
     /// Exact coordinates asked for the first / last point (ends given by the caller).
     start_at: Option<DVec3>,
     tip_at: Option<DVec3>,
+    /// How far it reaches out of the vessels kept before it, mm (infinite for a piece's first
+    /// line and for ends given by the caller).
+    reach: f64,
 }
 
-/// The centerline tree of the vessel in `mask` (the largest 26-connected piece, or the one
-/// nearest the first of `p.ends`). `progress` gets the fraction done; returning `false`
-/// cancels (the result is then an error). An empty mask is an error; a piece too short for
-/// `p.min_branch_mm` gives no branches.
+/// The centerline tree of the vessel in `mask` (its largest 26-connected pieces, `p.pieces` of
+/// them, those nearest to `p.ends` before the others when there are any). `progress`
+/// gets the fraction done; returning `false` cancels (the result is then an error). An empty
+/// mask is an error; a piece too short for `p.min_branch_mm` gives no branches.
 ///
 /// The root is the first end, or else the voxel farthest (along the vessel) from the deepest
 /// one. Paths follow shortest paths from the root where a step of length `l` between voxels
 /// at depths `d₁`, `d₂` (distance from the boundary) costs `l · ((D/d₁)⁴ + (D/d₂)⁴) / 2`,
 /// `D` the largest depth: steps near the wall cost far more than steps through the middle,
 /// in thin vessels as in thick ones. The other ends are reached first (farthest first), then
-/// the farthest voxel not yet covered, until every voxel is covered. Automatic ends are cut
-/// back to the innermost point whose inscribed sphere, grown by √2, still reaches them: a
-/// radius short of a flat vessel end, about 0.4 radius short of a round one. Ends given by
-/// the caller are kept exactly (where they lie inside the vessel).
+/// the candidates reaching farthest out of the vessels already in the tree, as many as
+/// `p.max_branches` allows: only those that get more than `p.cover` radii from the centerlines
+/// so far, the reach of thin ones then counted from the vessel's wall. Automatic ends
+/// are cut back to the innermost point whose inscribed sphere, grown by √2, still reaches
+/// them: a radius short of a flat vessel end, about 0.4 radius short of a round one. Ends
+/// given by the caller are kept exactly (where they lie inside the vessel).
 pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progress: &dyn Fn(f32) -> bool) -> Result<Centerlines> {
     let spacing = geometry.spacing;
     if spacing.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
@@ -460,71 +545,132 @@ pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progr
     if mask.dims.iter().product::<usize>() != mask.data.len() {
         bail!("the mask's size does not match its dimensions");
     }
-    let check = |f: f64| if progress(f as f32) { Ok(()) } else { bail!("cancelled") };
-    check(0.0)?;
+    if !progress(0.0) {
+        bail!("cancelled");
+    }
     let ends: Vec<DVec3> = p.ends.iter().map(|&e| DVec3::from(e)).collect();
-    let r = region(mask, spacing, ends.first().copied())?;
+    let all = split(mask)?;
+    let mut order: Vec<u32> = (1..all.sizes.len() as u32).collect();
+    // The pieces with ends to reach come first, in the order the ends are given.
+    let end_pieces: Vec<u32> = ends.iter().map(|&e| piece_at(&all, spacing, e)).collect();
+    order.sort_by_key(|&c| (end_pieces.iter().position(|&e| e == c).unwrap_or(ends.len()), Reverse(all.sizes[c as usize]), c));
+    let with_ends = order.iter().filter(|c| end_pieces.contains(c)).count();
+    order.truncate(p.pieces.max(with_ends).max(1));
+    let total = order.iter().map(|&c| all.sizes[c as usize]).sum::<usize>().max(1) as f64;
+    let mut traced: Vec<(Region, Vec<Path>)> = Vec::new();
+    let mut done = 0.0;
+    let mut covered_voxels = 0;
+    for &c in &order {
+        let r = region(&all, spacing, c)?;
+        let own: Vec<DVec3> = ends.iter().zip(&end_pieces).filter(|&(_, &e)| e == c).map(|(&e, _)| e).collect();
+        let share = all.sizes[c as usize] as f64 / total;
+        let paths = trace(&r, &own, p, &|f| progress((0.05 + 0.9 * (done + share * f)) as f32))?;
+        done += share;
+        if !paths.is_empty() {
+            covered_voxels += all.sizes[c as usize];
+            traced.push((r, paths));
+        }
+    }
+    // The branches allowed go to those reaching farthest, whichever piece they are in. Within a
+    // piece each path reaches no farther than those before it (but for the ends asked for, which
+    // come first), so what is kept never leaves out a parent.
+    if let Some(most) = p.max_branches {
+        let mut reach: Vec<f64> = traced.iter().flat_map(|(_, paths)| paths.iter().skip(1).map(|q| q.reach)).collect();
+        reach.sort_by(|a, b| b.total_cmp(a));
+        if let Some(&cut) = reach.get(most) {
+            // As many of those reaching exactly as far as the first one left out as still fit.
+            let mut ties = most - reach.iter().filter(|&&x| x > cut).count();
+            for (_, paths) in &mut traced {
+                let mut n = 0;
+                paths.retain(|q| {
+                    n += 1;
+                    let asked = n == 1 || q.reach == f64::INFINITY;
+                    let tie = !asked && q.reach == cut && ties > 0;
+                    ties -= tie as usize;
+                    asked || q.reach > cut || tie
+                });
+            }
+        }
+    }
+    let mut branches = Vec::new();
+    for (r, paths) in &traced {
+        smooth_paths(r, paths, geometry, p.smoothing_mm, &mut branches);
+    }
+    if !progress(1.0) {
+        bail!("cancelled");
+    }
+    let voxels = all.sizes.iter().skip(1).sum::<usize>().max(1);
+    Ok(Centerlines { branches, left_out: 1.0 - covered_voxels as f64 / voxels as f64 })
+}
+
+/// The tree of one piece: its paths, parents before their children, those after the given ends
+/// by how far they reach.
+fn trace(r: &Region, ends: &[DVec3], p: &CenterlineParams, progress: &dyn Fn(f64) -> bool) -> Result<Vec<Path>> {
+    let check = |f: f64| if progress(f) { Ok(()) } else { bail!("cancelled") };
     let count = r.at.len();
-    check(0.15)?;
+    check(0.1)?;
     let end_nodes: Vec<u32> = ends.iter().map(|&e| r.nearest(e)).collect();
     let root = match end_nodes.first() {
         Some(&n) => n,
         None => {
             let deepest = (0..count).max_by(|&a, &b| r.dbf[a].total_cmp(&r.dbf[b]).then(b.cmp(&a))).unwrap_or(0) as u32;
-            let (_, len) = shortest_paths(&r, deepest, |_, _, l| l, &|f| progress((0.15 + 0.15 * f) as f32))?;
+            let (_, len) = shortest_paths(r, deepest, |_, _, l| l, &|f| progress(0.1 + 0.15 * f))?;
             (0..count).max_by(|&a, &b| len[a].total_cmp(&len[b]).then(b.cmp(&a))).unwrap_or(0) as u32
         }
     };
-    check(0.3)?;
+    check(0.25)?;
     let deepest = r.dbf.iter().copied().fold(0.0, f64::max);
     let w: Vec<f64> = r.dbf.par_iter().map(|&d| (deepest / d).powi(4)).collect();
-    let (prev, len) = shortest_paths(&r, root, |a, b, l| 0.5 * l * (w[a] + w[b]), &|f| progress((0.3 + 0.3 * f) as f32))?;
+    let (prev, len) = shortest_paths(r, root, |a, b, l| 0.5 * l * (w[a] + w[b]), &|f| progress(0.25 + 0.35 * f))?;
     check(0.6)?;
 
-    // Targets: the given ends (farthest first), then the farthest voxels not yet covered.
-    let mut wanted: Vec<(u32, DVec3)> = end_nodes.iter().copied().zip(ends.iter().copied()).skip(1).filter(|&(n, _)| n != root).collect();
-    wanted.sort_by(|a, b| len[b.0 as usize].total_cmp(&len[a.0 as usize]).then(a.0.cmp(&b.0)));
-    wanted.dedup_by_key(|w| w.0);
-    let mut wanted = wanted.into_iter();
+    // Candidates: the farthest voxel not yet covered by the paths to those before, until every
+    // voxel is.
     let mut order: Vec<u32> = (0..count as u32).collect();
     order.par_sort_unstable_by(|&a, &b| len[b as usize].total_cmp(&len[a as usize]).then(a.cmp(&b)));
-    let mut next = 0;
-    let mut covered = vec![false; count];
-    let mut n_covered = 0;
     let scale = p.cover.max(1.0);
+    let mut covered = vec![false; count];
+    let mut passed = vec![false; count];
+    let (mut n_covered, mut tips) = (0, Vec::new());
+    for &tip in &order {
+        if covered[tip as usize] {
+            continue;
+        }
+        if tips.len() % 16 == 15 {
+            check(0.6 + 0.2 * n_covered as f64 / count as f64)?;
+        }
+        let mut v = tip;
+        while !passed[v as usize] {
+            passed[v as usize] = true;
+            n_covered += cover(r, v, scale * r.dbf[v as usize], &mut covered);
+            match prev[v as usize] {
+                NONE => break,
+                u => v = u,
+            }
+        }
+        tips.push(tip);
+    }
+    check(0.8)?;
+
+    // The tree. `inside` marks the voxels the paths kept cover, `lumen` those within the
+    // vessels' own radius of them.
+    let mut inside = vec![false; count];
+    let mut lumen = vec![false; count];
     // Branch and point index of the voxels of kept paths (cut ends map to the nearest kept point).
     let mut on_tree = vec![(NONE, 0u32); count];
     let mut paths: Vec<Path> = Vec::new();
-    for iteration in 0usize.. {
-        let (target, given) = match wanted.next() {
-            Some((n, e)) => (n, Some(e)),
-            None => {
-                while next < count && covered[order[next] as usize] {
-                    next += 1;
-                }
-                if next == count {
-                    break;
-                }
-                (order[next], None)
-            }
-        };
-        if iteration % 16 == 15 {
-            check(0.6 + 0.35 * n_covered as f64 / count as f64)?;
-        }
-        // Back along the shortest-path tree to the centerline so far (or to the root).
-        let mut raw = vec![target];
-        let mut v = target;
+    // Back along the shortest-path tree to the centerline so far (or to the root).
+    let back = |tip: u32, on_tree: &[(u32, u32)]| {
+        let mut raw = vec![tip];
+        let mut v = tip;
         while on_tree[v as usize].0 == NONE && prev[v as usize] != NONE {
             v = prev[v as usize];
             raw.push(v);
         }
         raw.reverse();
-        for &v in &raw {
-            n_covered += cover(&r, v, scale * r.dbf[v as usize], &mut covered);
-        }
-        if raw.len() < 2 {
-            continue;
-        }
+        raw
+    };
+    let mut keep = |raw: Vec<u32>, given: Option<DVec3>, reach: f64, inside: &mut [bool], lumen: &mut [bool], on_tree: &mut [(u32, u32)]| -> bool {
         let first = paths.is_empty();
         let mut nodes = raw.clone();
         let parent = if first {
@@ -535,22 +681,31 @@ pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progr
             Some((b as usize, k as usize))
         };
         if given.is_none() {
-            nodes.truncate(trim_tip(&r, &nodes));
+            nodes.truncate(trim_tip(r, &nodes));
         }
         let mut cut = 0;
         if first && ends.is_empty() {
             nodes.reverse();
-            let keep = trim_tip(&r, &nodes);
-            cut = nodes.len() - keep;
-            nodes.truncate(keep);
+            let kept = trim_tip(r, &nodes);
+            cut = nodes.len() - kept;
+            nodes.truncate(kept);
             nodes.reverse();
         }
-        if given.is_none() && (nodes.len() < 2 || path_mm(&r, &nodes) < p.min_branch_mm) {
-            if first {
-                // The longest path is too short: no branches.
-                break;
-            }
-            continue;
+        if given.is_none() && (nodes.len() < 2 || path_mm(r, &nodes) < p.min_branch_mm) {
+            return false;
+        }
+        // A flattened branch is covered to its edges: one line is enough for it.
+        let flat = if first || given.is_some() { None } else { sheet(r, &raw, lumen, reach) };
+        let outside: Vec<u32> = if flat.is_some() { raw.iter().copied().filter(|&v| !lumen[v as usize]).collect() } else { Vec::new() };
+        for &v in &raw {
+            cover(r, v, scale * r.dbf[v as usize], inside);
+            cover(r, v, r.dbf[v as usize], lumen);
+        }
+        // (The line may run along one edge.)
+        for &v in &outside {
+            let wide = 1.1 * flat.unwrap_or(0.0);
+            cover(r, v, wide, inside);
+            cover(r, v, wide, lumen);
         }
         let b = paths.len() as u32;
         let last = nodes.len() - 1;
@@ -560,14 +715,79 @@ pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progr
             }
         }
         let start_at = if first { ends.first().copied() } else { None };
-        paths.push(Path { nodes, parent, start_at, tip_at: given });
+        paths.push(Path { nodes, parent, start_at, tip_at: given, reach });
+        true
+    };
+    // The given ends first, farthest first.
+    let mut wanted: Vec<(u32, DVec3)> = end_nodes.iter().copied().zip(ends.iter().copied()).skip(1).filter(|&(n, _)| n != root).collect();
+    wanted.sort_by(|a, b| len[b.0 as usize].total_cmp(&len[a.0 as usize]).then(a.0.cmp(&b.0)));
+    wanted.dedup_by_key(|w| w.0);
+    for (n, e) in wanted {
+        let raw = back(n, &on_tree);
+        if raw.len() >= 2 {
+            keep(raw, Some(e), f64::INFINITY, &mut inside, &mut lumen, &mut on_tree);
+        }
     }
-    check(0.95)?;
+    // Then the candidate reaching farthest out of the vessels kept, again and again. What a
+    // candidate reaches shrinks as paths are kept, so one measured again that still beats the
+    // last measure of every other is the farthest.
+    //
+    // Only a path that leaves what the kept ones cover reaches out at all. If it is thin beside
+    // the vessel it leaves, its stretch from that vessel's wall on counts as well, where it is no
+    // thicker than it is outside: a thin side branch has its own width from the wall on, while
+    // toward a bump or the edge of a flattened lumen a vessel thins little by little. (About as
+    // wide as the vessel, a bump and a short branch look the same.)
+    //
+    // A sheet wider than it reaches out is a fin on the vessel (noise, or two vessels run
+    // together), over which paths would fan out; a flattened branch goes farther than that.
+    let reach_of = |tip: u32, on_tree: &[(u32, u32)], inside: &[bool], lumen: &[bool]| -> f64 {
+        let raw = back(tip, on_tree);
+        let end = trim_tip(r, &raw);
+        let widest = |out: bool| raw[..end].iter().filter(|&&v| !(out && inside[v as usize])).map(|&v| r.dbf[v as usize]).fold(0.0, f64::max);
+        let (own, all) = (widest(true), widest(false));
+        let from_wall = own <= THIN * all;
+        let counts = |v: u32| !inside[v as usize] || (from_wall && !lumen[v as usize] && r.dbf[v as usize] <= own);
+        let reach = raw[..end].windows(2).filter(|w| counts(w[1])).map(|w| (r.mm(w[1]) - r.mm(w[0])).length()).sum();
+        if on_tree[raw[0] as usize].0 == NONE || reach < p.min_branch_mm {
+            return reach;
+        }
+        if sheet(r, &raw[..end], lumen, reach).is_some_and(|wide| wide > reach) { 0.0 } else { reach }
+    };
+    let mut heap: BinaryHeap<(u64, Reverse<u32>)> = tips.iter().map(|&t| (len[t as usize].to_bits(), Reverse(t))).collect();
+    let mut looked = 0usize;
+    let mut last_reach = f64::INFINITY;
+    while let Some((_, Reverse(tip))) = heap.pop() {
+        looked += 1;
+        if looked.is_multiple_of(256) {
+            check(0.8 + 0.19 * (1.0 - heap.len() as f64 / tips.len() as f64))?;
+        }
+        // (The first path runs to the root.)
+        let first = on_tree[root as usize].0 == NONE;
+        let reach = reach_of(tip, &on_tree, &inside, &lumen).min(last_reach);
+        if !first && reach < p.min_branch_mm {
+            continue;
+        }
+        if heap.peek().is_some_and(|&(bits, _)| reach < f64::from_bits(bits)) {
+            heap.push((reach.to_bits(), Reverse(tip)));
+            continue;
+        }
+        if keep(back(tip, &on_tree), None, if first { f64::INFINITY } else { reach }, &mut inside, &mut lumen, &mut on_tree) {
+            last_reach = if first { f64::INFINITY } else { reach };
+        } else if first {
+            // The longest path is too short: no branches.
+            break;
+        }
+    }
+    Ok(paths)
+}
 
-    let mut branches: Vec<Branch> = Vec::with_capacity(paths.len());
-    for path in &paths {
+/// Add a piece's paths to `branches`, smoothed.
+fn smooth_paths(r: &Region, paths: &[Path], geometry: &Geometry, sigma: f64, branches: &mut Vec<Branch>) {
+    let base = branches.len();
+    for path in paths {
+        let parent = path.parent.map(|(b, k)| (base + b, k));
         let mut pts: Vec<DVec3> = path.nodes.iter().map(|&n| r.voxel(n)).collect();
-        if let Some((b, k)) = path.parent {
+        if let Some((b, k)) = parent {
             pts[0] = DVec3::from(branches[b].points[k].voxel);
         }
         // Given ends inside the vessel are kept exactly.
@@ -577,16 +797,14 @@ pub fn centerlines(mask: &Mask, geometry: &Geometry, p: &CenterlineParams, progr
         if let Some(e) = path.tip_at.filter(|&e| r.sample(e) >= 0.5) {
             *pts.last_mut().unwrap() = e;
         }
-        smooth(&r, &mut pts, p.smoothing_mm);
+        smooth(r, &mut pts, sigma);
         let mut points: Vec<CenterlinePoint> = pts.par_iter().map(|&v| CenterlinePoint { voxel: v.to_array(), ras: geometry.world(v).to_array(), radius_mm: r.radius(v) }).collect();
-        if let Some((b, k)) = path.parent {
+        if let Some((b, k)) = parent {
             points[0] = branches[b].points[k];
         }
         let length_mm = points.windows(2).map(|w| (DVec3::from(w[1].ras) - DVec3::from(w[0].ras)).length()).sum();
-        branches.push(Branch { points, parent: path.parent.map(|(b, _)| b), length_mm });
+        branches.push(Branch { points, parent: parent.map(|(b, _)| b), length_mm });
     }
-    check(1.0)?;
-    Ok(Centerlines { branches })
 }
 
 /// Convex hull of points, counter-clockwise (Andrew's monotone chain).
@@ -789,6 +1007,9 @@ pub(crate) fn places(branch: &Branch, step: f64, smallest: f64) -> Vec<Place> {
 /// smallest voxel size wide. Only the piece connected to the centerline counts, so other
 /// vessels crossing the plane do not; it is cut off at 6 radii (at least the radius + 5 mm)
 /// from the centre, where a plane runs along a vessel rather than across it.
+///
+/// [`centerlines`] runs through cavities as if they were filled: fill them in `mask`
+/// ([`fill_holes`]) for sections that agree with it.
 pub fn cross_sections(mask: &Mask, geometry: &Geometry, branch: &Branch, step_mm: f64) -> Vec<CrossSection> {
     if mask.dims.iter().product::<usize>() != mask.data.len() {
         return Vec::new();
@@ -1119,6 +1340,224 @@ mod tests {
             }
         }
         m
+    }
+
+    /// Dural venous sinuses as a threshold leaves them: the superior sagittal sinus along the
+    /// skull to the confluence, a transverse and sigmoid sinus either side and the straight
+    /// sinus, flattened (twice as wide as deep), `rough` mm of bumps on their walls, and
+    /// `holes` of the voxels inside left out. Returns the mask, its grid and the vessels' axes.
+    fn sinuses(rough: f64, holes: f64) -> (Mask, Geometry, Vec<Vec<DVec3>>) {
+        let spacing = [0.7; 3];
+        let arc = |n: usize, f: &dyn Fn(f64) -> DVec3| -> Vec<DVec3> { (0..=n).map(|k| f(k as f64 / n as f64)).collect() };
+        let confluence = DVec3::new(70.0, 16.0, 45.0);
+        let sagittal = arc(60, &|t| {
+            let a = PI * (0.08 + 0.92 * (1.0 - t)) - 0.0;
+            DVec3::new(70.0, 82.0 - 66.0 * (PI - a).cos(), 45.0 + 66.0 * (PI - a).sin())
+        });
+        let sagittal: Vec<DVec3> = sagittal.into_iter().rev().chain([confluence]).collect();
+        let side = |s: f64| arc(40, &|t| if t < 0.6 { let u = t / 0.6; confluence + DVec3::new(s * 52.0 * (0.5 * PI * u).sin(), 34.0 * u * u, 3.0 * (PI * u).sin()) } else { let u = (t - 0.6) / 0.4; confluence + DVec3::new(s * (52.0 - 12.0 * u), 34.0 + 9.0 * u, -30.0 * u) });
+        let straight = arc(20, &|t| confluence + DVec3::new(0.0, 42.0 * t, 16.0 * t));
+        let axes = vec![sagittal, side(1.0), side(-1.0), straight];
+        let widths = [4.5, 3.6, 2.8, 2.2];
+        let dims = [200, 230, 170];
+        // Bumps some 4 mm across: random values on a coarse grid, interpolated.
+        let hash = |i: i64, j: i64, k: i64| {
+            let h = (i.wrapping_mul(73_856_093) ^ j.wrapping_mul(19_349_663) ^ k.wrapping_mul(83_492_791)) as u64;
+            let h = (h ^ (h >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let noise = |p: DVec3| {
+            let q = p / 2.5;
+            let (f, t) = (q.floor(), q - q.floor());
+            (0..8).map(|c| {
+                let (a, b, d) = (c & 1, (c >> 1) & 1, (c >> 2) & 1);
+                let w = |on: i64, t: f64| if on == 1 { t } else { 1.0 - t };
+                w(a, t.x) * w(b, t.y) * w(d, t.z) * (2.0 * hash(f.x as i64 + a, f.y as i64 + b, f.z as i64 + d) - 1.0)
+            }).sum::<f64>()
+        };
+        let mut m = Mask::new(dims);
+        let s = DVec3::from(spacing);
+        for (axis, &r) in axes.iter().zip(&widths) {
+            for w in axis.windows(2) {
+                let margin = 1.2 * r + rough + 1.0;
+                let along = (w[1] - w[0]).normalize();
+                let (lo, hi) = (((w[0].min(w[1]) - margin) / s).max(DVec3::ZERO), (w[0].max(w[1]) + margin) / s);
+                for k in lo.z as usize..=(hi.z as usize).min(dims[2] - 1) {
+                    for j in lo.y as usize..=(hi.y as usize).min(dims[1] - 1) {
+                        for i in lo.x as usize..=(hi.x as usize).min(dims[0] - 1) {
+                            let p = DVec3::new(i as f64, j as f64, k as f64) * s;
+                            let t = ((p - w[0]).dot(w[1] - w[0]) / (w[1] - w[0]).length_squared()).clamp(0.0, 1.0);
+                            let off = p - w[0].lerp(w[1], t);
+                            // Half as deep (towards the brain's middle) as wide.
+                            let deep = (DVec3::new(70.0, 82.0, 45.0) - p).reject_from(along).normalize_or(DVec3::Z);
+                            let (d, across) = (off.dot(deep), off.reject_from(deep).length());
+                            if (d / (0.6 * r)).hypot(across / (1.2 * r)) * r <= r + rough * noise(p) && hash(i as i64 + 1000, j as i64, k as i64) >= holes {
+                                m.set(i, j, k, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (m, grid(dims, spacing), axes)
+    }
+
+    #[test]
+    fn rough_sinuses_give_their_vessels_not_their_bumps() {
+        for (rough, holes, most) in [(0.0, 0.0, 3), (1.0, 0.0, 3), (2.0, 0.0, 5), (1.0, 0.01, 3), (2.0, 0.03, 6)] {
+            let (m, g, axes) = sinuses(rough, holes);
+            // One line through the sagittal and a transverse sinus, and two that leave it.
+            for limit in [None, Some(2)] {
+                let c = run(&m, &g, &CenterlineParams { max_branches: limit, ..Default::default() });
+                let what = format!("bumps {rough} mm, {holes} left out, limit {limit:?}: {:?} mm", c.branches.iter().map(|b| b.length_mm.round()).collect::<Vec<_>>());
+                assert!((3..=limit.map_or(most, |n| n + 1)).contains(&c.branches.len()), "{what}");
+                // Every vessel is followed (but for its ends), and nothing far from one is.
+                for a in &axes {
+                    for &q in &a[2..a.len() - 2] {
+                        let d = c.branches.iter().map(|b| b.points.iter().map(|x| (DVec3::from(x.ras) - q).length()).fold(f64::INFINITY, f64::min)).fold(f64::INFINITY, f64::min);
+                        assert!(d < 4.0, "{what}: {q} is {d:.1} mm from the centerline");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_branches_allowed_are_the_longest() {
+        let (m, g, _) = sinuses(2.0, 0.03);
+        let with = |most: Option<usize>| run(&m, &g, &CenterlineParams { min_branch_mm: 1.0, max_branches: most, ..Default::default() });
+        let all = with(None);
+        assert!(all.branches.len() > 6, "{}", all.branches.len());
+        for most in 0..6 {
+            let c = with(Some(most));
+            // The same tree, cut short: what is allowed does not change what comes first.
+            assert_eq!(c.branches[..], all.branches[..=most]);
+        }
+        assert!(with(Some(2)).branches.iter().all(|b| b.length_mm > 35.0));
+        // Ends asked for are reached whatever the limit.
+        let (m, g, [base, _, left, right]) = y_shape();
+        let p = CenterlineParams { ends: vec![base.to_array(), left.to_array(), right.to_array()], max_branches: Some(0), ..Default::default() };
+        assert_eq!(run(&m, &g, &p).branches.len(), 2);
+    }
+
+    #[test]
+    fn separate_pieces_are_traced_when_asked_for() {
+        let dims = [90, 60, 25];
+        // A long tube, a shorter one, and a speck.
+        let tube = |p: DVec3, a: DVec3, b: DVec3, r: f64| to_segment(p, a, b) <= r;
+        let m = shape(dims, [1.0; 3], |p| tube(p, DVec3::new(8.0, 12.0, 12.0), DVec3::new(80.0, 12.0, 12.0), 4.0) || tube(p, DVec3::new(8.0, 42.0, 12.0), DVec3::new(50.0, 42.0, 12.0), 4.0) || (p - DVec3::new(75.0, 45.0, 12.0)).length() <= 2.0);
+        let g = grid(dims, [1.0; 3]);
+        let one = run(&m, &g, &CenterlineParams::default());
+        assert_eq!(one.branches.len(), 1);
+        assert!((0.3..0.45).contains(&one.left_out), "{}", one.left_out);
+        let all = run(&m, &g, &CenterlineParams { pieces: 5, max_branches: Some(0), ..Default::default() });
+        assert_eq!(all.branches.iter().map(|b| b.parent).collect::<Vec<_>>(), [None, None], "the speck is too short");
+        assert_eq!(all.branches[0], one.branches[0]);
+        assert!(all.branches[1].points.iter().all(|q| (q.voxel[1] - 42.0).abs() < 0.6));
+        assert!(all.left_out < 0.02, "{}", all.left_out);
+    }
+
+    #[test]
+    fn cavities_do_not_turn_the_centerline_aside() {
+        let dims = [80, 25, 25];
+        let tube = |p: DVec3| p.x >= 10.0 && p.x <= 69.0 && (p.y - 12.0).powi(2) + (p.z - 12.0).powi(2) <= 25.0;
+        let whole = shape(dims, [1.0; 3], tube);
+        let holed = shape(dims, [1.0; 3], |p| tube(p) && !(p.x > 30.0 && p.x < 34.0 && (p.y - 12.0).abs() < 2.0 && (p.z - 12.0).abs() < 2.0));
+        assert!(holed.count() < whole.count());
+        let g = grid(dims, [1.0; 3]);
+        assert_eq!(run(&holed, &g, &CenterlineParams::default()).branches, run(&whole, &g, &CenterlineParams::default()).branches);
+    }
+
+    #[test]
+    fn specks_in_a_cavity_do_not_turn_the_centerline_aside() {
+        let dims = [90, 31, 31];
+        let c = DVec3::new(45.0, 15.0, 15.0);
+        let tube = |p: DVec3| p.x >= 8.0 && p.x <= 81.0 && (p.y - 15.0).hypot(p.z - 15.0) <= 9.0;
+        let whole = shape(dims, [1.0; 3], tube);
+        // A cavity of radius 5 with two specks in it, the second hollow.
+        let specks = |p: DVec3| (p - c + DVec3::X * 2.0).length() <= 1.0 || (p - c - DVec3::X * 2.0).length() == 1.0;
+        let holed = shape(dims, [1.0; 3], |p| tube(p) && ((p - c).length() > 5.0 || specks(p)));
+        assert!(holed.get(43, 15, 15) && !holed.get(45, 15, 15) && holed.get(46, 15, 15) && !holed.get(47, 15, 15));
+        let g = grid(dims, [1.0; 3]);
+        assert_eq!(run(&holed, &g, &CenterlineParams::default()), run(&whole, &g, &CenterlineParams::default()));
+    }
+
+    #[test]
+    fn a_side_branch_is_measured_from_the_wall_of_the_vessel_it_leaves() {
+        let dims = [90, 60, 41];
+        let g = grid(dims, [1.0; 3]);
+        // Trunks along x at y = 16, and thin branches along y reaching `out` beyond their walls.
+        let branch = |p: DVec3, x: f64, wall: f64, out: f64| p.y >= 16.0 && p.y <= 16.0 + wall + out && (p.x - x).hypot(p.z - 20.0) <= 1.8;
+        for (wall, out) in [(5.0, 8.0), (8.0, 10.0), (10.0, 12.0)] {
+            let m = shape(dims, [1.0; 3], |p| to_segment(p, DVec3::new(14.0, 16.0, 20.0), DVec3::new(75.0, 16.0, 20.0)) <= wall || branch(p, 45.0, wall, out));
+            let c = run(&m, &g, &CenterlineParams::default());
+            assert_eq!(c.branches.len(), 2, "{out} mm out of a vessel of radius {wall}");
+            // From the trunk's axis to within its own width of its end.
+            let long = c.branches[1].length_mm;
+            assert!(long <= wall + out && long >= wall + out - 4.0, "{long}");
+            // One shorter than the shortest wanted is still dropped.
+            let m = shape(dims, [1.0; 3], |p| to_segment(p, DVec3::new(14.0, 16.0, 20.0), DVec3::new(75.0, 16.0, 20.0)) <= wall || branch(p, 45.0, wall, 4.0));
+            assert_eq!(run(&m, &g, &CenterlineParams::default()).branches.len(), 1);
+        }
+        // Where only one is allowed, it is the one reaching farther out, though it leaves the
+        // thick part of the trunk and the other its thin part.
+        let dims = [120, 60, 41];
+        let m = shape(dims, [1.0; 3], |p| {
+            let r = if p.x < 62.0 { 8.0 } else { 4.0 };
+            (p.x >= 6.0 && p.x <= 114.0 && (p.y - 16.0).hypot(p.z - 20.0) <= r) || branch(p, 45.0, 8.0, 20.0) || branch(p, 80.0, 4.0, 18.0)
+        });
+        let c = run(&m, &grid(dims, [1.0; 3]), &CenterlineParams { max_branches: Some(1), ..Default::default() });
+        assert_eq!(c.branches.len(), 2);
+        let tip = c.branches[1].points.last().unwrap().voxel;
+        assert!((tip[0] - 45.0).abs() < 1.0 && tip[1] > 40.0, "{tip:?}");
+    }
+
+    #[test]
+    fn a_thin_fin_on_a_vessel_is_not_a_comb_of_branches() {
+        let (dims, v) = ([150, 60, 45], 0.6);
+        for r in [3.0, 4.5, 6.0] {
+            // 1.3 mm thick, 40 long and 7 high, on a trunk along x.
+            let m = shape(dims, [v; 3], |q| {
+                to_segment(q, DVec3::new(10.0, 10.0, 13.0), DVec3::new(80.0, 10.0, 13.0)) <= r || (q.x >= 25.0 && q.x <= 65.0 && q.y >= 10.0 && q.y <= 10.0 + r + 7.0 && (q.z - 13.0).abs() <= 0.65)
+            });
+            let c = run(&m, &grid(dims, [v; 3]), &CenterlineParams::default());
+            let long: Vec<f64> = c.branches.iter().map(|b| b.length_mm.round()).collect();
+            eprintln!("fin on a trunk of radius {r}: {long:?}");
+            assert!(long.len() <= 2, "{long:?} on a trunk of radius {r}");
+            // A flattened branch, 5 mm wide and 1.3 thick, is one line.
+            let m = shape(dims, [v; 3], |q| {
+                to_segment(q, DVec3::new(10.0, 10.0, 13.0), DVec3::new(80.0, 10.0, 13.0)) <= r || (q.x >= 40.0 && q.x <= 45.0 && q.y >= 10.0 && q.y <= 10.0 + r + 14.0 && (q.z - 13.0).abs() <= 0.65)
+            });
+            let long: Vec<f64> = run(&m, &grid(dims, [v; 3]), &CenterlineParams::default()).branches.iter().map(|b| b.length_mm.round()).collect();
+            eprintln!("flattened branch on a trunk of radius {r}: {long:?}");
+            assert_eq!(long.len(), 2, "{long:?}: a flattened branch on a trunk of radius {r}");
+        }
+    }
+
+    #[test]
+    fn ends_are_reached_in_the_piece_they_lie_in() {
+        let dims = [90, 60, 25];
+        // Two tubes, and a side branch of the shorter one.
+        let (a, b) = ([DVec3::new(8.0, 12.0, 12.0), DVec3::new(80.0, 12.0, 12.0)], [DVec3::new(8.0, 32.0, 12.0), DVec3::new(60.0, 32.0, 12.0)]);
+        let side = [DVec3::new(35.0, 32.0, 12.0), DVec3::new(35.0, 52.0, 12.0)];
+        let m = shape(dims, [1.0; 3], |p| [a, b, side].iter().any(|t| to_segment(p, t[0], t[1]) <= 4.0));
+        let g = grid(dims, [1.0; 3]);
+        let ends = vec![a[0].to_array(), a[1].to_array(), b[0].to_array(), side[1].to_array()];
+        // Both pieces hold ends, so both are traced, also when one is asked for.
+        for pieces in [1, 2] {
+            let c = run(&m, &g, &CenterlineParams { ends: ends.clone(), pieces, max_branches: Some(0), ..Default::default() });
+            let from_to: Vec<_> = c.branches.iter().map(|b| (b.parent, b.points[0].voxel, b.points.last().unwrap().voxel)).collect();
+            assert_eq!(from_to, [(None, ends[0], ends[1]), (None, ends[2], ends[3])], "{pieces} piece(s)");
+        }
+    }
+
+    #[test]
+    fn a_piece_takes_a_grid_of_its_own_size() {
+        let dims = [60, 50, 40];
+        let m = shape(dims, [1.0; 3], |p| to_segment(p, DVec3::new(5.0, 6.0, 7.0), DVec3::new(20.0, 6.0, 7.0)) <= 3.0 || (p - DVec3::new(50.0, 40.0, 30.0)).length() <= 4.0);
+        let all = split(&m).unwrap();
+        let boxes: Vec<_> = (1..all.sizes.len() as u32).map(|c| region(&all, [1.0; 3], c).unwrap()).map(|r| (r.origin, r.dims, r.node.len())).collect();
+        assert_eq!(boxes, [([1, 2, 3], [24, 9, 9], 24 * 9 * 9), ([45, 35, 25], [11, 11, 11], 11 * 11 * 11)]);
     }
 
     /// Timings on realistic cases: `cargo test -p mm-segment --release -- --ignored --nocapture`.

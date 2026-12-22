@@ -31,6 +31,7 @@ pub const TOOLS: &[ToolInfo] = &[
     t("align", "Align", "Put a picked face on the ground, the origin or another surface (clicks)"),
     t("attracttotarget", "Attract To Target", "Pull the surface (or the selection) onto the target object"),
     t("pointpairs", "Point Pairs", "Move and turn the active object so points on it land on matching points of another object, three pairs or more (clicks; agents: add_pair)"),
+    t("registercenterlines", "Register Centerlines", "Place the active vessel model on another of the same vessels by their centerlines alone, from anywhere (set_fixed, then register; choose between the fits, then accept)"),
     t("aligntotarget", "Align To Target", "Register the object to the target surface (iterative closest point)"),
     t("fitprimitive", "Fit Primitive", "Fit a plane, sphere, cylinder, … to the selection"),
     t("addtube", "Add Tube", "A tube between two points on the surface (clicks)"),
@@ -189,6 +190,12 @@ pub enum MeshCommand {
     GridSize(f64),
     /// Every object see-through (X-ray).
     XRay(bool),
+    /// Record the transforms made to the objects from now on, in the Transforms browser.
+    TrackTransforms(bool),
+    /// Put the object of this recorded transform (0 = the oldest) back where it was before it.
+    PutBackBefore(usize),
+    /// Move an object by a recorded transform.
+    ApplyTransform { step: usize, to: ObjectId },
     Orthographic(bool),
     Up(UpAxis),
     /// Open a tool by its name in [`TOOLS`] (the open tool is accepted first).
@@ -232,6 +239,9 @@ impl MeshWorkspace {
         // The Assembly tab only moves parts: the commands that edit a mesh are the Mesh tab's.
         if self.assembly_mode && matches!(cmd, C::Discard | C::Separate { .. } | C::FlipNormals | C::CreateFaceGroup | C::GenerateComplex | C::SplitComplex | C::SeparateShells | C::CombineVisible | C::AddShape(_)) {
             return Err("That edits the mesh: use it in the Mesh tab (⌘3; agents: app_show mesh). The Assembly tab only moves parts; Send posed to Mesh takes them there as posed.".into());
+        }
+        if self.assembly_mode && matches!(cmd, C::TrackTransforms(_) | C::PutBackBefore(_) | C::ApplyTransform { .. }) {
+            return Err("Transforms are tracked in the Mesh tab (⌘3; agents: app_show mesh).".into());
         }
         // Meshes made from scans are the Mesh tab's.
         if self.assembly_mode && matches!(cmd, C::SendPlacement(_) | C::SavePlacement(..)) {
@@ -469,6 +479,8 @@ impl MeshWorkspace {
                 if self.tool_busy() {
                     return Err("Wait for the open tool to finish computing (or cancel it).".into());
                 }
+                // (An object held with the 3D mouse is put down first: that is a step too.)
+                self.let_go();
                 let undo = cmd == C::Undo;
                 if undo && !self.history.can_undo() || !undo && !self.history.can_redo() {
                     return Err(format!("Nothing to {}.", if undo { "undo" } else { "redo" }));
@@ -516,6 +528,25 @@ impl MeshWorkspace {
             C::XRay(on) => {
                 self.view.xray = on;
                 Ok(format!("X-ray {}", if on { "on" } else { "off" }))
+            }
+            C::TrackTransforms(on) => {
+                self.track_transforms(on);
+                self.status = if on { "Tracking transforms: moves, turns and scales of the objects are listed under the object browser".into() } else { "Transforms are no longer tracked".into() };
+                Ok(self.status.clone())
+            }
+            C::PutBackBefore(k) => {
+                // What the open tool or the 3D mouse is moving counts too.
+                if !self.accept_tools_for_command(ctx, vp) {
+                    return Err(self.status.clone());
+                }
+                self.sync_links(true, None);
+                let id = self.scene.transforms.steps.get(k).ok_or_else(|| format!("There is no transform {}", k + 1))?.object.ok_or("Its object is no longer here")?;
+                let (map, _, _) = self.scene.transforms.since(id, k).ok_or("There is nothing to put back")?;
+                self.place_object(id, &map.inverse(), format!("Put back before transform {}", k + 1), ctx, vp)
+            }
+            C::ApplyTransform { step, to } => {
+                let map = self.scene.transforms.steps.get(step).ok_or_else(|| format!("There is no transform {}", step + 1))?.map;
+                self.place_object(to, &map, format!("Apply transform {}", step + 1), ctx, vp)
             }
             C::GridSize(mm) => {
                 self.view.grid_mm = mm.max(0.0);
@@ -588,6 +619,8 @@ impl MeshWorkspace {
                 if self.history.generation() != before {
                     // Tools like Trim apply and stay open for the next one.
                     Ok(format!("{name} applied (it stays open for more). {}", self.status))
+                } else if busy && !self.tools.last().is_some_and(|t| t.accepts_when_done()) {
+                    Err(format!("{name} is still computing, and its result needs a look first: app_wait, read its state (cautions), then accept"))
                 } else if busy {
                     Ok(format!("{name} is computing; it is applied when done"))
                 } else {
@@ -631,14 +664,14 @@ impl MeshWorkspace {
     /// Nothing left to happen from an agent's last command: no tool computing or waiting to
     /// open, no clicks queued, nothing loading or saving.
     pub(super) fn agent_quiet(&self) -> bool {
-        !self.tool_busy() && !self.tools.last().is_some_and(|t| t.pending()) && self.synthetic.is_empty() && self.import_job.is_none() && self.pending_import.is_none() && self.project_job.is_none() && self.export_job.is_none() && self.pending_switch.is_none()
+        !self.tool_busy() && !self.tools.last().is_some_and(|t| t.pending()) && self.synthetic.is_empty() && self.import_job.is_none() && self.pending_import.is_none() && self.project_job.is_none() && self.export_job.is_none() && self.save_job.is_none() && self.pending_switch.is_none()
     }
 
     fn active_id(&self) -> Result<ObjectId, String> {
         self.scene.active.ok_or_else(|| if self.scene.is_empty() { "The scene is empty.".to_string() } else { "No object is active.".to_string() })
     }
 
-    fn object(&self, id: ObjectId) -> Result<&crate::scene::SceneObject, String> {
+    pub(super) fn object(&self, id: ObjectId) -> Result<&crate::scene::SceneObject, String> {
         self.scene.get(id).ok_or_else(|| format!("No object with id {id}"))
     }
 
@@ -948,7 +981,7 @@ pub(super) mod tests {
     /// Wait for the background save (or export) to finish.
     fn saved(ws: &mut MeshWorkspace) {
         let start = std::time::Instant::now();
-        while ws.export_job.is_some() {
+        while ws.export_job.is_some() || ws.save_job.is_some() {
             assert!(start.elapsed().as_secs() < 30, "the save never finished");
             ws.poll_jobs();
             std::thread::sleep(std::time::Duration::from_millis(5));

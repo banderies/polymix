@@ -99,11 +99,13 @@ pub struct LumenParams {
     /// Only the lumen within this ball (centre, radius in mm) is followed, as when only the
     /// vessel near an opening is wanted: its edge counts as the vessel's end.
     pub within: Option<(DVec3, f64)>,
+    /// Also find which triangles are wall of the lumen followed ([`LumenCenterline::followed`]).
+    pub followed: bool,
 }
 
 impl Default for LumenParams {
     fn default() -> Self {
-        Self { spacing: 0.0, prune_factor: 2.5, voxel: 0.0, blind_branches: false, within: None }
+        Self { spacing: 0.0, prune_factor: 2.5, voxel: 0.0, blind_branches: false, within: None, followed: false }
     }
 }
 
@@ -138,6 +140,9 @@ pub struct LumenCenterline {
     pub loops: usize,
     /// Voxel size used, mm.
     pub voxel: f64,
+    /// If asked for, whether each triangle (by its id) is wall of the lumen connected to the
+    /// inlet, and not of another past a septum or a neck narrower than the voxels follow.
+    pub followed: Vec<bool>,
 }
 
 /// The lumen's closed surface (open ends capped) and the vessel wall (the surface less any
@@ -854,13 +859,31 @@ impl Teasar<'_> {
         true
     }
 
+    /// Whether the point `tip`, `away` mm from the tree's nearest node (path, node index), only
+    /// lies out to the side in the vessel's own cross-section there, as at the edge of a
+    /// flattened vessel: the straight way across to that node is inside, and so is the way on
+    /// from the tip along the vessel, for at least as far. A vessel of its own has its wall in
+    /// one of the two.
+    fn beside_axis(&self, tip: DVec3, (p, i): (usize, usize), away: f64, v: f64) -> bool {
+        let g = self.grid;
+        let nodes = &self.paths[p].nodes;
+        let node = g.centre(nodes[i]);
+        // Over a few of the vessel's widths: the steps between voxels go only 26 ways.
+        let k = 3 * (self.wall[nodes[i] as usize] / v).ceil() as usize + 2;
+        let along = (g.centre(nodes[(i + k).min(nodes.len() - 1)]) - g.centre(nodes[i.saturating_sub(k)])).normalize_or_zero();
+        // Past a path's end the vessel may run on.
+        let across = (tip - node).dot(along).abs() < 0.5 * away;
+        across && !self.s.blocked(node, tip) && [away, -away].iter().any(|&d| !self.s.blocked(tip, tip + along * d))
+    }
+
     /// How much of the last path to keep (nodes) if it is a vessel of its own (a blind side
     /// branch): at least a fifth as wide as the vessel it leaves (not a spike of the wall),
     /// tube-shaped beyond that vessel's sphere (not the corner of a flat vessel's
     /// cross-section), and leading away from the tree: its tip, cut back where it narrows
     /// into a crevice, is at least `prune` of that vessel's radii from the rest of the tree,
     /// and `prune` of its own beyond that vessel's sphere (a corner running alongside its
-    /// vessel stays near it).
+    /// vessel stays near it), and not merely to the side in that vessel's cross-section (see
+    /// `beside_axis`).
     fn side_branch(&self, prune: f64, v: f64) -> Option<usize> {
         let g = self.grid;
         let own = self.paths.len() - 1;
@@ -883,8 +906,9 @@ impl Teasar<'_> {
             return None;
         }
         let tip = g.centre(nodes[keep - 1]);
-        let away = self.paths[..own].iter().flat_map(|p| p.nodes.iter()).map(|&a| g.centre(a).distance(tip)).fold(f64::INFINITY, f64::min);
-        if away < (prune * rj).max(rj + prune * r) {
+        let tree = self.paths[..own].iter().enumerate().flat_map(|(p, path)| path.nodes.iter().enumerate().map(move |(i, &a)| ((p, i), g.centre(a).distance(tip))));
+        let (nearest, away) = tree.min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if away < (prune * rj).max(rj + prune * r) || self.beside_axis(tip, nearest, away, v) {
             return None;
         }
         let m = out.len() / 2;
@@ -1460,10 +1484,24 @@ pub fn compute_lumen(mesh: &Mesh, cache: &CappedCache, input: &LumenInput, param
             joins: c.joins.filter(|_| whole[k]).and_then(|j| kept[j]),
         });
     }
+    // The lumen a triangle is wall of: that of the nearest voxel seen from its middle.
+    let followed = if params.followed {
+        let mut followed = vec![false; mesh.max_tid()];
+        followed.par_iter_mut().enumerate().filter(|(t, _)| mesh.is_triangle(*t as u32)).for_each_init(Vec::new, |near, (t, f)| {
+            let c = mesh.tri_centroid(t as u32);
+            near.clear();
+            grid.ball(c, 2.0 * v, |a| near.push((grid.centre(a).distance(c), a)));
+            near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            *f = near.iter().find(|&&(_, a)| !s.blocked(c, grid.centre(a))).is_some_and(|&(_, a)| inside[a as usize]);
+        });
+        followed
+    } else {
+        Vec::new()
+    };
     let wn = mm_solid::WindingNumber::new(closed);
     let check = check_with(closed, closed_bvh, (s.wall, &s.wall_bvh), &wn, &cl, &ends_at);
     at!(1.0);
-    Ok(Some(LumenCenterline { centerline: cl, check, unreached, loops, voxel: v }))
+    Ok(Some(LumenCenterline { centerline: cl, check, unreached, loops, voxel: v, followed }))
 }
 
 impl Centerline {

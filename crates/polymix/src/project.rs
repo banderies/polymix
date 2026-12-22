@@ -6,8 +6,10 @@
 //! lossless binary mesh per object (`objects/N.bin`). The Assembly tab's scene, when it has
 //! parts, is in `assembly/`: its own `manifest.txt`, a mesh per part (`objects/N.bin`) unless
 //! the part is its Mesh object placed by a map (`link` and `pose`: it is made again from that
-//! object), and `joints.txt` (see [`crate::assembly::to_text`]). Readers that do not know an
-//! entry pass it by.
+//! object), and `joints.txt` (see [`crate::assembly::to_text`]). Meshes made from two scans are
+//! listed in `scans.txt`, recorded transforms in `transforms.txt`. The Segmentation tab's work
+//! is in `segmentation/` (see [`polymix_segmentation::SavedWork`]). Readers that do not know
+//! an entry pass it by.
 //!
 //! Projects of Polymix 0.6 kept grounded parts and joints in `assembly.txt` (parts by Mesh
 //! object), the Assembly tab then showing the Mesh tab's objects: [`Project::assembly`].
@@ -16,6 +18,7 @@ use crate::camera::ViewState;
 use anyhow::{anyhow, bail, Context, Result};
 use glam::{DQuat, DVec3, Vec4};
 use mm_core::Mesh;
+use polymix_segmentation::SavedWork;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,6 +118,12 @@ pub struct Project {
     /// Meshes made from two scans and the moves made to them (`scans.txt`, see
     /// [`crate::scan_place::to_text`]; objects by index).
     pub scans: Option<String>,
+    /// The transforms recorded in the Transforms browser (`transforms.txt`, see
+    /// [`crate::transforms::to_text`]).
+    pub transforms: Option<String>,
+    /// The Segmentation tab's work, or why it cannot be read (the rest opens all the same).
+    pub segmentation: Option<SavedWork>,
+    pub segmentation_error: Option<String>,
 }
 
 /// The Assembly tab's scene as stored in a project.
@@ -227,6 +236,11 @@ pub struct SaveProject {
     pub assembly_tab: Option<SaveAssembly>,
     /// See [`Project::scans`].
     pub scans: Option<String>,
+    /// The transforms recorded in the Transforms browser (`transforms.txt`, see
+    /// [`crate::transforms::to_text`]).
+    pub transforms: Option<String>,
+    /// The Segmentation tab's work.
+    pub segmentation: Option<SavedWork>,
 }
 
 /// The Assembly tab's scene to save with [`save_shared`].
@@ -401,7 +415,7 @@ fn manifest_of(head: &str, dir: &str, view: Option<&ViewState>, active: Option<u
 pub fn save(path: &Path, project: &Project) -> Result<()> {
     let objects: Vec<ObjectOut> = project.objects.iter().map(ObjectOut::from).collect();
     let tab = project.assembly_tab.as_ref().map(AssemblyOut::from);
-    write_project(path, project.view.as_ref(), project.active, project.target, &objects, project.assembly.as_deref(), tab.as_ref(), project.scans.as_deref(), Compression::Default)
+    write_project(path, project.view.as_ref(), project.active, project.target, &objects, project.assembly.as_deref(), tab.as_ref(), project.scans.as_deref(), project.transforms.as_deref(), project.segmentation.as_ref(), Compression::Default)
 }
 
 /// [`save`] for a snapshot of the scene that shares its meshes: the same file, compressed as
@@ -409,7 +423,7 @@ pub fn save(path: &Path, project: &Project) -> Result<()> {
 pub fn save_shared(path: &Path, project: &SaveProject, compression: Compression) -> Result<()> {
     let objects: Vec<ObjectOut> = project.objects.iter().map(ObjectOut::from).collect();
     let tab = project.assembly_tab.as_ref().map(AssemblyOut::from);
-    write_project(path, project.view.as_ref(), project.active, project.target, &objects, None, tab.as_ref(), project.scans.as_deref(), compression)
+    write_project(path, project.view.as_ref(), project.active, project.target, &objects, None, tab.as_ref(), project.scans.as_deref(), project.transforms.as_deref(), project.segmentation.as_ref(), compression)
 }
 
 /// Write an object's mesh and UVs as `dir/i.bin` and `dir/i.uv` (the mesh only with `mesh`).
@@ -429,7 +443,7 @@ fn write_object<W: Write + std::io::Seek>(zip: &mut zip::ZipWriter<W>, opts: zip
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, target: Option<usize>, objects: &[ObjectOut], assembly: Option<&str>, tab: Option<&AssemblyOut>, scans: Option<&str>, compression: Compression) -> Result<()> {
+fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, target: Option<usize>, objects: &[ObjectOut], assembly: Option<&str>, tab: Option<&AssemblyOut>, scans: Option<&str>, transforms: Option<&str>, segmentation: Option<&SavedWork>, compression: Compression) -> Result<()> {
     let mut buf = Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
@@ -450,6 +464,16 @@ fn write_project(path: &Path, view: Option<&ViewState>, active: Option<usize>, t
         if let Some(t) = scans {
             zip.start_file("scans.txt", opts)?;
             zip.write_all(t.as_bytes())?;
+        }
+        if let Some(t) = transforms {
+            zip.start_file("transforms.txt", opts)?;
+            zip.write_all(t.as_bytes())?;
+        }
+        if let Some(work) = segmentation {
+            work.write(&mut |name, bytes| {
+                zip.start_file(name, opts)?;
+                Ok(zip.write_all(bytes)?)
+            })?;
         }
         if let Some(tab) = tab.filter(|t| !t.objects.is_empty()) {
             // A part up to date with its Mesh object, and that object placed exactly, is stored
@@ -593,6 +617,19 @@ fn read_manifest(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, text: &str, head: &
     Ok((h, out))
 }
 
+/// A zip entry's bytes, if the archive has it.
+fn entry_bytes(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Result<Option<Vec<u8>>> {
+    match zip.by_name(name) {
+        Ok(mut f) => {
+            let mut b = Vec::new();
+            f.read_to_end(&mut b).with_context(|| format!("in {name}"))?;
+            Ok(Some(b))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("in {name}")),
+    }
+}
+
 /// A zip entry's text, if the archive has it.
 fn entry_text(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Result<Option<String>> {
     match zip.by_name(name) {
@@ -613,6 +650,11 @@ pub fn load(path: &Path) -> Result<Project> {
     let mut project = Project { objects: objects.into_iter().map(|l| l.object).collect(), active: head.active, target: head.target, view: head.view, ..Default::default() };
     project.assembly = entry_text(&mut zip, "assembly.txt")?;
     project.scans = entry_text(&mut zip, "scans.txt")?;
+    project.transforms = entry_text(&mut zip, "transforms.txt")?;
+    match SavedWork::read(&mut |name| entry_bytes(&mut zip, name)) {
+        Ok(w) => project.segmentation = w,
+        Err(e) => project.segmentation_error = Some(format!("{e:#}")),
+    }
     if let Some(text) = entry_text(&mut zip, "assembly/manifest.txt")? {
         let (head, parts) = read_manifest(&mut zip, &text, ASSEMBLY_HEAD, true)?;
         let mut tab = ProjectAssembly { active: head.active, view: head.view, joints: entry_text(&mut zip, "assembly/joints.txt")?, ..Default::default() };
@@ -681,6 +723,8 @@ mod tests {
             assembly: Some("polymix-assembly 1\nground 1\n".into()),
             assembly_tab: None,
             scans: Some("polymix-scans 1\nobject 0\nscan 2\nend\n".into()),
+            transforms: Some("polymix-transforms 1\n".into()),
+            ..Default::default()
         };
         let dir = std::env::temp_dir().join(format!("polymix-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -703,6 +747,7 @@ mod tests {
         assert!(o.pivots[0].frame.angle_between(DQuat::from_rotation_x(0.7)) < 1e-9);
         assert!(q.objects[1].uvs.is_none());
         assert_eq!(q.scans, p.scans, "meshes from two scans, passed through");
+        assert_eq!(q.transforms, p.transforms);
         assert_eq!(q.objects[0].texture.as_deref(), Some(std::path::Path::new("/some dir/skin.png")));
         assert!(!q.objects[0].reference && q.objects[1].reference);
         // Positions are bit-exact, groups and colours kept.
@@ -1004,8 +1049,11 @@ mod tests {
             assembly: None,
             assembly_tab: None,
             scans: None,
+            transforms: None,
+            segmentation: None,
+            segmentation_error: None,
         };
-        let snapshot = SaveProject { objects: shared, active: copied.active, target: copied.target, view: copied.view, assembly_tab: None, scans: copied.scans.clone() };
+        let snapshot = SaveProject { objects: shared, active: copied.active, target: copied.target, view: copied.view, assembly_tab: None, scans: copied.scans.clone(), transforms: copied.transforms.clone(), segmentation: None };
         let dir = std::env::temp_dir().join(format!("polymix-shared-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Written as before, byte for byte; compressed otherwise, the same entries.

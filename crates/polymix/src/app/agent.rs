@@ -119,9 +119,11 @@ pub fn tools() -> Vec<AgentTool> {
         .kind(ToolKind::Destructive),
         AgentTool::new(
             "mesh_history",
-            "Undo or redo steps (yours are labelled \"Agent: …\").",
+            "Undo or redo steps (yours are labelled \"Agent: …\"). While transforms are tracked (track_transforms, then stop_tracking), mesh_scene lists every move, turn and scale made to the objects: put_back returns the object of `transform` to where it was before it, apply_transform moves `object` by it. Both are undoable.",
             json!({
-                "action": choice(&["undo", "redo"], "Undo or redo"),
+                "action": choice(&["undo", "redo", "track_transforms", "stop_tracking", "put_back", "apply_transform"], "What to do"),
+                "transform": {"type": "integer", "description": "put_back, apply_transform: the transform's number in mesh_scene (1 = the oldest)"},
+                "object": object["object"],
                 "steps": {"type": "integer", "description": "How many steps (default 1, up to 50)"}
             }),
         )
@@ -149,7 +151,7 @@ pub fn tools() -> Vec<AgentTool> {
         .kind(ToolKind::Change),
         AgentTool::new(
             "mesh_tool",
-            "Work a Mesh tool. open (`tool` from mesh_tools, optionally `settings`; the open tool is applied first, as in the app), set (`settings`: only the keys to change), run (`command` and `args`: one of the open tool's actions, such as placing a stent's end at a point or pressing a panel button; mesh_tool_state lists them with their arguments), accept (apply the result and close; a tool still computing applies when done), cancel (close without applying), click (`at`: the surface nearest that point is clicked as a user would; prefer a run action where the tool has one). Call app_wait after open, set, run, accept or click, then read the result with mesh_tool_state (the tool's full state) or mesh_scene. Accepted results are undoable.",
+            "Work a Mesh tool. open (`tool` from mesh_tools, optionally `settings`; the open tool is applied first, as in the app), set (`settings`: only the keys to change), run (`command` and `args`: one of the open tool's actions, such as placing a stent's end at a point or pressing a panel button; mesh_tool_state lists them with their arguments), accept (apply the result and close; a tool still computing applies when done, but for one whose result needs a look first: that is said), cancel (close without applying), click (`at`: the surface nearest that point is clicked as a user would; prefer a run action where the tool has one). Call app_wait after open, set, run, accept or click, then read the result with mesh_tool_state (the tool's full state) or mesh_scene. Accepted results are undoable.",
             json!({
                 "action": choice(&["open", "set", "run", "accept", "cancel", "click"], "What to do"),
                 "tool": choice(&tool_names, "Tool to open (action open)"),
@@ -166,7 +168,7 @@ pub fn tools() -> Vec<AgentTool> {
         .kind(ToolKind::Destructive),
         AgentTool::new(
             "mesh_file",
-            "Files: open (`paths`: meshes, appended to the scene without prompts, or a .polymix project, which replaces it), export (`path`; format from the extension: .stl, .obj, .ply, .off, .3mf, .amf, .dae, .wrl, .smesh; `scope` active, visible or selection), save_project (`path` ending in .polymix). Absolute paths only; existing files are kept unless `overwrite`. Runs in the background: app_wait, then app_status or mesh_scene.",
+            "Files: open (`paths`: meshes, appended to the scene without prompts, or a .polymix project, which replaces it), export (`path`; format from the extension: .stl, .obj, .ply, .off, .3mf, .amf, .dae, .wrl, .smesh; `scope` active, visible or selection), save_project (`path` ending in .polymix: the work of the Mesh, Assembly and Segmentation tabs; opening it brings all back, asking the user first if unsaved segments are open). Absolute paths only; existing files are kept unless `overwrite`. Runs in the background: app_wait, then app_status or mesh_scene.",
             json!({
                 "action": choice(&["open", "export", "save_project"], "What to do"),
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths (action open)"},
@@ -414,7 +416,12 @@ fn parse(ws: &MeshWorkspace, tool: &str, args: &Value) -> Result<Vec<MeshCommand
             }
         }
         "mesh_history" => {
+            let step = || Ok::<_, String>(need("transform")?.as_u64().filter(|k| *k > 0).ok_or("`transform` is a number from 1")? as usize - 1);
             let c = match action {
+                Some("track_transforms") => return Ok(vec![C::TrackTransforms(true)]),
+                Some("stop_tracking") => return Ok(vec![C::TrackTransforms(false)]),
+                Some("put_back") => return Ok(vec![C::PutBackBefore(step()?)]),
+                Some("apply_transform") => return Ok(vec![C::ApplyTransform { step: step()?, to: object()? }]),
                 Some("undo") => C::Undo,
                 Some("redo") => C::Redo,
                 _ => return unknown(),
@@ -556,7 +563,7 @@ fn scene(ws: &MeshWorkspace) -> AgentReply {
     let busy = ws.tools.last().and_then(|t| t.busy());
     let mut jobs: Vec<String> = Vec::new();
     jobs.extend(ws.import_job.as_ref().map(|j| format!("{} ({:.0}%)", j.label, j.progress() * 100.0)));
-    jobs.extend(ws.export_job.as_ref().map(|j| format!("{} ({:.0}%)", j.label, j.progress() * 100.0)));
+    jobs.extend(ws.export_job.iter().chain(&ws.save_job).map(|j| format!("{} ({:.0}%)", j.label, j.progress() * 100.0)));
     jobs.extend(ws.project_job.as_ref().map(|(_, j)| format!("{} ({:.0}%)", j.label, j.progress() * 100.0)));
     let waiting = if ws.recovery.is_some() {
         Some("the recovery prompt (unsaved work from a session that did not exit cleanly)")
@@ -580,6 +587,13 @@ fn scene(ws: &MeshWorkspace) -> AgentReply {
         },
         "status": ws.status,
         "history": {"undo": undo.iter().rev().take(15).collect::<Vec<_>>(), "redo": redo.iter().rev().take(15).collect::<Vec<_>>(), "undo_steps": undo.len(), "redo_steps": redo.len()},
+        "transforms": {
+            "tracked": ws.tracking,
+            "steps": ws.scene.transforms.steps.iter().enumerate().skip(ws.scene.transforms.steps.len().saturating_sub(50)).map(|(k, s)| {
+                let p = crate::transforms::Parts::of(&s.map, s.about);
+                json!({"transform": k + 1, "object": s.object, "name": s.name, "how": s.how, "moved_mm": vec3(p.shift.to_array(), 3), "turned_deg": round(p.angle_deg, 3), "turned_about": vec3(p.axis.to_array(), 4), "scale": round(p.scale, 5), "matrix_rows": crate::scan_place::affine_matrix(&s.map).transpose().to_cols_array_2d()})
+            }).collect::<Vec<_>>(),
+        },
         "project_file": ws.project_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
         "background_jobs": jobs,
         "waiting_for_user": waiting,

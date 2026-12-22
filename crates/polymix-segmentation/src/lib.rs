@@ -16,7 +16,10 @@ mod drag;
 mod effects;
 mod import;
 mod panel;
+mod lines;
+mod saved;
 mod scans;
+pub use saved::SavedWork;
 pub use scans::{save_placement, MeshOrigin};
 mod segmentation;
 mod sketch;
@@ -67,11 +70,15 @@ struct Source {
     /// Where images made from it (Mask volume, Split volume) are saved: with its scans, in
     /// the folder added in the Volume workspace that holds it.
     save_dir: Option<PathBuf>,
+    /// The Volume workspace's entry itself: where its files are, for a project to read it again.
+    image: Option<Arc<Volume>>,
+    /// Its files were not found when a project was opened: an empty image is shown for it.
+    missing: bool,
 }
 
 impl Source {
     fn new(v: &Volume, label: &str, save_dir: Option<PathBuf>) -> Self {
-        Self { name: v.name.clone(), first_file: v.files.first().cloned(), files: v.files.len(), label: label.to_string(), volumes: v.geometry.as_ref().map_or(1, |g| g.dims[3]), save_dir }
+        Self { name: v.name.clone(), first_file: v.files.first().cloned(), files: v.files.len(), label: label.to_string(), volumes: v.geometry.as_ref().map_or(1, |g| g.dims[3]), save_dir, image: Some(Arc::new(v.clone())), missing: false }
     }
 
     fn is(&self, v: &Volume) -> bool {
@@ -274,6 +281,27 @@ pub struct SegmentationWorkspace {
     part: Option<drag::Reach>,
     /// A second scan beside this one, where it lies on it, and how the two are shown.
     scans: scans::Scans,
+    /// A project's segmentation work being read.
+    restoring: Option<saved::Restoring>,
+    /// A project just opened waiting for an answer, as unsaved work is open.
+    offered: Option<saved::Offer>,
+    /// What the project last saved or opened holds of the work ([`Self::content`]).
+    in_project: Option<u64>,
+    /// A project's segmentation could not be opened (the Mesh tab, which saves, is told).
+    not_opened: bool,
+    /// Save or open a project, asked for here: the Mesh workspace does it (see
+    /// [`SegmentationWorkspace::take_project_request`]).
+    project_request: Option<ProjectRequest>,
+}
+
+/// What Segmentation asks of the workspace that keeps project files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectRequest {
+    /// To the project's file (asking for one when it has none).
+    Save,
+    SaveAs,
+    SaveTo(PathBuf),
+    Open,
 }
 
 /// The image the Segmentation tab shows: its name, the crosshair (voxel coordinates) and the
@@ -354,6 +382,11 @@ impl SegmentationWorkspace {
             grow: None,
             part: None,
             scans: scans::Scans::default(),
+            restoring: None,
+            offered: None,
+            in_project: None,
+            not_opened: false,
+            project_request: None,
         }
     }
 
@@ -362,6 +395,10 @@ impl SegmentationWorkspace {
     /// same grid keeps the segmentation; one on another grid replaces it only after the user
     /// agrees, if there are segments.
     pub fn show_volume(&mut self, v: &Volume, label: &str, save_dir: Option<PathBuf>, ctx: &egui::Context) {
+        // A project's work being opened comes first.
+        if self.restoring.is_some() || self.offered.is_some() {
+            return;
+        }
         // Two scans: the selection is scan 1's. Scan 2 selected there is left as it is; another
         // volume replaces scan 1 (brought back into the views first).
         if self.is_other_scan(v) {
@@ -370,7 +407,8 @@ impl SegmentationWorkspace {
         if !self.editing_first() && (self.source.as_ref().is_some_and(|s| s.is(v)) || self.switch_scan().is_err()) {
             return;
         }
-        if let Some(s) = &mut self.source {
+        // (An image missing when its project was opened is read when it turns up.)
+        if let Some(s) = self.source.as_mut().filter(|s| !s.missing || self.loading.is_some()) {
             if s.is(v) {
                 if s.label != label {
                     s.label = label.to_string();
@@ -386,7 +424,8 @@ impl SegmentationWorkspace {
             return;
         }
         let has_work = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
-        let fits = self.volume.as_ref().is_some_and(|cur| same_grid(&cur.geometry, v.geometry.as_ref()));
+        let grid = self.volume.as_ref().map(|cur| &cur.geometry).or(self.seg.as_ref().and_then(|s| s.grid.as_ref()));
+        let fits = grid.is_some_and(|g| same_grid(g, v.geometry.as_ref()));
         if has_work && !fits {
             if self.pending.as_ref().is_none_or(|(p, _)| !p.is(v)) {
                 self.pending = Some((Source::new(v, label, save_dir), v.clone()));
@@ -398,8 +437,23 @@ impl SegmentationWorkspace {
 
     /// Open `v`, known as `source`.
     fn open(&mut self, v: &Volume, source: Source, keep: bool, ctx: &egui::Context) {
+        self.forget_volume(keep);
+        if !keep && self.scans.other.is_some() {
+            // Scan 2 is placed on this one: a project saved before it is read, or when it
+            // cannot be, still has both.
+            self.seg = Some(saved::nothing_on(v));
+        }
+        self.source = Some(source);
+        self.loading = Some(Loading::start(v, keep, ctx));
+    }
+
+    /// Let go of the volume shown and all that belongs to it, but the segments, centerline and
+    /// measurements to `keep`.
+    fn forget_volume(&mut self, keep: bool) {
         // Free the old volume first: two large volumes may not fit in memory together.
-        self.volume = None;
+        if let (Some(v), Some(s)) = (self.volume.take(), &mut self.seg) {
+            s.grid = Some(v.geometry.clone());
+        }
         self.hover = None;
         self.error = None;
         self.pending = None;
@@ -428,8 +482,17 @@ impl SegmentationWorkspace {
             self.state = None;
             self.message = None;
         }
-        self.source = Some(source);
-        self.loading = Some(Loading::start(v, keep, ctx));
+    }
+
+    /// Save or open a project, asked for here (⌘S, ⇧⌘S, ⌘O or the panel), taken by the shell:
+    /// project files hold the work of the Mesh tab as well, which writes them.
+    pub fn take_project_request(&mut self) -> Option<ProjectRequest> {
+        self.project_request.take()
+    }
+
+    /// How saving or opening a project went, for the status line.
+    pub fn project_note(&mut self, text: String, error: bool) {
+        self.say(text, error);
     }
 
     /// Meshes made for the Mesh workspace (Make mesh), taken by the shell, and whether they
@@ -714,13 +777,14 @@ impl SegmentationWorkspace {
                 (format!("Saved {n} cropped image(s) with the volume's scans (Volume tab)"), false)
             }
             Ok(Outcome::Centerline(r)) => {
-                let n = r.tree.branches.len();
+                let (n, left_out) = (r.tree.branches.len(), r.tree.left_out);
                 let narrow = r.narrowest.iter().enumerate().filter_map(|(k, x)| x.map(|(_, p)| (k, p))).max_by(|a, b| a.1.total_cmp(&b.1));
                 self.vessels.branch = narrow.map_or(0, |(k, _)| k);
                 self.vessels.placing = false;
                 self.vessels.result = Some(*r);
                 let note = narrow.map_or(String::new(), |(k, p)| format!("; narrowest {p:.0}% (branch {})", k + 1));
-                (format!("Centerline: {n} branch(es){note}"), false)
+                let out = if left_out > 0.02 { format!("; {:.0} % of the segment is in separate pieces that were not traced (raise Pieces to trace them)", 100.0 * left_out) } else { String::new() };
+                (format!("Centerline: {n} line(s){note}{out}"), false)
             }
             Ok(Outcome::CompareFile(file)) => (self.take_compare_file(*file), false),
             Ok(Outcome::Compared { result, file }) => {
@@ -745,6 +809,7 @@ impl SegmentationWorkspace {
                 (format!("Saved “{name}” with the volume's scans (Volume tab)"), false)
             }
             Ok(Outcome::Registered(r)) => (self.registered(*r), false),
+            Ok(Outcome::LinesRegistered(r)) => self.lines_registered(*r),
             Ok(Outcome::Fitted { fit, pose }) => (self.fitted(fit, pose), false),
             Ok(Outcome::Saved { path, version, style_version }) => {
                 if seg.version == version && seg.style_version == style_version {
@@ -1448,7 +1513,22 @@ impl SegmentationWorkspace {
             }
             "seg.save" => self.save_to(PathBuf::from(arg), ctx),
             "seg.load" => self.load_segmentation(PathBuf::from(arg), ctx),
+            // seg.answer:project / mine (the question of an opened project)
+            "seg.answer" => self.answer_offer(arg == "project", ctx),
+            "seg.save_project" => self.project_request = Some(ProjectRequest::SaveTo(PathBuf::from(arg))),
+            "seg.offer" => self.answer_offer(arg == "open", ctx),
             "seg.measure" => self.measure(ctx),
+            // seg.centerline[:most side branches[,pieces]]; seg.register_lines
+            "seg.centerline" => {
+                let n = nums(arg);
+                self.vessels.max_branches = n.first().map(|&x| x as usize);
+                self.vessels.pieces = n.get(1).map_or(1, |&x| x as usize);
+                self.extract_centerline(ctx);
+            }
+            "seg.register_lines" => {
+                let r = self.start_line_registration(ctx);
+                self.say_result(r);
+            }
             // The banner's buttons for a volume on another grid.
             "seg.discard" => {
                 if let Some((p, v)) = self.pending.take() {
@@ -1596,6 +1676,9 @@ impl SegmentationWorkspace {
                 return;
             };
             ui.label(egui::RichText::new(&src.label).strong());
+            if src.missing {
+                ui.colored_label(WARN, "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid: they can be meshed, saved and registered. To bring the image back, add its folder in the Volume tab and select it (scan 2: Replace scan 2)");
+            }
             if let Some(v) = &self.volume {
                 let g = &v.geometry;
                 let mut info = format!("{} × {} × {} · {:.2} × {:.2} × {:.2} mm · {}", v.dims[0], v.dims[1], v.dims[2], g.spacing[0], g.spacing[1], g.spacing[2], g.orientation());
@@ -1896,7 +1979,9 @@ impl SegmentationWorkspace {
         let centre = rect.center();
         let weak = Color32::from_gray(150);
         let font = egui::FontId::proportional(15.0);
-        if let Some(l) = &self.loading {
+        if let Some(r) = &self.restoring {
+            painter.text(centre, egui::Align2::CENTER_CENTER, format!("Opening the project's segmentation… {:.0}%", r.progress() * 100.0), font, weak);
+        } else if let Some(l) = &self.loading {
             let name = self.source.as_ref().map(|s| s.label.as_str()).unwrap_or("volume");
             painter.text(centre, egui::Align2::CENTER_CENTER, format!("Loading {name}… {:.0}%", l.progress() * 100.0), font, weak);
         } else if let Some(e) = &self.error {
@@ -1918,6 +2003,7 @@ impl Workspace for SegmentationWorkspace {
             self.loading = None;
             self.finish_loading(r, keep);
         }
+        self.poll_restoring();
         if let Some(r) = self.scans.loading.as_ref().and_then(|(l, _)| l.job.poll()) {
             let (_, source) = self.scans.loading.take().expect("polled");
             self.finish_second(r, source);
@@ -1939,11 +2025,11 @@ impl Workspace for SegmentationWorkspace {
             let bypass = self.running.take().is_some_and(|r| r.bypass);
             self.finish_op(r, bypass);
         }
-        if (self.loading.is_some() || self.running.is_some() || self.scans.loading.is_some()) && active {
+        if (self.loading.is_some() || self.running.is_some() || self.scans.loading.is_some() || self.restoring.is_some()) && active {
             // Progress comes from worker threads that do not ask for repaints.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if active && self.loading.is_none() && self.running.is_none() && self.scans.loading.is_none() {
+        if active && self.loading.is_none() && self.running.is_none() && self.scans.loading.is_none() && self.restoring.is_none() {
             if let Some(step) = self.script.pop_front() {
                 self.run_script_step(step, ctx);
                 ctx.request_repaint();
@@ -1956,6 +2042,12 @@ impl Workspace for SegmentationWorkspace {
         self.file_dialog_answers(&ctx);
         // The second scan over this one, as placed now (the toolbar shows its controls).
         self.place_other();
+        let project_key = |shift: bool, key| egui::KeyboardShortcut::new(if shift { egui::Modifiers::COMMAND | egui::Modifiers::SHIFT } else { egui::Modifiers::COMMAND }, key);
+        for (shift, key, what) in [(true, egui::Key::S, ProjectRequest::SaveAs), (false, egui::Key::S, ProjectRequest::Save), (false, egui::Key::O, ProjectRequest::Open)] {
+            if ctx.input_mut(|i| i.consume_shortcut(&project_key(shift, key))) {
+                self.project_request = Some(what);
+            }
+        }
         self.keys(&ctx);
         egui::Panel::top("segmentation.toolbar").show(ui, |ui| self.toolbar(ui));
         self.read_back();
@@ -1964,6 +2056,7 @@ impl Workspace for SegmentationWorkspace {
         let render_state = frame.wgpu_render_state();
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BACKDROP)).show(ui, |ui| self.views_ui(ui, render_state));
         self.switch_prompt(&ctx);
+        self.offer_prompt(&ctx);
     }
 
     fn title(&self) -> String {
@@ -1984,7 +2077,7 @@ impl Workspace for SegmentationWorkspace {
     }
 
     fn script_idle(&self) -> bool {
-        self.script.is_empty() && self.loading.is_none() && self.running.is_none() && self.fusion_job.is_none() && self.scans.loading.is_none()
+        self.script.is_empty() && self.loading.is_none() && self.running.is_none() && self.fusion_job.is_none() && self.scans.loading.is_none() && self.restoring.is_none() && self.project_request.is_none()
     }
 
     fn agent_tools() -> Vec<polymix_workspace::agent::AgentTool> {

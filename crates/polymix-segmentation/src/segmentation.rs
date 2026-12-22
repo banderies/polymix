@@ -4,8 +4,10 @@
 
 use egui::Color32;
 use mm_segment::Mask;
+use mm_volume::geometry::Geometry;
 use mm_volume::load::LoadedVolume;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Colours for new segments, in the spirit of 3D Slicer's anatomy colours.
 const PALETTE: [[u8; 3]; 12] = [
@@ -186,11 +188,32 @@ struct Snapshot {
     selected: Option<usize>,
 }
 
+/// A label map compressed block by block, to keep or to write later; copies share it.
+#[derive(Clone, PartialEq)]
+pub struct LabelBlocks {
+    blocks: std::sync::Arc<Vec<Block>>,
+    voxels: usize,
+}
+
+impl LabelBlocks {
+    pub fn of(labels: &[u8]) -> Self {
+        Self { blocks: std::sync::Arc::new(labels.par_chunks(BLOCK).map(Block::of).collect()), voxels: labels.len() }
+    }
+
+    /// The label map.
+    pub fn labels(&self) -> Vec<u8> {
+        let mut out = vec![0; self.voxels];
+        out.par_chunks_mut(BLOCK).zip(self.blocks.par_iter()).for_each(|(o, b)| b.restore(o));
+        out
+    }
+}
+
 /// Voxels per block of a snapshot. Blocks are compressed and restored in parallel.
 const BLOCK: usize = 1 << 20;
 
 /// One block of a label map in a snapshot: never much more than a byte per voxel, however
 /// noisy the labels (runs of a thresholded noisy image are a voxel or two long).
+#[derive(PartialEq)]
 enum Block {
     /// Every voxel has this label.
     Same(u8),
@@ -238,6 +261,11 @@ pub struct Segmentation {
     /// Changes when a segment's colour, name or status does, which leaves the labels as they
     /// were (the slice views only colour them again).
     pub style_version: u64,
+    /// Which segmentation of this session it is: `version` starts over with each.
+    pub id: u64,
+    /// The grid it lies on, kept while its image is away (another is being read over it, or
+    /// could not be read).
+    pub grid: Option<Geometry>,
     /// Edited since it was created or saved.
     pub modified: bool,
     undo: Vec<Snapshot>,
@@ -249,14 +277,34 @@ pub struct Segmentation {
 
 impl Segmentation {
     pub fn new(dims: [usize; 3]) -> Self {
-        Self { dims, labels: vec![0; dims.iter().product()], segments: Vec::new(), selected: None, version: 1, version_3d: 1, style_version: 1, modified: false, undo: Vec::new(), redo: Vec::new(), next_colour: 0, counts: None }
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let id = MADE.fetch_add(1, Ordering::Relaxed);
+        Self { id, grid: None, dims, labels: vec![0; dims.iter().product()], segments: Vec::new(), selected: None, version: 1, version_3d: 1, style_version: 1, modified: false, undo: Vec::new(), redo: Vec::new(), next_colour: 0, counts: None }
+    }
+
+    /// One read from a file, with nothing to undo; voxels of labels no segment has are cleared.
+    pub fn restored(dims: [usize; 3], mut labels: Vec<u8>, segments: Vec<Segment>, selected: Option<usize>) -> Self {
+        let mut known = [false; 256];
+        segments.iter().for_each(|s| known[s.label as usize] = true);
+        labels.par_iter_mut().filter(|l| !known[**l as usize]).for_each(|l| *l = 0);
+        Self { next_colour: segments.len(), labels, segments, selected, ..Self::new([0; 3]) }.with_dims(dims)
+    }
+
+    fn with_dims(mut self, dims: [usize; 3]) -> Self {
+        self.dims = dims;
+        self
+    }
+
+    /// The label map as it is, compressed.
+    pub fn label_blocks(&self) -> LabelBlocks {
+        LabelBlocks::of(&self.labels)
     }
 
     /// The labels and segments without the history, to try an edit on (the previews are made
     /// in one pass now; the tests check them against edits of a copy).
     #[cfg(test)]
     pub fn scratch_copy(&self) -> Self {
-        Self { dims: self.dims, labels: self.labels.clone(), segments: self.segments.clone(), selected: self.selected, version: 0, version_3d: 0, style_version: 0, modified: false, undo: Vec::new(), redo: Vec::new(), next_colour: 0, counts: None }
+        Self { id: self.id, grid: self.grid.clone(), dims: self.dims, labels: self.labels.clone(), segments: self.segments.clone(), selected: self.selected, version: 0, version_3d: 0, style_version: 0, modified: false, undo: Vec::new(), redo: Vec::new(), next_colour: 0, counts: None }
     }
 
     pub fn selected_segment(&self) -> Option<&Segment> {

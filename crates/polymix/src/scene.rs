@@ -276,6 +276,11 @@ pub struct Scene {
     pub target: Option<ObjectId>,
     /// The frame the last tool that records one worked in (not saved in projects).
     pub last_tool_frame: Option<ToolFrame>,
+    /// A tool moved this object, made from one of two scans, and was asked to send the
+    /// placement to Segmentation: the workspace does so next (not kept).
+    pub send_placement: Option<([String; 2], glam::DMat4)>,
+    /// The transforms made to the objects while they are tracked (the Transforms browser).
+    pub transforms: crate::transforms::TransformLog,
     /// Grounded parts and the joints between parts (Assemble). Part of the history: undo
     /// puts joints back with the meshes they belong to.
     pub assembly: crate::assembly::Assembly,
@@ -523,6 +528,8 @@ impl Scene {
     fn carry_metadata(&mut self, from: &Scene) {
         self.target = from.target.filter(|&t| self.get(t).is_some());
         self.last_tool_frame = from.last_tool_frame.clone();
+        // A request, not part of the scene: one a snapshot caught was answered long ago.
+        self.send_placement = None;
         self.assembly.selected = from.assembly.selected.filter(|&sel| match sel {
             crate::assembly::Selected::Joint(j) => self.assembly.joint(j).is_some(),
             crate::assembly::Selected::Connection(c) => self.assembly.connection(c).is_some(),

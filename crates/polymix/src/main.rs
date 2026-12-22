@@ -26,6 +26,7 @@ mod side_scroll;
 mod spacemouse;
 mod test_screen;
 mod tools;
+mod transforms;
 mod ui_access;
 mod ui_util;
 mod view_cube;

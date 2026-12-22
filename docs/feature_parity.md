@@ -33,7 +33,7 @@ The ordered work queue is [ROADMAP.md](ROADMAP.md).
 
 | Meshmixer | Polymix | Notes |
 |---|---|---|
-| Open / Save / Save As scene (`.mix`) | ✅ | Own `.polymix` project (zip: manifest + lossless meshes): objects, face groups, vertex colours, patch names, colours, materials, frames, visibility, active object, target, view. ⌘S / ⇧⌘S, File → Open project, drag & drop. `.mix` files are not read |
+| Open / Save / Save As scene (`.mix`) | ✅ | Own `.polymix` project (zip: manifest + lossless meshes): objects, face groups, vertex colours, patch names, colours, materials, frames, visibility, active object, target, view, recorded transforms, the Assembly tab's scene and the Segmentation tab's work (segments of one scan or two, their placement and settings; the images are not copied, their files are read again). ⌘S / ⇧⌘S in the Mesh, Assembly or Segmentation tab saves all of it, as autosave does; opening another project closes the segmentation of the one before, asking first if any of it is unsaved; File → Open project (⌘O in Segmentation), drag & drop. `.mix` files are not read |
 | Import (OBJ, PLY, STL, AMF, 3MF, OFF, MIX) | ✅ / ⚪ | OBJ, PLY, STL, OFF, 3MF, AMF (plain or zipped, volumes → groups) ✅; Meshmixer's .mix ⚪ (Polymix projects instead) |
 | Import → *append or replace* prompt | ✅ | Asked when a scene is open; Preferences: Ask / Append / Replace |
 | Auto-fix prompt when an appended mesh is much smaller/larger/far away | ✅ | Models under 1 or over 10 000 units across: prompt to rescale; Preferences: Ask / Never / Always (factor) |
@@ -98,7 +98,7 @@ The ordered work queue is [ROADMAP.md](ROADMAP.md).
 | "Fusion 360" navigation mode (Shift+MMB tumble, MMB pan, wheel zoom) | ✅ | View → Navigation; default, as in your Meshmixer |
 | — | ✅ | Polymix addition: Custom navigation mode — Preferences → General → Mouse buttons picks Orbit / Pan / Zoom for each middle and right drag, plain, with Shift or with Alt (editing a preset's table switches to Custom) |
 | ViewCube / SteeringWheels | ✅ / ⚪ | Own view cube: click a face, edge or corner for that view, drag to tumble (View → Show view cube); SteeringWheels not planned |
-| 3D mouse (3Dconnexion) | ✅ | Polymix addition: View → 3D mouse… (macOS) |
+| 3D mouse (3Dconnexion) | ✅ | Polymix addition: View → 3D mouse… (macOS). Hold `M`, or a 3D mouse button set to *Hold to move the object*, and the cap moves and turns the active object instead of the view, all six ways at once; letting go keeps it as one undo step, Esc puts it back. Key, speed and whether the same scan's meshes move along: Preferences → 3D mouse → Move the object |
 
 ### Hotbox (Space) — hotkeys.pdf page 5
 
@@ -162,6 +162,7 @@ The ordered work queue is [ROADMAP.md](ROADMAP.md).
 | Edit: Weld Boundaries | ✅ | Close Cracks restricted to the selection's open edges, tolerance in edge lengths |
 | Edit: Tube Handle | ✅ | Curved tube between two selected regions: a smooth loft standing up from each opening along its normal |
 | *(not in Meshmixer)* Edit: Point Pairs | ✅ | Landmark registration: click points on the active object, Shift+click the same places on another object (the k-th with the k-th); least squares over the pairs (Kabsch; Scale it evenly too for rigid + scale), previewed with each pair's distance and the RMS; three pairs not in a line also turn it, one or two only move it. Undo last point (⌫), take a pair out, Clear. Agents: `add_pair` |
+| *(not in Meshmixer)* Edit: Register Centerlines | ✅ | Places one vessel model on another of the same anatomy by their centerlines alone, for scans that share nothing else (T1 post-contrast MRI and cone-beam CT / DSA dural sinuses). Both are traced whole, nothing to pick (`centerline::trace_whole`); `mm_edit::register_curves` looks everywhere, any way round up to a turn limit, for the placement matching the most length of line both ways, so vessels only one scan shows do not pull. Rigid, or with one scale. The ways it fits are listed and previewed, with what speaks against each: another matching about as well, little matched, or loosely held (a single even arc such as the sagittal sinus alone slides along itself, and cannot be settled by centerlines). Can send the placement on to Segmentation |
 | Edit: Align To Target / Attract To Target | ✅ | Align: ICP on the selected (or all) faces, Translate and Rotate / Translate Only. Attract: offset, smooth, normal threshold, preserve mesh / group boundaries, optional refinement (density). Project to Target in Erase & Fill and Smooth Boundary |
 | Edit: Separate (Y) / Duplicate selection | ✅ | |
 | Edit menu hotkeys Join (J), Fit Primitive (P), Bridge (⌘B) | ✅ | |
@@ -252,5 +253,7 @@ branch lengths/diameters (CSV/VTK) · Check for CFD (incl. self-intersections, t
 quality) · Boundary patches + multi-solid STL · Measure cross-section diameter · Virtual
 stent (bare or covered, straightness and stiffness) ·
 crease-angle sharp-edge shading · laser selection on 1M+ triangle meshes · Z-up (RAS) mode ·
-free/turntable camera toggle.
+free/turntable camera toggle · Transforms browser (View → Track transforms: every move, turn and
+scale of an object since, with its matrix to copy, apply to another object or go back before) ·
+Register Centerlines · the active object moved with the 3D mouse.
 

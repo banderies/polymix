@@ -126,6 +126,9 @@ holes and Thicken (M18), which printed flow models need.
       "remember my choice".
 - [x] **M7.4 Project files**: save/open a scene (objects, groups, patch names, view, history-free).
 - [x] **M7.5 Autosave and crash recovery.**
+- [x] **M7.7 One project for every tab**: ⌘S in Mesh, Assembly or Segmentation (and autosave)
+      writes the work of all three; Segmentation's is in `segmentation/`
+      (`polymix_segmentation::SavedWork`), its images by reference.
 - [x] **M7.6 Formats**: AMF import/export; COLLADA, VRML, SMESH export; export selection only;
       Import Bunny / Sphere / Plane.
 - [x] **M7.7 History**: Discard Undo History, Copy.

@@ -1,0 +1,1038 @@
+//! Segmentation's work as a project file keeps it, beside the Mesh and Assembly tabs': for one
+//! scan or two, the segments and their label maps, the crosshair and window, the measurements,
+//! the masking and centerline settings, and how scan 2 is placed on scan 1.
+//!
+//! The images are not copied into the project (they are large, and stay where they are): it
+//! keeps where their files are, and they are read again when it is opened. An image that is not
+//! there any more costs no work: its segments open on an empty image of the same grid, can be
+//! meshed, saved and registered as before, and go back over the image once it is selected in
+//! the Volume tab. The centerline is extracted again; undo steps and comparisons are not kept.
+//!
+//! Entries: `segmentation/work.json`, and a label per voxel (one byte, x fastest) for each scan
+//! in `segmentation/scan_1.labels` and `segmentation/scan_2.labels`.
+
+use crate::effects::{Histogram, Settings};
+use crate::scans::{Pick, Scan};
+use crate::segmentation::{EditableArea, LabelBlocks, Masking, Overwrite, Segment, Segmentation, Status};
+use crate::vessels::{self, VesselResult, Vessels};
+use crate::{SegmentationWorkspace, Source, MAX_VOXELS};
+use anyhow::{bail, Context, Result};
+use egui::Color32;
+use glam::{DMat4, DVec3};
+use mm_image::Motion;
+use mm_volume::geometry::Geometry;
+use mm_volume::load::{load_volume, LoadedVolume};
+use mm_volume::model::Volume;
+use mm_volume::slice::Plane;
+use polymix_imaging::{MeasureTool, ViewState};
+use polymix_workspace::jobs::Job;
+use serde_json::{json, Value};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+const WORK: &str = "segmentation/work.json";
+/// The version of `work.json` written; a newer one is not read.
+const VERSION: u64 = 1;
+
+fn labels_entry(scan: usize) -> String {
+    format!("segmentation/scan_{}.labels", scan + 1)
+}
+
+/// The work of the Segmentation tab at one moment. Copying it copies no label map.
+#[derive(Clone)]
+pub struct SavedWork {
+    about: Value,
+    /// Scan 1's label map, and scan 2's.
+    labels: Vec<LabelBlocks>,
+    /// Which state of the work it is ([`SegmentationWorkspace::work_version`]); work read from
+    /// a file has one of its own.
+    pub version: u64,
+    /// Which state the work itself is in, however it is shown (see
+    /// [`SegmentationWorkspace::work_saved`]).
+    pub content: u64,
+    /// No file the user saved holds it (it was recovered after a crash, or is as it was in the
+    /// tab).
+    pub unsaved: bool,
+}
+
+/// Set in the version of work in the tab, and clear in that of work read from a file.
+const LIVE: u64 = 1 << 63;
+/// In `about`: the work was open when another project was opened beside it.
+const BESIDE: &str = "beside_another_project";
+
+impl std::fmt::Debug for SavedWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "SavedWork({} scan(s), version {})", self.labels.len(), self.version)
+    }
+}
+
+impl SavedWork {
+    /// Hand the project's entries (name, bytes) to `put`, one after the other.
+    pub fn write(&self, put: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+        put(WORK, &serde_json::to_vec_pretty(&self.about)?)?;
+        for (k, l) in self.labels.iter().enumerate() {
+            put(&labels_entry(k), &l.labels())?;
+        }
+        Ok(())
+    }
+
+    /// Read them back through `get` (an entry's bytes, if there); `None` when the project has
+    /// no segmentation work.
+    pub fn read(get: &mut dyn FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Option<Self>> {
+        let Some(text) = get(WORK)? else { return Ok(None) };
+        let about: Value = serde_json::from_slice(&text).context("the project's segmentation cannot be read")?;
+        if about["version"].as_u64().is_none_or(|v| v > VERSION) {
+            bail!("the project's segmentation was saved by a newer Polymix");
+        }
+        let scans = about["scans"].as_array().filter(|s| (1..=2).contains(&s.len())).context("the project's segmentation has no scans")?;
+        let mut labels = Vec::new();
+        for (k, s) in scans.iter().enumerate() {
+            let g = geometry(s)?;
+            let bytes = get(&labels_entry(k))?.with_context(|| format!("the project is missing scan {}'s label map", k + 1))?;
+            if Some(bytes.len()) != voxels(&g) {
+                bail!("scan {}'s label map does not have the size of its grid", k + 1);
+            }
+            labels.push(LabelBlocks::of(&bytes));
+        }
+        static READ: AtomicU64 = AtomicU64::new(1);
+        Ok(Some(Self { about, labels, version: READ.fetch_add(1, Ordering::Relaxed), content: 0, unsaved: false }))
+    }
+
+    /// This work for an autosave that holds the objects of another project just opened: said
+    /// when it is recovered.
+    pub fn beside_another_project(mut self) -> Self {
+        self.about[BESIDE] = true.into();
+        self
+    }
+
+    /// The same images' grids, segments and measurements, placed the same.
+    fn same_as(&self, o: &Self) -> bool {
+        let scans = |w: &Self| w.about["scans"].as_array().cloned().unwrap_or_default();
+        let (a, b) = (scans(self), scans(o));
+        let place = |w: &Self| w.about["two_scans"]["scan_2_world_to_scan_1_columns"].clone();
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| ["grid", "segments", "measurements"].iter().all(|k| a[k] == b[k])) && place(self) == place(o) && self.labels == o.labels
+    }
+}
+
+fn voxels(g: &Geometry) -> Option<usize> {
+    g.dims[0].checked_mul(g.dims[1])?.checked_mul(g.dims[2])
+}
+
+/// No segments, on `v`'s grid as far as its header tells.
+pub(crate) fn nothing_on(v: &Volume) -> Segmentation {
+    let g = v.geometry.clone().filter(|g| voxels(g).is_some_and(|n| (1..=MAX_VOXELS).contains(&n)));
+    let g = g.unwrap_or_else(|| Geometry::from_axes([1; 4], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO));
+    let mut seg = Segmentation::new([g.dims[0], g.dims[1], g.dims[2]]);
+    seg.grid = Some(g);
+    seg
+}
+
+fn geometry(scan: &Value) -> Result<Geometry> {
+    let g: Geometry = serde_json::from_value(scan["grid"].clone()).context("a scan's grid cannot be read")?;
+    let m = g.matrix();
+    if !m.is_finite() || m.determinant().abs() < 1e-12 || g.dims[..3].contains(&0) || voxels(&g).is_none_or(|n| n > MAX_VOXELS) {
+        bail!("a scan's grid makes no sense");
+    }
+    Ok(g)
+}
+
+/// The numbers of a JSON array, when it has just `N`.
+fn nums<const N: usize>(v: &Value) -> Option<[f64; N]> {
+    v.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()
+}
+
+fn label_of(v: &Value) -> Option<u8> {
+    v.as_u64().and_then(|l| u8::try_from(l).ok()).filter(|l| *l > 0)
+}
+
+/// What a scan is written from: the one in the views (the workspace's fields), or the other.
+struct ScanRef<'a> {
+    source: &'a Source,
+    /// Its image's, or while that is being read or could not be, the segments'.
+    grid: &'a Geometry,
+    seg: &'a Segmentation,
+    state: Option<&'a ViewState>,
+    masking: &'a Masking,
+    settings: Option<&'a Settings>,
+    vessels: &'a Vessels,
+    measure: &'a polymix_imaging::Measurements,
+}
+
+impl ScanRef<'_> {
+    fn json(&self) -> Value {
+        // Where the image is; not what its header says of the patient.
+        let image = self.source.image.as_ref().map(|v| {
+            let mut v = Volume::clone(v);
+            (v.fields, v.warnings, v.patient) = (Vec::new(), Vec::new(), None);
+            serde_json::to_value(v).unwrap_or(Value::Null)
+        });
+        let (area, area_label) = match self.masking.area {
+            EditableArea::Everywhere => ("everywhere", None),
+            EditableArea::InsideAll => ("inside_all", None),
+            EditableArea::InsideVisible => ("inside_visible", None),
+            EditableArea::OutsideAll => ("outside_all", None),
+            EditableArea::OutsideVisible => ("outside_visible", None),
+            EditableArea::Inside(l) => ("inside", Some(l)),
+            EditableArea::Outside(l) => ("outside", Some(l)),
+        };
+        let v = self.vessels;
+        json!({
+            "name": self.source.label,
+            "image": image,
+            "save_dir": self.source.save_dir,
+            "grid": self.grid,
+            "segments": self.seg.segments.iter().map(|s| json!({
+                "name": s.name,
+                "colour": [s.colour.r(), s.colour.g(), s.colour.b()],
+                "visible": s.visible,
+                "label": s.label,
+                "status": s.status.key(),
+            })).collect::<Vec<_>>(),
+            "selected": self.seg.selected,
+            "cursor": self.state.map(|s| s.cursor.to_array()),
+            "window": self.state.map(|s| [s.window.0, s.window.1]),
+            "threshold": self.settings.map(|s| [s.threshold.0, s.threshold.1]),
+            "masking": {
+                "area": area,
+                "area_label": area_label,
+                "intensity": self.masking.intensity.map(|(a, b)| [a, b]),
+                "overwrite": match self.masking.overwrite { Overwrite::All => "all", Overwrite::Visible => "visible", Overwrite::None => "none" },
+            },
+            "measurements": self.measure.items.iter().map(|m| json!({
+                "tool": m.tool.key(),
+                "plane": m.plane.label(),
+                "slice": m.slice,
+                "points": m.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "centerline": {
+                "min_branch_mm": v.min_branch_mm,
+                "max_branches": v.max_branches,
+                "pieces": v.pieces,
+                "step_mm": v.step_mm,
+                "ends": v.ends.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                // The segment it was extracted from, as it is.
+                "of": v.result.as_ref().filter(|r| r.version == self.seg.version).map(|r| r.label),
+            },
+        })
+    }
+
+    /// The segments, measurements and centerline ends: what takes work to make again.
+    fn hash_content(&self, h: &mut impl Hasher) {
+        (self.seg.id, self.seg.version, self.seg.style_version).hash(h);
+        for s in &self.seg.segments {
+            (&s.name, s.colour.to_array(), s.label, s.status.key()).hash(h);
+        }
+        for m in &self.measure.items {
+            (m.tool.key(), m.plane.label(), m.slice).hash(h);
+            hash_points(&m.points, h);
+        }
+        hash_points(&self.vessels.ends, h);
+    }
+
+    /// Everything [`Self::json`] writes.
+    fn hash(&self, h: &mut impl Hasher) {
+        self.hash_content(h);
+        (&self.source.name, &self.source.label, &self.source.first_file, &self.source.save_dir, self.seg.selected).hash(h);
+        self.seg.segments.iter().for_each(|s| s.visible.hash(h));
+        if let Some(s) = self.state {
+            hash_points(&[s.cursor], h);
+            (s.window.0.to_bits(), s.window.1.to_bits()).hash(h);
+        }
+        self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
+        format!("{:?}", self.masking).hash(h);
+        let v = self.vessels;
+        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version))).hash(h);
+    }
+}
+
+fn hash_points(points: &[DVec3], h: &mut impl Hasher) {
+    points.len().hash(h);
+    points.iter().for_each(|p| p.to_array().map(f64::to_bits).hash(h));
+}
+
+/// What a project just opened holds for this tab (`None`: nothing), which waits for the user to
+/// say whether it replaces their unsaved work, and the image selected in the Volume tab then.
+pub(crate) type Offer = (Option<SavedWork>, Option<Source>);
+
+/// A project's work being read: the images again, from their files.
+pub(crate) struct Restoring {
+    job: Job<Vec<Read>>,
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    work: SavedWork,
+}
+
+impl Restoring {
+    pub fn progress(&self) -> f32 {
+        f32::from_bits(self.progress.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A scan read: its image (empty when `missing` says why), labels and centerline.
+struct Read {
+    volume: LoadedVolume,
+    hist: Histogram,
+    seg: Segmentation,
+    centerline: Option<VesselResult>,
+    missing: Option<String>,
+}
+
+fn read_segments(v: &Value) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    for s in v.as_array().into_iter().flatten() {
+        let Some(label) = label_of(&s["label"]).filter(|l| out.iter().all(|x| x.label != *l)) else { continue };
+        let [r, g, b] = nums::<3>(&s["colour"]).unwrap_or([128.0, 174.0, 128.0]).map(|c| c as u8);
+        out.push(Segment {
+            name: s["name"].as_str().map_or_else(|| format!("Segment_{label}"), str::to_string),
+            colour: Color32::from_rgb(r, g, b),
+            visible: s["visible"].as_bool().unwrap_or(true),
+            label,
+            status: Status::ALL.into_iter().find(|x| s["status"] == x.key()).unwrap_or_default(),
+        });
+    }
+    out
+}
+
+fn read_vessels(v: &Value) -> Vessels {
+    let d = Vessels::default();
+    Vessels {
+        min_branch_mm: v["min_branch_mm"].as_f64().map_or(d.min_branch_mm, |x| x.clamp(0.5, 200.0)),
+        max_branches: v["max_branches"].as_u64().map(|n| n as usize),
+        pieces: v["pieces"].as_u64().map_or(1, |n| n.clamp(1, 50) as usize),
+        step_mm: v["step_mm"].as_f64().map_or(d.step_mm, |x| x.clamp(0.1, 10.0)),
+        ends: v["ends"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect(),
+        ..d
+    }
+}
+
+fn read_masking(v: &Value) -> Masking {
+    let l = label_of(&v["area_label"]);
+    let area = match (v["area"].as_str().unwrap_or(""), l) {
+        ("inside_all", _) => EditableArea::InsideAll,
+        ("inside_visible", _) => EditableArea::InsideVisible,
+        ("outside_all", _) => EditableArea::OutsideAll,
+        ("outside_visible", _) => EditableArea::OutsideVisible,
+        ("inside", Some(l)) => EditableArea::Inside(l),
+        ("outside", Some(l)) => EditableArea::Outside(l),
+        _ => EditableArea::Everywhere,
+    };
+    let overwrite = match v["overwrite"].as_str() {
+        Some("visible") => Overwrite::Visible,
+        Some("none") => Overwrite::None,
+        _ => Overwrite::All,
+    };
+    Masking { area, intensity: nums::<2>(&v["intensity"]).map(|[a, b]| (a as f32, b as f32)), overwrite }
+}
+
+/// Read scan `about` with its label map (in a job).
+fn read_scan(about: &Value, labels: &LabelBlocks, going: &(dyn Fn(f32) -> bool + Sync)) -> Result<Read> {
+    let grid = geometry(about)?;
+    let dims = [grid.dims[0], grid.dims[1], grid.dims[2]];
+    let image: Option<Volume> = serde_json::from_value(about["image"].clone()).ok();
+    let read = match &image {
+        None => Err("where its image is was not saved".to_string()),
+        Some(v) => match load_volume(v, MAX_VOXELS, &|f| going(0.9 * f)) {
+            Ok(l) if l.dims == dims => Ok(l),
+            Ok(_) => Err("its image has another size than when the project was saved".into()),
+            Err(e) => Err(format!("{e:#}")),
+        },
+    };
+    if !going(0.9) {
+        bail!("cancelled");
+    }
+    let (volume, missing) = match read {
+        Ok(v) => (v, None),
+        // An empty image of the same grid, so that the segments are there to work with.
+        Err(why) => (LoadedVolume::from_values(about["name"].as_str().unwrap_or("image"), dims, vec![0.0; dims.iter().product()], grid), Some(why)),
+    };
+    let segments = read_segments(&about["segments"]);
+    let selected = about["selected"].as_u64().map(|k| k as usize).filter(|k| *k < segments.len());
+    let seg = Segmentation::restored(dims, labels.labels(), segments, selected);
+    // The centerline again, from the same segment with the same settings.
+    let v = read_vessels(&about["centerline"]);
+    let centerline = label_of(&about["centerline"]["of"]).filter(|l| seg.index_of(*l).is_some()).and_then(|label| {
+        let mask = seg.mask_of(label);
+        vessels::extract(&mask, &volume.geometry, &v.params(), v.step_mm, label, seg.version, &|f| going(0.9 + 0.1 * f)).ok()
+    });
+    Ok(Read { hist: Histogram::of(&volume, 256), volume, seg, centerline, missing })
+}
+
+impl SegmentationWorkspace {
+    /// The scan in the views, for writing.
+    fn scan_here(&self) -> Option<ScanRef<'_>> {
+        let seg = self.seg.as_ref()?;
+        Some(ScanRef {
+            source: self.source.as_ref()?,
+            grid: self.volume.as_ref().map(|v| &v.geometry).or(seg.grid.as_ref())?,
+            seg,
+            state: self.state.as_ref(),
+            masking: &self.masking,
+            settings: self.settings.as_ref(),
+            vessels: &self.vessels,
+            measure: &self.measure,
+        })
+    }
+
+    /// Scan 1 and, if there is one, scan 2.
+    fn scan_refs(&self) -> Vec<ScanRef<'_>> {
+        let here = self.scan_here();
+        let other = self.scans.other.as_deref().and_then(|o| {
+            let seg = o.seg.as_ref()?;
+            let grid = o.volume.as_ref().map(|v| &v.geometry).or(seg.grid.as_ref())?;
+            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, measure: &o.measure })
+        });
+        let both = if self.scans.editing_second { [other, here] } else { [here, other] };
+        both.into_iter().flatten().collect()
+    }
+
+    /// Which state the work is in: another after every change worth saving. `None` when there
+    /// is no work to save (an image merely looked at is not).
+    pub fn work_version(&self) -> Option<u64> {
+        // A project's work being read is still that project's.
+        if let Some(w) = self.waiting_work() {
+            return Some(w.version);
+        }
+        let scans = self.scan_refs();
+        if scans.len() < 2 && scans.iter().all(|s| s.seg.segments.is_empty() && s.measure.items.is_empty()) {
+            return None;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        scans.iter().for_each(|s| s.hash(&mut h));
+        let s = &self.scans;
+        (s.editing_second, s.meshes_on_first, s.pick[0].key(), s.pick[1].key(), s.motion.key()).hash(&mut h);
+        let p = &s.line_params;
+        (s.search_mm.to_bits(), p.search, p.max_turn_deg.to_bits(), p.scale, p.agree_mm.to_bits(), s.show, s.look.fade.to_bits()).hash(&mut h);
+        s.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
+        Some(h.finish() | LIVE)
+    }
+
+    fn waiting_work(&self) -> Option<&SavedWork> {
+        self.restoring.as_ref().map(|r| &r.work)
+    }
+
+    /// Which state the work itself is in: not how it is shown, nor the tools' settings.
+    fn content(&self) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        self.scan_refs().iter().for_each(|s| s.hash_content(&mut h));
+        self.scans.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
+        h.finish()
+    }
+
+    /// There is work here that no file holds: segments edited since they were saved, or
+    /// measurements or a placement of scan 2 that the last project does not have.
+    fn has_unsaved_work(&self) -> bool {
+        if let Some(r) = &self.restoring {
+            return r.work.unsaved;
+        }
+        let scans = self.scan_refs();
+        let placed = scans.len() == 2 && !self.scans.undo.is_empty();
+        (placed || scans.iter().any(|s| (s.seg.modified && !s.seg.segments.is_empty()) || !s.measure.items.is_empty())) && self.in_project != Some(self.content())
+    }
+
+    /// It waits for the user to say whether an opened project replaces the unsaved work here.
+    /// Until then that project cannot be saved: it is not settled what it holds.
+    pub fn asking(&self) -> bool {
+        self.offered.is_some()
+    }
+
+    /// The work as it is now, for a project file.
+    pub fn work(&self) -> Option<SavedWork> {
+        let version = self.work_version()?;
+        if let Some(w) = self.waiting_work() {
+            return Some(w.clone());
+        }
+        let scans = self.scan_refs();
+        let s = &self.scans;
+        let p = &s.line_params;
+        let about = json!({
+            "version": VERSION,
+            "scans": scans.iter().map(ScanRef::json).collect::<Vec<_>>(),
+            "two_scans": (scans.len() == 2).then(|| json!({
+                "scan_in_views": if s.editing_second { 2 } else { 1 },
+                "scan_2_world_to_scan_1_columns": s.pose.to_cols_array(),
+                "scan_2_meshes_on_scan_1": s.meshes_on_first,
+                "register_with": [s.pick[0].key(), s.pick[1].key()],
+                "motion": s.motion.key(),
+                "search_mm": s.search_mm,
+                "centerlines": {"search_everywhere": p.search, "max_turn_deg": p.max_turn_deg, "scale": p.scale, "agree_mm": p.agree_mm},
+                "show": s.show,
+                "fade": s.look.fade,
+            })),
+        });
+        Some(SavedWork { about, labels: scans.iter().map(|s| s.seg.label_blocks()).collect(), version, content: self.content(), unsaved: self.has_unsaved_work() })
+    }
+
+    /// A saved project holds the work with this [`SavedWork::content`]: if that is what is here
+    /// (seen from elsewhere since, perhaps), it is not lost by closing it.
+    pub fn work_saved(&mut self, content: u64) {
+        if self.waiting_work().is_none() && self.content() == content {
+            let other = self.scans.other.as_mut().and_then(|o| o.seg.as_mut());
+            self.seg.iter_mut().chain(other).for_each(|s| s.modified = false);
+            self.in_project = Some(self.content());
+        }
+    }
+
+    /// Take up the work of a project just opened (`None`: it has none, and the work open here
+    /// is not its): at once when nothing unsaved is open, else after asking (then true).
+    /// `selected`: the image selected in the Volume tab, which does not replace the project's
+    /// until another is.
+    pub fn open_work(&mut self, work: Option<SavedWork>, selected: Option<&Volume>, ctx: &egui::Context) -> bool {
+        // The Mesh tab's work was recovered, and with it what there was here then: what is open
+        // here now may be newer, saved or not.
+        let recovered = work.as_ref().filter(|w| w.unsaved).zip(self.work());
+        if recovered.as_ref().is_some_and(|(w, here)| w.same_as(here)) {
+            return self.asking();
+        }
+        let ask = recovered.is_some() || self.has_unsaved_work();
+        let offer = (work, selected.map(|v| Source::new(v, &v.name, None)));
+        if ask {
+            self.offered = Some(offer);
+        } else {
+            self.take_up(offer, ctx);
+        }
+        self.asking()
+    }
+
+    fn take_up(&mut self, (work, selected): Offer, ctx: &egui::Context) {
+        match work {
+            Some(w) => self.restore(w, selected, ctx),
+            None if self.work_version().is_some() => {
+                self.close_work();
+                self.say("The project opened has no segmentation: the one open before is closed", false);
+            }
+            None => self.offered = None,
+        }
+    }
+
+    /// Close the scans open and all that belongs to them.
+    fn close_work(&mut self) {
+        self.offered = None;
+        self.restoring = None;
+        self.scans = crate::scans::Scans::default();
+        self.forget_volume(false);
+        self.source = None;
+        self.loading = None;
+        self.in_project = None;
+    }
+
+    /// Replace what is open with `work` (its images are read in the background).
+    pub(crate) fn restore(&mut self, work: SavedWork, selected: Option<Source>, ctx: &egui::Context) {
+        self.close_work();
+        self.declined = selected;
+        let (progress, cancel) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (p, c, w) = (progress.clone(), cancel.clone(), work.clone());
+        let job = Job::spawn("Opening the segmentation", ctx.clone(), move |_| {
+            let scans = w.about["scans"].as_array().cloned().unwrap_or_default();
+            let n = scans.len().max(1) as f32;
+            scans
+                .iter()
+                .zip(&w.labels)
+                .enumerate()
+                .map(|(k, (about, labels))| {
+                    read_scan(about, labels, &|f| {
+                        p.store(((k as f32 + f.clamp(0.0, 1.0)) / n).to_bits(), Ordering::Relaxed);
+                        !c.load(Ordering::Relaxed)
+                    })
+                    .with_context(|| format!("scan {}", k + 1))
+                })
+                .collect()
+        });
+        self.restoring = Some(Restoring { job, progress, cancel, work });
+    }
+
+    /// Whether a project's segmentation could not be opened since the last call.
+    pub fn take_not_opened(&mut self) -> bool {
+        std::mem::take(&mut self.not_opened)
+    }
+
+    /// The project's images read: its work is taken up.
+    pub(crate) fn poll_restoring(&mut self) {
+        let Some(r) = self.restoring.as_ref().and_then(|r| r.job.poll()) else { return };
+        let work = self.restoring.take().map(|r| r.work.clone()).expect("polled");
+        let read = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.not_opened = true;
+                return self.say(format!("The project's segmentation could not be opened: {e:#}"), true);
+            }
+        };
+        let (abouts, mut missing) = (work.about["scans"].as_array().cloned().unwrap_or_default(), Vec::new());
+        let mut scans = Vec::new();
+        for (about, r) in abouts.iter().zip(read) {
+            let name = about["name"].as_str().unwrap_or("image").to_string();
+            if let Some(why) = &r.missing {
+                missing.push(format!("{name}: {why}"));
+            }
+            let image: Option<Volume> = serde_json::from_value(about["image"].clone()).ok();
+            let dir = about["save_dir"].as_str().map(PathBuf::from);
+            let source = match &image {
+                Some(v) => Source::new(v, &name, dir),
+                None => Source { name: name.clone(), first_file: None, files: 0, label: name.clone(), volumes: 1, save_dir: dir, image: None, missing: false },
+            };
+            scans.push(self.restored_scan(about, r, source));
+        }
+        for s in scans.iter_mut().filter_map(|s: &mut Scan| s.seg.as_mut()) {
+            s.modified = work.unsaved;
+        }
+        let mut scans = scans.into_iter();
+        let Some(mut first) = scans.next() else { return };
+        self.exchange(&mut first);
+        self.scans.other = scans.next().map(Box::new);
+        let t = &work.about["two_scans"];
+        if self.scans.other.is_some() {
+            let s = &mut self.scans;
+            if let Some(m) = nums::<16>(&t["scan_2_world_to_scan_1_columns"]).map(|m| DMat4::from_cols_array(&m)).filter(|m| m.is_finite() && m.determinant().abs() > 1e-9) {
+                s.pose = m;
+            }
+            s.meshes_on_first = t["scan_2_meshes_on_scan_1"].as_bool().unwrap_or(true);
+            for n in 0..2 {
+                s.pick[n] = t["register_with"][n].as_str().and_then(|k| k.parse().ok()).map_or(Pick::Visible, Pick::Label);
+            }
+            s.motion = Motion::ALL.into_iter().find(|m| t["motion"] == m.key()).unwrap_or(s.motion);
+            s.search_mm = t["search_mm"].as_f64().unwrap_or(0.0).clamp(0.0, 60.0);
+            let (p, l) = (&mut s.line_params, &t["centerlines"]);
+            p.search = l["search_everywhere"].as_bool().unwrap_or(p.search);
+            p.scale = l["scale"].as_bool().unwrap_or(p.scale);
+            p.max_turn_deg = l["max_turn_deg"].as_f64().unwrap_or(p.max_turn_deg).clamp(5.0, 180.0);
+            p.agree_mm = l["agree_mm"].as_f64().unwrap_or(p.agree_mm).clamp(0.25, 5.0);
+            s.show = t["show"].as_bool().unwrap_or(true);
+            s.look.fade = t["fade"].as_f64().map_or(0.5, |f| f.clamp(0.0, 1.0) as f32);
+            if t["scan_in_views"] == 2 {
+                // (The crosshair as it was left there, not carried over from scan 1.)
+                let at = self.scans.other.as_ref().and_then(|o| o.state.as_ref()).map(|s| s.cursor);
+                let _ = self.switch_scan();
+                if let (Some(s), Some(at)) = (&mut self.state, at) {
+                    s.cursor = at;
+                }
+            }
+        }
+        self.wants_choices = true;
+        self.in_project = (!work.unsaved).then(|| self.content());
+        if missing.is_empty() && work.about[BESIDE] == true {
+            self.say("Recovered your segmentation. The objects recovered with it are of another project, opened just before", false);
+        } else if missing.is_empty() {
+            self.say("Opened the project's segmentation", false);
+        } else {
+            self.say(format!("Opened the project's segments, but an image was not found, and is shown empty ({}). To bring it back, add its folder in the Volume tab and select it", missing.join("; ")), true);
+        }
+    }
+
+    fn restored_scan(&self, about: &Value, r: Read, mut source: Source) -> Scan {
+        source.missing = r.missing.is_some();
+        let mut state = ViewState::new(&r.volume);
+        if let Some(c) = nums::<3>(&about["cursor"]) {
+            state.cursor = DVec3::from_array([0, 1, 2].map(|a| c[a].clamp(0.0, r.volume.dims[a] as f64 - 1.0)));
+        }
+        if let Some([c, w]) = nums::<2>(&about["window"]).filter(|w| w[1] > 0.0) {
+            state.window = (c, w);
+        }
+        let mut settings = Settings::for_volume(&r.volume, &r.hist);
+        if let Some([a, b]) = nums::<2>(&about["threshold"]) {
+            settings.threshold = (a as f32, b as f32);
+        }
+        let mut measure = polymix_imaging::Measurements::default();
+        for m in about["measurements"].as_array().into_iter().flatten() {
+            let Some(tool) = MeasureTool::ALL.into_iter().find(|t| m["tool"] == t.key()) else { continue };
+            let Some(plane) = [Plane::Axial, Plane::Sagittal, Plane::Coronal].into_iter().find(|p| m["plane"] == p.label()) else { continue };
+            let points: Vec<DVec3> = m["points"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
+            let slice = m["slice"].as_u64().unwrap_or(0) as usize;
+            let axis = mm_volume::slice::plane_axes(&r.volume.geometry, plane).slice;
+            if points.len() == tool.points() && slice < r.volume.dims[axis] {
+                measure.items.push(polymix_imaging::measure::measure(&r.volume, tool, plane, slice, points));
+            }
+        }
+        let mut vessels = read_vessels(&about["centerline"]);
+        vessels.result = r.centerline;
+        let mut scan = Scan::loaded(r.volume, source);
+        scan.seg = Some(r.seg);
+        scan.state = Some(state);
+        scan.settings = Some(settings);
+        scan.masking = read_masking(&about["masking"]);
+        scan.vessels = vessels;
+        scan.measure = measure;
+        scan
+    }
+
+    /// Whether to replace unsaved work by an opened project's.
+    pub(crate) fn offer_prompt(&mut self, ctx: &egui::Context) {
+        let Some((work, _)) = &self.offered else { return };
+        let (title, text, take) = match work {
+            Some(w) if w.unsaved => ("Go back to the recovered segmentation?", "The scene recovered holds segmentation work too, as it was when it was autosaved. What is open here differs from it, and may be newer.", "Discard mine and go back"),
+            Some(_) => ("Open the project's segmentation?", "The project just opened holds segmentation work too, and the work open here is not saved.", "Discard mine and open the project's"),
+            None => ("Keep the segmentation open here?", "The project just opened has no segmentation, and the work open here is not saved.", "Discard mine"),
+        };
+        let mut answer = None;
+        egui::Window::new(title).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0)).collapsible(false).resizable(false).fade_in(false).show(ctx, |ui| {
+            ui.label(text);
+            ui.horizontal(|ui| {
+                if ui.button(take).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep mine").on_hover_text("Saving the project then saves your work in it, in place of its own").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(open) = answer {
+            self.answer_offer(open, ctx);
+        }
+    }
+
+    pub(crate) fn answer_offer(&mut self, open: bool, ctx: &egui::Context) {
+        if let Some(offer) = self.offered.take().filter(|_| open) {
+            self.take_up(offer, ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scans::tests::{act, scan, segment_vessels};
+    use glam::DMat3;
+    use polymix_workspace::Workspace;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    /// `vol` as an image file and its entry, as the Volume tab has it.
+    fn on_disk(dir: &Path, name: &str, vol: &LoadedVolume) -> Volume {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        mm_volume::write::nifti(&path, mm_volume::write::Data::F32(&vol.values), vol.dims, &vol.geometry, "", mm_volume::write::Intent::None).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mm_volume::scan::Found::Volume(v) = mm_volume::scan::classify(&path, size) else { panic!("an image") };
+        *v
+    }
+
+    /// Tick until nothing is loading.
+    fn settle(ws: &mut SegmentationWorkspace, ctx: &egui::Context) {
+        for _ in 0..4000 {
+            ws.tick(ctx, true);
+            if ws.loading.is_none() && ws.restoring.is_none() && ws.running.is_none() && ws.scans.loading.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        panic!("still busy");
+    }
+
+    fn first() -> LoadedVolume {
+        scan("mri", [56, 52, 40], 0.8, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::new(0.0, -2.0, 0.0), DMat4::IDENTITY)
+    }
+
+    fn second() -> LoadedVolume {
+        let r = DMat3::from_axis_angle(DVec3::new(1.0, 1.0, 0.2).normalize(), 0.5);
+        scan("cbct", [72, 72, 60], 0.5, [r.x_axis, r.y_axis, r.z_axis], DVec3::new(1.0, -3.0, 2.0), DMat4::IDENTITY)
+    }
+
+    /// Through a project's entries and back.
+    fn through_a_file(w: &SavedWork) -> SavedWork {
+        let mut entries = BTreeMap::new();
+        w.write(&mut |n, b| {
+            entries.insert(n.to_string(), b.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        SavedWork::read(&mut |n| Ok(entries.get(n).cloned())).unwrap().expect("there")
+    }
+
+    fn labels(ws: &SegmentationWorkspace) -> Vec<Vec<u8>> {
+        ws.scan_refs().iter().map(|s| s.seg.labels.clone()).collect()
+    }
+
+    fn scratch(what: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("polymix-saved-{what}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn two_scans_come_back_as_they_were() {
+        let (dir, ctx) = (scratch("two"), egui::Context::default());
+        let (v1, v2) = (on_disk(&dir, "mri.nii", &first()), on_disk(&dir, "cbct.nii", &second()));
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v1, "MRI", Some(dir.clone()), &ctx);
+        settle(&mut ws, &ctx);
+        assert!(ws.work_version().is_none() && ws.work().is_none(), "an image merely looked at is no work");
+        segment_vessels(&mut ws);
+        let k = ws.seg.as_mut().unwrap().add_segment(Some("sinus, left".into())).unwrap();
+        ws.seg.as_mut().unwrap().segments[k].visible = false;
+        ws.seg.as_mut().unwrap().segments[k].colour = Color32::from_rgb(1, 2, 3);
+        ws.finish_second(load_volume(&v2, MAX_VOXELS, &|_| true), Source::new(&v2, "CBCT", None));
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 2})).unwrap();
+        segment_vessels(&mut ws);
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen", "max_branches": 3})).unwrap();
+        ws.scans.set_pose(DMat4::from_translation(DVec3::new(3.0, 4.0, 5.0)) * DMat4::from_rotation_x(0.2));
+        ws.state.as_mut().unwrap().cursor = DVec3::new(10.0, 20.0, 30.0);
+        ws.state.as_mut().unwrap().window = (150.0, 333.0);
+        ws.masking.area = EditableArea::InsideVisible;
+        // Each change is another state.
+        let version = ws.work_version().unwrap();
+        ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
+        assert_ne!(ws.work_version(), Some(version));
+        let work = ws.work().unwrap();
+        assert_eq!(Some(work.version), ws.work_version());
+
+        let mut back = SegmentationWorkspace::new(&ctx, None);
+        back.open_work(Some(through_a_file(&work)), Some(&v1), &ctx);
+        // While its images are read the work is there to be saved again, whole.
+        let meanwhile = back.work().expect("the project's");
+        assert_eq!(meanwhile.about, work.about);
+        // What is selected in the Volume tab does not replace it.
+        back.show_volume(&v1, "MRI", None, &ctx);
+        settle(&mut back, &ctx);
+        back.show_volume(&v1, "MRI", None, &ctx);
+        settle(&mut back, &ctx);
+        assert_eq!(labels(&back), labels(&ws));
+        assert!(back.scans.editing_second && back.source.as_ref().unwrap().label == "CBCT");
+        assert_eq!(*back.volume.as_ref().unwrap().values, *ws.volume.as_ref().unwrap().values);
+        assert!(back.scans.pose.abs_diff_eq(ws.scans.pose, 1e-12));
+        assert_eq!(back.scans.meshes_on_first, ws.scans.meshes_on_first);
+        let s = back.state.as_ref().unwrap();
+        assert_eq!((s.cursor, s.window), (DVec3::new(10.0, 20.0, 30.0), (150.0, 333.0)));
+        assert_eq!(back.masking.area, EditableArea::InsideVisible);
+        let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
+        assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
+        // Saved again, it is the same but for the moment (nothing is lost by a second round).
+        let again = back.work().unwrap();
+        for (a, b) in [(&again.about["scans"], &work.about["scans"]), (&again.about["two_scans"], &work.about["two_scans"])] {
+            assert_eq!(a, b);
+        }
+        assert!(!back.seg.as_ref().unwrap().modified, "in a project already");
+        act(&mut back, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
+        let g = &back.seg.as_ref().unwrap().segments[1];
+        assert_eq!((g.name.as_str(), g.visible, g.colour), ("sinus, left", false, Color32::from_rgb(1, 2, 3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segments_whose_image_is_gone_wait_for_it() {
+        let (dir, ctx) = (scratch("gone"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let work = through_a_file(&ws.work().unwrap());
+        std::fs::rename(dir.join("mri.nii"), dir.join("elsewhere.nii")).unwrap();
+        let mut back = SegmentationWorkspace::new(&ctx, None);
+        back.open_work(Some(work), None, &ctx);
+        settle(&mut back, &ctx);
+        assert_eq!(labels(&back), labels(&ws));
+        assert!(back.source.as_ref().unwrap().missing);
+        assert!(back.message.as_ref().is_some_and(|m| m.1 && m.0.contains("not found")), "{:?}", back.message);
+        // Saved like that, the project still knows its image.
+        assert_eq!(back.work().unwrap().about["scans"][0]["image"], ws.work().unwrap().about["scans"][0]["image"]);
+        // It turns up again and is selected: the segments go back over it.
+        std::fs::rename(dir.join("elsewhere.nii"), dir.join("mri.nii")).unwrap();
+        back.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut back, &ctx);
+        assert!(!back.source.as_ref().unwrap().missing);
+        assert_eq!(*back.volume.as_ref().unwrap().values, *ws.volume.as_ref().unwrap().values);
+        assert_eq!(labels(&back), labels(&ws));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_segments_are_not_replaced_without_asking() {
+        let (dir, ctx) = (scratch("ask"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let mut theirs = ws.work().unwrap();
+        ws.seg.as_mut().unwrap().segments[0].name = "mine".into();
+        for keep in [true, false] {
+            let mine = ws.work_version();
+            // (Asked again for another project opened meanwhile.)
+            for _ in 0..2 {
+                assert!(ws.open_work(Some(theirs.clone()), None, &ctx));
+                assert!(ws.asking() && ws.restoring.is_none());
+            }
+            assert_eq!(ws.work_version(), mine, "an autosave holds what no file does");
+            ws.answer_offer(!keep, &ctx);
+            settle(&mut ws, &ctx);
+            assert_eq!(ws.seg.as_ref().unwrap().segments[0].name, if keep { "mine" } else { "lumen" });
+        }
+        // Saved in a project they are not asked about; recovered after a crash they are.
+        let seg = ws.seg.as_mut().unwrap();
+        (seg.segments[0].name, seg.modified) = ("mine".into(), true);
+        ws.work_saved(1);
+        assert!(ws.seg.as_ref().unwrap().modified, "that was another state");
+        let content = ws.work().unwrap().content;
+        // (Seen from elsewhere since, it is still that work.)
+        ws.state.as_mut().unwrap().cursor.x += 1.0;
+        ws.work_saved(content);
+        assert!(!ws.has_unsaved_work());
+        // What is recovered may be older than what is open, saved or not.
+        theirs.unsaved = true;
+        assert!(ws.open_work(Some(theirs.clone()), None, &ctx));
+        ws.answer_offer(true, &ctx);
+        assert!(ws.restoring.is_some());
+        settle(&mut ws, &ctx);
+        // Recovered again it is what is open already; it is in no file.
+        assert!(!ws.open_work(Some(theirs.clone()), None, &ctx) && ws.restoring.is_none());
+        theirs.unsaved = false;
+        assert!(ws.open_work(Some(theirs), None, &ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Measurements and the placement of scan 2 take work too, though the segments are saved.
+    #[test]
+    fn a_new_measurement_or_placement_is_not_replaced_without_asking() {
+        let (dir, ctx) = (scratch("beside"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        ws.finish_second(Ok(second()), Source::new(&v, "CBCT", None));
+        let saved = |ws: &mut SegmentationWorkspace| {
+            let work = ws.work().unwrap();
+            ws.work_saved(work.content);
+            assert!(!ws.has_unsaved_work());
+            work
+        };
+        saved(&mut ws);
+        ws.scans.set_pose(DMat4::from_translation(DVec3::X));
+        assert!(ws.has_unsaved_work());
+        saved(&mut ws);
+        let ruler = |ws: &mut SegmentationWorkspace, x: f64| {
+            let vol = ws.volume.clone().unwrap();
+            ws.measure.items = vec![polymix_imaging::measure::measure(&vol, MeasureTool::Ruler, Plane::Axial, 5, vec![DVec3::splat(5.0), DVec3::new(x, 5.0, 5.0)])];
+        };
+        ruler(&mut ws, 9.0);
+        assert!(ws.has_unsaved_work());
+        let before = saved(&mut ws);
+        // As many measurements, but another; and settings: saved again, not taken as the same.
+        ruler(&mut ws, 12.0);
+        assert!(ws.has_unsaved_work() && ws.work_version() != Some(before.version));
+        let v = saved(&mut ws).version;
+        ws.masking.area = EditableArea::InsideAll;
+        assert!(ws.work_version() != Some(v) && !ws.has_unsaved_work(), "a setting is saved, not asked about");
+        // How the view is looked at alone is nothing to ask about either.
+        ws.state.as_mut().unwrap().cursor.x += 1.0;
+        assert!(!ws.open_work(None, None, &ctx), "all of it is in the last project");
+        assert!(ws.work_version().is_none() && ws.seg.is_none() && ws.scans.other.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_2_keeps_its_placement_while_another_scan_1_is_read_or_cannot_be() {
+        let (dir, ctx) = (scratch("placed"), egui::Context::default());
+        let (v, w) = (on_disk(&dir, "mri.nii", &first()), on_disk(&dir, "gone.nii", &first()));
+        std::fs::remove_file(dir.join("gone.nii")).unwrap();
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        ws.finish_second(Ok(second()), Source::new(&v, "CBCT", None));
+        ws.scans.set_pose(DMat4::from_translation(DVec3::X));
+        ws.show_volume(&w, "gone", None, &ctx);
+        for what in ["being read", "could not be read"] {
+            assert!(ws.volume.is_none(), "{what}");
+            let work = through_a_file(&ws.work().expect(what));
+            assert_eq!(work.labels.len(), 2, "{what}");
+            assert_eq!(nums::<16>(&work.about["two_scans"]["scan_2_world_to_scan_1_columns"]), Some(DMat4::from_translation(DVec3::X).to_cols_array()));
+            settle(&mut ws, &ctx);
+        }
+        // Another that can be read takes its place.
+        ws.show_volume(&on_disk(&dir, "third.nii", &first()), "third", None, &ctx);
+        settle(&mut ws, &ctx);
+        assert!(ws.volume.is_some() && ws.work().unwrap().labels.len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_that_cannot_be_opened_is_told_and_each_read_is_a_state_of_its_own() {
+        let (dir, ctx) = (scratch("cannot"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let here = ws.work().unwrap();
+        let (a, mut b) = (through_a_file(&here), through_a_file(&here));
+        assert!(a.version != b.version && a.version != here.version && b.version != here.version);
+        b.about["scans"][0]["grid"] = Value::Null;
+        let mut back = SegmentationWorkspace::new(&ctx, None);
+        back.open_work(Some(b), None, &ctx);
+        settle(&mut back, &ctx);
+        assert!(back.work_version().is_none());
+        assert!(back.take_not_opened() && !back.take_not_opened());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segments_are_saved_while_another_image_is_read_over_them_or_cannot_be() {
+        let (dir, ctx) = (scratch("over"), egui::Context::default());
+        let (v, w) = (on_disk(&dir, "mri.nii", &first()), on_disk(&dir, "corrected.nii", &first()));
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let saved = ws.work().unwrap();
+        std::fs::remove_file(dir.join("corrected.nii")).unwrap();
+        ws.show_volume(&w, "corrected", None, &ctx);
+        for what in ["being read", "could not be read"] {
+            assert!(ws.volume.is_none(), "{what}");
+            let work = ws.work().expect(what);
+            assert_eq!(work.about["scans"][0]["grid"], saved.about["scans"][0]["grid"], "{what}");
+            assert_eq!(work.labels[0].labels(), saved.labels[0].labels(), "{what}");
+            settle(&mut ws, &ctx);
+        }
+        // The first image goes back under them without a question.
+        ws.show_volume(&v, "MRI", None, &ctx);
+        assert!(ws.pending.is_none());
+        settle(&mut ws, &ctx);
+        assert!(ws.volume.is_some() && ws.work().unwrap().labels[0].labels() == saved.labels[0].labels());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_segmentation_started_over_is_another_state() {
+        let ctx = egui::Context::default();
+        let mut versions = Vec::new();
+        for _ in 0..2 {
+            let mut ws = SegmentationWorkspace::new(&ctx, None);
+            ws.source = Some(Source { name: "a".into(), first_file: None, files: 0, label: "a".into(), volumes: 1, save_dir: None, image: None, missing: false });
+            ws.finish_loading(Ok(first()), false);
+            ws.seg.as_mut().unwrap().add_segment(None);
+            versions.push(ws.work_version().unwrap());
+        }
+        assert_ne!(versions[0], versions[1], "a save would keep the first one's label map");
+    }
+
+    #[test]
+    fn broken_entries_are_refused() {
+        let (ctx, dir) = (egui::Context::default(), scratch("broken"));
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let work = ws.work().unwrap();
+        let read = |about: &Value, labels: Option<Vec<u8>>| SavedWork::read(&mut |n| Ok(if n == WORK { Some(about.to_string().into_bytes()) } else { labels.clone() }));
+        let whole = work.labels[0].labels();
+        assert!(read(&work.about, Some(whole.clone())).unwrap().is_some());
+        assert!(read(&work.about, None).unwrap_err().to_string().contains("missing scan 1's label map"));
+        assert!(read(&work.about, Some(whole[1..].to_vec())).unwrap_err().to_string().contains("size"));
+        let mut newer = work.about.clone();
+        newer["version"] = json!(99);
+        assert!(read(&newer, Some(whole.clone())).unwrap_err().to_string().contains("newer"));
+        let mut bad = work.about.clone();
+        bad["scans"][0]["grid"]["dims"] = json!([u32::MAX, u32::MAX, u32::MAX, 1]);
+        assert!(read(&bad, Some(whole)).is_err());
+        assert!(SavedWork::read(&mut |_| Ok(None)).unwrap().is_none());
+        // Nothing of the image's header is written.
+        assert_eq!(work.about["scans"][0]["image"]["fields"], json!([]));
+        assert!(work.about["scans"][0]["image"]["patient"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,6 +1,7 @@
 //! Vessel centerlines: the tree through the centres of the largest spheres inside the lumen
 //! ([`lumen`], [`compute_lumen`]), a single path between two points of it
-//! ([`inscribed_path`]), and the vessel's mean half-width along a path ([`section_radii`]).
+//! ([`inscribed_path`]), the vessel's mean half-width along a path ([`section_radii`]), and
+//! every centerline of a mesh with nothing to pick ([`trace_whole`]).
 //!
 //! (Centerlines were first traced from geodesic level sets: rings of equal distance over the
 //! surface from the inlet, each ring's centroid a node. Where a vessel is not a simple tube,
@@ -8,8 +9,10 @@
 //! ring wraps more than one channel and its centroid lies in the tissue between them.)
 
 mod lumen;
+mod whole;
 
 pub use lumen::{compute_lumen, Anchor, LumenCenterline, LumenEnd, LumenInput, LumenParams};
+pub use whole::{trace_whole, WholeCenterlines};
 
 use glam::DVec3;
 use mm_core::{Bvh, Mesh};

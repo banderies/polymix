@@ -76,7 +76,7 @@ impl Scan {
     }
 
     /// A scan just read, with an empty segmentation.
-    fn loaded(vol: LoadedVolume, source: Source) -> Self {
+    pub(crate) fn loaded(vol: LoadedVolume, source: Source) -> Self {
         let hist = Histogram::of(&vol, 256);
         Self {
             source: Some(source),
@@ -170,6 +170,9 @@ pub(crate) struct Scans {
     pub pick: [Pick; 2],
     /// The last registration's surface fits (before, after) and the placement measured at.
     pub fit: Option<(Option<SurfaceFit>, SurfaceFit, DMat4)>,
+    /// Register by centerlines: its settings, and the last one's fits.
+    pub line_params: mm_edit::CurveParams,
+    pub line_fits: Option<crate::lines::LineFits>,
     /// Images that can be opened as scan 2 (asked of the Volume workspace as the menu opens):
     /// the volume, its label, where images made from it are saved, and whether it is scan 1's
     /// patient's.
@@ -202,6 +205,8 @@ impl Default for Scans {
             search_mm: 0.0,
             pick: [Pick::Visible; 2],
             fit: None,
+            line_params: mm_edit::CurveParams::default(),
+            line_fits: None,
             choices: Vec::new(),
             wants_choices: false,
             menu_open: false,
@@ -418,6 +423,10 @@ impl SegmentationWorkspace {
         if self.volume.is_none() {
             return Err("Open the first scan first (select it in the Volume tab)".into());
         }
+        // (It may be working on the scan 2 this replaces.)
+        if let Some(r) = &self.running {
+            return Err(format!("{} is running: wait for it, or cancel it", r.what));
+        }
         if self.scans.editing_second {
             self.switch_scan()?;
         }
@@ -446,11 +455,17 @@ impl SegmentationWorkspace {
         let Some(first) = self.volume.clone() else { return };
         let same_grid = self.scans.other_volume().is_some_and(|o| crate::same_grid(&o.geometry, Some(&vol.geometry)));
         self.drop_ours();
-        let scan = Scan::loaded(vol, source);
+        // Segments a project brought without their image go over it now.
+        let waiting = self.scans.other.take().filter(|o| same_grid && o.source.as_ref().is_some_and(|s| s.missing));
+        let mut scan = Scan::loaded(vol, source);
+        if let Some(o) = waiting {
+            (scan.seg, scan.vessels, scan.measure, scan.masking) = (o.seg, o.vessels, o.measure, o.masking);
+        }
         let second = scan.volume.clone().expect("loaded");
         let name = scan.label();
         self.scans.other = Some(Box::new(scan));
         self.scans.fit = None;
+        self.scans.line_fits = None;
         self.scans.pick[1] = Pick::Visible;
         self.scans.show = true;
         let note = if same_grid {
@@ -470,15 +485,23 @@ impl SegmentationWorkspace {
         self.say(format!("Opened {name} as scan 2,{note}"), false);
     }
 
-    /// Bring the other scan into the views (its segmentation, centerline and views come with
-    /// it); the crosshair stays on the same anatomy, as the placement has it.
-    pub(crate) fn switch_scan(&mut self) -> Result<String, String> {
+    /// Whether the two scans can be switched or registered now: nothing is running, and neither
+    /// is being read. The scan read replaces scan 2, so what is found of the one there now would
+    /// be taken for the new one's.
+    pub(crate) fn ready_to_place(&self) -> Result<(), String> {
         if let Some(r) = &self.running {
             return Err(format!("{} is running: wait for it, or cancel it", r.what));
         }
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.scans.loading.is_some() {
             return Err("Wait for the scan to load".into());
         }
+        Ok(())
+    }
+
+    /// Bring the other scan into the views (its segmentation, centerline and views come with
+    /// it); the crosshair stays on the same anatomy, as the placement has it.
+    pub(crate) fn switch_scan(&mut self) -> Result<String, String> {
+        self.ready_to_place()?;
         let Some(mut other) = self.scans.other.take() else { return Err("There is no second scan: open one under Two scans".into()) };
         let to_other = self.scans.to_other_world();
         let at = match (&self.volume, &self.state) {
@@ -520,7 +543,7 @@ impl SegmentationWorkspace {
     }
 
     /// Swap the scan in the views with `s`.
-    fn exchange(&mut self, s: &mut Scan) {
+    pub(crate) fn exchange(&mut self, s: &mut Scan) {
         use std::mem::swap;
         swap(&mut self.source, &mut s.source);
         swap(&mut self.volume, &mut s.volume);
@@ -552,6 +575,7 @@ impl SegmentationWorkspace {
         self.scans.loading = None;
         self.scans.other = None;
         self.scans.fit = None;
+        self.scans.line_fits = None;
         self.scans.move_tool = false;
         self.scans.close_armed = false;
         Ok("Closed scan 2".into())
@@ -697,9 +721,7 @@ impl SegmentationWorkspace {
     /// Register the scans' segments (scan 2 onto scan 1, from the placement as it is), or only
     /// measure how far apart their surfaces lie (`measure`), in the background.
     pub(crate) fn start_registration(&mut self, measure: bool, ctx: &egui::Context) -> Result<String, String> {
-        if let Some(r) = &self.running {
-            return Err(format!("{} is running: wait for it", r.what));
-        }
+        self.ready_to_place()?;
         let Some((v1, v2)) = self.scan_pair().map(|(a, b)| (a.clone(), b.clone())) else { return Err("Open a second scan first".into()) };
         let (s1, s2) = self.seg_pair();
         let masks = [(s1, self.scans.pick[0]), (s2, self.scans.pick[1])].map(|(s, p)| s.map(|s| p.mask(s)));
@@ -782,7 +804,9 @@ impl SegmentationWorkspace {
     /// The panel's Two scans section.
     pub(crate) fn scans_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let idle = self.running.is_none() && self.loading.is_none();
+        // Another scan 2 can be chosen while one is read; nothing can be done with either.
+        let free = self.running.is_none() && self.loading.is_none();
+        let idle = self.ready_to_place().is_ok();
         let (first, second) = self.scan_labels();
         let open = self.scans.other.is_some();
         let title = if open { "Two scans".to_string() } else { "Two scans (open a second)".to_string() };
@@ -805,7 +829,7 @@ impl SegmentationWorkspace {
             ui.horizontal(|ui| {
                 let was_open = std::mem::take(&mut self.scans.menu_open);
                 let mut pick = None;
-                let menu = ui.add_enabled_ui(idle, |ui| {
+                let menu = ui.add_enabled_ui(free, |ui| {
                     ui.menu_button(if open { "Replace scan 2 ▾" } else { "Open scan 2 ▾" }, |ui| {
                         if self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).is_some_and(|s| s.modified) {
                             ui.colored_label(crate::WARN, "Scan 2's segments are not saved: replacing it discards them");
@@ -846,7 +870,7 @@ impl SegmentationWorkspace {
                 if open {
                     let edited = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).is_some_and(|s| s.modified) || (self.scans.editing_second && self.seg.as_ref().is_some_and(|s| s.modified));
                     let text = if self.scans.close_armed { "Discard scan 2's edits and close" } else { "Close scan 2" };
-                    if ui.add_enabled(idle, egui::Button::new(text)).clicked() {
+                    if ui.add_enabled(free, egui::Button::new(text)).clicked() {
                         if edited && !self.scans.close_armed {
                             self.scans.close_armed = true;
                         } else {
@@ -931,6 +955,11 @@ impl SegmentationWorkspace {
                     ui.weak("(the placement has changed since)");
                 }
             }
+            ui.add_space(4.0);
+            if let Some(r) = self.lines_ui(ui, idle) {
+                act = Some(r);
+            }
+            ui.add_space(4.0);
             ui.checkbox(&mut self.scans.meshes_on_first, "Scan 2's meshes placed on scan 1").on_hover_text("Make mesh from scan 2 puts its surfaces where the placement puts scan 2 on scan 1, so both scans' meshes line up in the Mesh tab (with scan 2's image slices there); off: in scan 2's own scanner space");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1085,6 +1114,7 @@ impl SegmentationWorkspace {
                     "placement_changed_since": *at != self.scans.pose,
                 })),
             },
+            "centerline_registration": self.scans.other.is_some().then(|| self.lines_json()),
             "scan_2_choices": self.scans.choices.iter().map(|(_, l, _, same)| json!({"name": scrub(l), "same_patient": same})).collect::<Vec<_>>(),
         })
     }
@@ -1220,6 +1250,7 @@ impl SegmentationWorkspace {
         if let Some(path) = a.opt_str("load_transform") {
             done.push(self.load_transform(std::path::Path::new(path))?);
         }
+        done.extend(self.lines_act(a, ctx)?);
         if a.opt_bool("register") == Some(true) {
             done.push(self.start_registration(false, ctx)?);
         } else if a.opt_bool("measure_fit") == Some(true) {
@@ -1305,7 +1336,7 @@ fn safe(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mm_volume::geometry::Geometry;
     use polymix_workspace::agent::AgentReply;
@@ -1345,7 +1376,7 @@ mod tests {
     }
 
     /// A scan of the vessels: `world_to_vessels` takes the scan's world to scan 1's.
-    fn scan(name: &str, dims: [usize; 3], spacing: f64, axes: [DVec3; 3], centre: DVec3, world_to_vessels: DMat4) -> LoadedVolume {
+    pub(crate) fn scan(name: &str, dims: [usize; 3], spacing: f64, axes: [DVec3; 3], centre: DVec3, world_to_vessels: DMat4) -> LoadedVolume {
         let half = |a: usize| (dims[a] as f64 - 1.0) * 0.5 * spacing;
         let origin = centre - (axes[0] * half(0) + axes[1] * half(1) + axes[2] * half(2));
         let g = Geometry::from_axes([dims[0], dims[1], dims[2], 1], [spacing; 3], axes, origin);
@@ -1361,11 +1392,11 @@ mod tests {
     }
 
     fn source(name: &str) -> Source {
-        Source { name: name.into(), first_file: None, files: 0, label: name.into(), volumes: 1, save_dir: None }
+        Source { name: name.into(), first_file: None, files: 0, label: name.into(), volumes: 1, save_dir: None, image: None, missing: false }
     }
 
     /// Segment the bright voxels of the scan in the views as one segment.
-    fn segment_vessels(ws: &mut SegmentationWorkspace) {
+    pub(crate) fn segment_vessels(ws: &mut SegmentationWorkspace) {
         let vol = ws.volume.clone().unwrap();
         let seg = ws.seg.as_mut().unwrap();
         let k = seg.add_segment(Some("lumen".into())).unwrap();
@@ -1378,7 +1409,7 @@ mod tests {
         seg.changed(true);
     }
 
-    fn act(ws: &mut SegmentationWorkspace, ctx: &egui::Context, action: &str, args: Value) -> Result<Value, String> {
+    pub(crate) fn act(ws: &mut SegmentationWorkspace, ctx: &egui::Context, action: &str, args: Value) -> Result<Value, String> {
         let a = crate::agent::actions().into_iter().find(|a| a.name == action).expect("listed");
         a.check(&args)?;
         let AgentReply::Now(r) = crate::agent::act(ws, action, &args, ctx) else { panic!("answered now") };
@@ -1491,6 +1522,36 @@ mod tests {
         act(&mut ws, &ctx, "two_scans", json!({"undo": true})).unwrap();
         assert!(ws.scans.pose.abs_diff_eq(pose, 1e-6));
 
+        // By the centerlines instead, from scan 2 laid far off and turned: each scan's first.
+        assert!(act(&mut ws, &ctx, "two_scans", json!({"register_centerlines": true})).unwrap_err().contains("Scan 1 has no centerline"));
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen", "max_branches": 3})).unwrap();
+        assert!(act(&mut ws, &ctx, "two_scans", json!({"register_centerlines": true})).unwrap_err().contains("Scan 2 has no centerline"));
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 2})).unwrap();
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen", "max_branches": 3})).unwrap();
+        for second_in_views in [true, false] {
+            if !second_in_views {
+                act(&mut ws, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
+            }
+            let off = DMat4::from_translation(DVec3::new(60.0, -35.0, 20.0)) * DMat4::from_axis_angle(DVec3::new(1.0, 0.4, 0.2).normalize(), 0.7);
+            ws.scans.set_pose(off);
+            act(&mut ws, &ctx, "two_scans", json!({"register_centerlines": true, "agree_mm": 0.75})).unwrap();
+            let state = crate::agent::tests_state(&mut ws)["two_scans"]["centerline_registration"].clone();
+            let e = error_mm(ws.scans.pose, truth, &v2);
+            eprintln!("by centerlines: {e:.2} mm at worst; {:?}", ws.message);
+            assert!(e < 1.5, "{e} {state}");
+            assert_eq!(state["placement_changed_since"], false);
+            assert_eq!(state["fits"][0]["chosen"], true);
+            // A large part of a segment that took no part is said.
+            let told = |ws: &SegmentationWorkspace| ws.lines_json()["cautions"].to_string().contains("took no part");
+            assert!(!told(&ws));
+            ws.scans.line_fits.as_mut().unwrap().left_out[1] = 0.4;
+            assert!(told(&ws));
+            assert!(act(&mut ws, &ctx, "two_scans", json!({"choose_fit": 99})).is_err());
+            assert!(ws.scans.undo_pose() && ws.scans.pose == off, "one step back");
+        }
+        ws.scans.set_pose(pose);
+        ws.vessels.result = None;
+
         // Compare the centerline's lumen with scan 2's, placed by the registration.
         act(&mut ws, &ctx, "centerline", json!({"segment": "lumen"})).unwrap();
         assert!(ws.vessels.result.is_some(), "{:?}", ws.message);
@@ -1581,6 +1642,45 @@ mod tests {
         assert!(act(&mut ws, &ctx, "two_scans", json!({"close": true})).is_err());
         act(&mut ws, &ctx, "two_scans", json!({"close": true, "discard_edits": true})).unwrap();
         assert!(ws.scans.other.is_none() && ws.state.as_ref().unwrap().fusion.is_none());
+    }
+
+    #[test]
+    fn nothing_is_registered_while_another_scan_2_is_read() {
+        let ctx = egui::Context::default();
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+        let off = DMat4::from_translation(DVec3::new(4.0, -3.0, 2.0));
+        ws.finish_loading(Ok(scan("mri", [56, 52, 40], 0.8, axes, DVec3::ZERO, DMat4::IDENTITY)), false);
+        ws.source = Some(source("mri"));
+        segment_vessels(&mut ws);
+        ws.finish_second(Ok(scan("cbct", [56, 52, 40], 0.8, axes, DVec3::ZERO, off)), source("cbct"));
+        ws.switch_scan().unwrap();
+        segment_vessels(&mut ws);
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen"})).unwrap();
+        ws.switch_scan().unwrap();
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen"})).unwrap();
+        // Another image is opened as scan 2: until it is there, the scan 2 it replaces is not
+        // registered, or the result would place the new one.
+        let dir = std::env::temp_dir().join(format!("polymix-replace-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("other.nii");
+        let other = scan("other", [40, 40, 40], 1.0, axes, DVec3::ZERO, DMat4::IDENTITY);
+        mm_volume::write::nifti(&path, mm_volume::write::Data::F32(&other.values), other.dims, &other.geometry, "", mm_volume::write::Intent::None).unwrap();
+        let mm_volume::scan::Found::Volume(v) = mm_volume::scan::classify(&path, std::fs::metadata(&path).unwrap().len()) else { panic!() };
+        ws.open_second(&v, "other", None, &ctx).unwrap();
+        for r in [ws.start_line_registration(&ctx), ws.start_registration(false, &ctx), ws.switch_scan()] {
+            assert!(r.is_err_and(|e| e.contains("Wait for the scan")));
+        }
+        assert!(ws.running.is_none());
+        while ws.scans.loading.is_some() {
+            polymix_workspace::Workspace::tick(&mut ws, &ctx, true);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((ws.scan_labels().1.as_str(), ws.scans.pose), ("other", DMat4::IDENTITY), "{:?}", ws.message);
+        // Nor is scan 2 replaced under a registration.
+        ws.running = Some(Running { what: "Registering".into(), job: Job::spawn("Registering", ctx.clone(), |_| anyhow::bail!("done")), bypass: false });
+        assert!(ws.open_second(&v, "other", None, &ctx).is_err());
     }
 
     #[test]

@@ -65,6 +65,15 @@ pub fn track(scene: &mut Scene) {
     }
 }
 
+/// The other meshes of `id`'s scan that lie as it does (moved alike since they arrived; after
+/// [`track`]), but for `except`.
+pub fn lying_with(scene: &Scene, id: ObjectId, except: Option<ObjectId>) -> Vec<ObjectId> {
+    let Some(f) = scene.get(id).and_then(|o| o.from_scan.as_ref()) else { return Vec::new() };
+    let at = f.scan_to_scene();
+    let same = |g: &FromScan| g.origin.scans == f.origin.scans && g.origin.scan == f.origin.scan && g.scan_to_scene().abs_diff_eq(at, 1e-6);
+    scene.objects.iter().filter(|o| o.id != id && Some(o.id) != except && o.from_scan.as_ref().is_some_and(same)).map(|o| o.id).collect()
+}
+
 /// Bring `f` up to date with its object's mesh `mesh` (or a copy's): a move, turn or scale
 /// from the mesh it was known for is added to it.
 pub fn track_onto(f: &mut FromScan, mesh: &Arc<Mesh>) {
@@ -126,6 +135,22 @@ pub fn placement(scene: &Scene, id: ObjectId) -> Result<Placement, String> {
         return Err("That placement mirrors or flattens scan 2".into());
     }
     Ok(Placement { scans: pair.clone(), pose, file_name: f.origin.file_name(), save_dir: f.origin.save_dir.clone(), about })
+}
+
+/// Scan 2's placement on scan 1 as two objects made from the two scans lie (after [`track`]),
+/// wherever the scans' other meshes are.
+pub fn placement_of(scene: &Scene, a: ObjectId, b: ObjectId) -> Result<([String; 2], DMat4), String> {
+    let of = |id| scene.get(id).and_then(|o| o.from_scan.as_ref()).ok_or("one of them was not made in Segmentation with two scans open");
+    let (f, g) = (of(a)?, of(b)?);
+    if f.origin.scans != g.origin.scans || f.origin.scan == g.origin.scan {
+        return Err("they were not made from the two scans of one pair".into());
+    }
+    let (first, second) = if f.origin.scan == 1 { (f, g) } else { (g, f) };
+    let pose = first.scan_to_scene().inverse() * second.scan_to_scene();
+    if !pose.is_finite() || DMat3::from_mat4(pose).determinant() <= 0.0 {
+        return Err("that placement mirrors or flattens scan 2".into());
+    }
+    Ok((f.origin.scans.clone(), pose))
 }
 
 /// The objects' records as a project keeps them (`scans.txt`; objects by index in

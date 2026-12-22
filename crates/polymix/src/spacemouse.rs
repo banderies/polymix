@@ -183,6 +183,8 @@ pub enum ButtonAction {
     Tool(String),
     /// While held, the app acts as if this modifier key were held (see [`with_held_keys`]).
     Hold(HeldKey),
+    /// While held, the 3D mouse moves the active object instead of the view (Mesh tab).
+    MoveObject,
     /// Press a keyboard key (with modifiers): whatever the key does where it is pressed.
     Key { key: egui::Key, modifiers: egui::Modifiers },
     /// Nothing (a button captured but not given an action yet).
@@ -266,6 +268,7 @@ impl ButtonAction {
                 let held: Vec<&str> = HeldKey::ALL.into_iter().filter(|h| holds(*modifiers, *h)).map(HeldKey::key).collect();
                 format!("key:{}", held.into_iter().chain([key.name()]).collect::<Vec<_>>().join("+"))
             }
+            ButtonAction::MoveObject => "move_object".into(),
             ButtonAction::Nothing => "nothing".into(),
         }
     }
@@ -278,6 +281,7 @@ impl ButtonAction {
             "redo" => ButtonAction::Redo,
             "accept" => ButtonAction::Accept,
             "cancel" => ButtonAction::Cancel,
+            "move_object" => ButtonAction::MoveObject,
             "nothing" => ButtonAction::Nothing,
             _ => match s.split_once(':')? {
                 ("view", k) => ButtonAction::View(k.parse().ok()?),
@@ -793,6 +797,7 @@ mod tests {
             (26, ButtonAction::Hold(HeldKey::Shift)),
             (27, ButtonAction::Hold(HeldKey::Option)),
             (28, ButtonAction::Hold(HeldKey::Control)),
+            (29, ButtonAction::MoveObject),
             (30, ButtonAction::Nothing),
         ];
         assert_eq!(buttons_from_pref(&buttons_to_pref(&all)), all);

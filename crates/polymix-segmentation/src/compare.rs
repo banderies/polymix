@@ -245,7 +245,7 @@ impl SegmentationWorkspace {
     }
 
     /// The last centerline's segment's name.
-    fn reference_name(&self) -> Option<String> {
+    pub(crate) fn reference_name(&self) -> Option<String> {
         let (r, seg) = (self.vessels.result.as_ref()?, self.seg.as_ref()?);
         seg.index_of(r.label).map(|k| seg.segments[k].name.clone())
     }
@@ -266,7 +266,7 @@ impl SegmentationWorkspace {
             return;
         };
         let reference_name = seg.segments[k].name.clone();
-        let reference = seg.mask_of(label);
+        let mut reference = seg.mask_of(label);
         let branches = r.tree.branches.clone();
         let version = seg.version;
         let c = &self.compare;
@@ -337,7 +337,7 @@ impl SegmentationWorkspace {
         let job = Job::spawn("Comparing along the centerline", ctx.clone(), move |progress| {
             let mut kept = None;
             let in_labels = |name: &str| format!("segment “{name}” of a label map file");
-            let (input, test, test_kind) = match spec {
+            let (mut input, test, test_kind) = match spec {
                 Spec::Mask(m, g, w, name) => (TestInput::Mask { mask: m, geometry: g, world: w }, name.clone(), name),
                 Spec::Scan(m, g, w, name, kind) => (TestInput::Mask { mask: m, geometry: g, world: w }, name, kind),
                 Spec::Labels { geometry, dims, labels, label, name, segment } => (TestInput::Mask { mask: Mask::from_labels(dims, &labels, label), geometry, world }, name, in_labels(&segment)),
@@ -356,6 +356,11 @@ impl SegmentationWorkspace {
                     made
                 }
             };
+            // Cavities filled, as for the centerline and its cross-sections.
+            mm_segment::ops::fill_holes(&mut reference);
+            if let TestInput::Mask { mask, .. } = &mut input {
+                mm_segment::ops::fill_holes(mask);
+            }
             progress(0.2);
             let reference_lumen = Lumen::Mask { mask: &reference, geometry: &vol.geometry, world: DMat4::IDENTITY };
             let bvh;

@@ -151,6 +151,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "two_scans": ws.volume.is_some().then(|| ws.scans_json()),
         "centerline": ws.vessels.result.as_ref().map(|r| json!({
             "branches": r.tree.branches.len(),
+            "share_of_segment_in_pieces_not_traced": round(r.tree.left_out, 3),
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
             "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
         })),
@@ -462,7 +463,7 @@ pub fn actions() -> Vec<Action> {
         Action::new(
             "centerline",
             "Extract the segment's centerline tree and its cross-sections (in the background: app_wait, then segmentation_centerline). `ends`: points (RAS mm, or voxels with in_voxels) the centerline starts from (the first) and reaches; none: found automatically",
-            json!({"segment": target(), "ends": arg::points("Start and end points (optional)"), "in_voxels": in_voxels(), "min_branch_mm": arg::number("Shortest branch kept, mm (default 5)"), "step_mm": arg::number("Distance between cross-sections, mm (default 0.5)")}),
+            json!({"segment": target(), "ends": arg::points("Start and end points (optional)"), "in_voxels": in_voxels(), "max_branches": arg::integer("At most this many side branches, the longest (0: one line; -1: no limit, the default). Use it when a rough segment gives too many"), "pieces": arg::integer("Separate pieces of the segment traced, the largest first (default 1)"), "min_branch_mm": arg::number("Shortest branch kept: how far it must reach out of the vessel it leaves, mm (default 5)"), "step_mm": arg::number("Distance between cross-sections, mm (default 0.5)")}),
         ),
         Action::new(
             "compare",
@@ -584,6 +585,11 @@ pub fn actions() -> Vec<Action> {
                 "scan_1_segments": {"description": "visible, or a segment of scan 1 (name or label) to register with"},
                 "scan_2_segments": {"description": "visible, or a segment of scan 2 (name or label) to register with"},
                 "register": arg::boolean("Register scan 2's segment to scan 1's (in the background)"),
+                "register_centerlines": arg::boolean("Register scan 2 to scan 1 by their centerlines instead (extract each scan's first: centerline, with that scan in the views); for scans too unlike for their surfaces, or lying anywhere. Then read two_scans.centerline_registration: its cautions, and the other fits"),
+                "choose_fit": arg::integer("Place scan 2 by another of the centerline fits found (1 = the best)"),
+                "search_everywhere": arg::boolean("Centerlines: look for the match wherever scan 2 lies (default); false: refine the placement as it is"),
+                "max_turn_deg": arg::number("Centerlines: how far scan 2 may be turned from how it lies (default 60; 180 for a scan whose patient orientation is unknown)"),
+                "agree_mm": arg::number("Centerlines: how closely they should agree, mm (default 1.5)"),
                 "measure_fit": arg::boolean("Measure how far apart the segments' surfaces lie as placed"),
                 "save_transform": arg::text("Absolute path of a .tfm to write the placement to"),
                 "overwrite": arg::boolean("Replace the .tfm if it exists"),
@@ -849,6 +855,12 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             let in_voxels = a.opt_bool("in_voxels") == Some(true);
             if a.has("ends") {
                 ws.vessels.ends = a.points("ends")?.into_iter().map(|p| voxel(&vol, p, in_voxels)).collect::<Result<_, _>>()?;
+            }
+            if let Some(n) = a.opt_f64("max_branches") {
+                ws.vessels.max_branches = (n >= 0.0).then_some(n as usize);
+            }
+            if let Some(n) = a.opt_usize("pieces") {
+                ws.vessels.pieces = n.clamp(1, 50);
             }
             if let Some(m) = a.opt_f64("min_branch_mm") {
                 ws.vessels.min_branch_mm = m.max(0.5);
@@ -1771,7 +1783,7 @@ mod tests {
         // Saved with the volume's scans (here a temporary folder), not in the data folder.
         let dir = std::env::temp_dir().join(format!("polymix-mask-test-{}", std::process::id()));
         let (mut ws, ctx) = loaded_ws();
-        ws.source = Some(crate::Source { name: "t".into(), first_file: None, files: 0, label: "t".into(), volumes: 1, save_dir: Some(dir.clone()) });
+        ws.source = Some(crate::Source { name: "t".into(), first_file: None, files: 0, label: "t".into(), volumes: 1, save_dir: Some(dir.clone()), image: None, missing: false });
         run(&mut ws, &ctx, "draw", json!({"points": [[0.5, 0.5, 2], [3.5, 0.5, 2], [3.5, 3.5, 2], [0.5, 3.5, 2]], "in_voxels": true})).unwrap();
         run(&mut ws, &ctx, "mask_volume", json!({"fill": "both", "inside": 1, "outside": 0})).unwrap();
         let paths = ws.take_volumes();
