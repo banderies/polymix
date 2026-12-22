@@ -25,6 +25,10 @@ struct Captured {
     /// Frames finished since start.
     frame: u64,
     tree: Option<TreeUpdate>,
+    /// Why agents may not read `tree`: that frame could show patient identifiers.
+    private: Option<String>,
+    /// The same, for the frame being drawn.
+    private_next: Option<String>,
 }
 
 struct Capture(Arc<Mutex<Captured>>);
@@ -37,6 +41,7 @@ impl egui::Plugin for Capture {
     fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
         let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
         c.frame += 1;
+        c.private = c.private_next.take();
         // Taken rather than copied: nothing after this hook reads the tree, because eframe is
         // built without its `accesskit` feature (no screen-reader adapter). Switch back to
         // clone() if that feature is ever turned on.
@@ -50,7 +55,21 @@ struct Waiting {
     /// Answer once this many frames have finished.
     after: u64,
     mask: Option<crate::agents::Mask>,
-    done: Option<String>,
+    then: Then,
+}
+
+/// What a waiting call is answered with.
+enum Then {
+    /// The widgets shown.
+    Read,
+    /// What was done to one.
+    Done(String),
+    /// `app_highlight`: find the widget in the tree, then point at it (`guarded` as in
+    /// [`crate::highlight::find`]).
+    Find { guarded: bool },
+    /// Pointed at (the so many-th time, and what): how much of it shows, now that it was
+    /// scrolled to.
+    Pointed(u64, NodeId, String),
 }
 
 pub struct UiAccess {
@@ -60,13 +79,26 @@ pub struct UiAccess {
     waiting: Vec<Waiting>,
     /// Actions for the next frame's input.
     actions: Vec<ActionRequest>,
+    /// The control an agent points at.
+    highlight: Option<crate::highlight::Highlight>,
+    /// Times pointed.
+    pointed: u64,
 }
 
 impl UiAccess {
     pub fn new(ctx: &egui::Context) -> Self {
         let captured = Arc::new(Mutex::new(Captured::default()));
         ctx.add_plugin(Capture(captured.clone()));
-        Self { captured, on_until: None, waiting: Vec::new(), actions: Vec::new() }
+        Self { captured, on_until: None, waiting: Vec::new(), actions: Vec::new(), highlight: None, pointed: 0 }
+    }
+
+    /// The frame being drawn can show patient identifiers (`why` agents may not read it). Said
+    /// at its start and its end: a tab can change while it is drawn, and calls are answered
+    /// frames after they were let in.
+    pub fn private(&self, why: Option<String>) {
+        if why.is_some() {
+            self.captured.lock().unwrap_or_else(|e| e.into_inner()).private_next = why;
+        }
     }
 
     fn frame(&self) -> u64 {
@@ -85,7 +117,43 @@ impl UiAccess {
     pub fn read(&mut self, call: Call, mask: Option<crate::agents::Mask>, ctx: &egui::Context) {
         self.keep_on(ctx);
         let after = self.frame() + 2;
-        self.waiting.push(Waiting { call, after, mask, done: None });
+        self.waiting.push(Waiting { call, after, mask, then: Then::Read });
+    }
+
+    /// `app_highlight`: the control is looked up in a frame drawn after now, scrolled into
+    /// view and pointed at; answered once that is drawn.
+    pub fn highlight(&mut self, call: Call, mask: Option<crate::agents::Mask>, guarded: bool, ctx: &egui::Context) {
+        self.keep_on(ctx);
+        let after = self.frame() + 2;
+        self.waiting.push(Waiting { call, after, mask, then: Then::Find { guarded } });
+    }
+
+    /// Point at a widget (in place of the one pointed at before), scrolling it into view.
+    pub(crate) fn point_at(&mut self, ctx: &egui::Context, id: NodeId, args: &Value) {
+        self.highlight = crate::highlight::Highlight::new(ctx, id, args);
+        self.pointed += 1;
+        // Only when it is cut off: a panel is not moved under the user's pointer for nothing.
+        if crate::highlight::place(ctx, id).is_some_and(|p| p.share < 0.95) {
+            self.actions.push(ActionRequest { action: Action::ScrollIntoView, target_tree: TreeId::ROOT, target_node: id, data: None });
+        }
+        ctx.request_repaint();
+    }
+
+    /// Draw what an agent points at; last in a frame, over everything.
+    pub fn paint(&mut self, ctx: &egui::Context) {
+        if self.highlight.as_mut().is_some_and(|h| !h.show(ctx)) {
+            self.highlight = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn points(&self) -> bool {
+        self.highlight.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree(&self) -> Option<TreeUpdate> {
+        self.captured.lock().unwrap_or_else(|e| e.into_inner()).tree.clone()
     }
 
     /// `app_ui_action`: checked against the last tree, handed to egui with the next frame,
@@ -95,6 +163,7 @@ impl UiAccess {
         let request = {
             let c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
             match &c.tree {
+                Some(_) if c.private.is_some() => Err(c.private.clone().unwrap_or_default()),
                 Some(tree) => action_request(tree, &call.args),
                 None => Err("Read the panels with app_ui first.".into()),
             }
@@ -103,7 +172,7 @@ impl UiAccess {
             Ok((req, what)) => {
                 self.actions.push(req);
                 let after = self.frame() + 2;
-                self.waiting.push(Waiting { call, after, mask: None, done: Some(what) });
+                self.waiting.push(Waiting { call, after, mask: None, then: Then::Done(what) });
             }
             Err(e) => call.answer(Reply::Error(e)),
         }
@@ -130,21 +199,59 @@ impl UiAccess {
     }
 
     /// Answer the calls whose frame has been drawn; turn AccessKit off after a quiet while.
-    pub fn tick(&mut self, ctx: &egui::Context) {
-        let (frame, tree) = {
+    /// `mask`: the mask as it is now (patients may have been found since a call was made).
+    pub fn tick(&mut self, ctx: &egui::Context, mask: impl Fn() -> Option<crate::agents::Mask>) {
+        let (frame, tree, private) = {
             let c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-            (c.frame, if self.waiting.iter().any(|w| w.done.is_none() && c.frame >= w.after) { c.tree.clone() } else { None })
+            // What is pointed at is still the same control.
+            if let (Some(h), Some(t)) = (&mut self.highlight, &c.tree) {
+                if !h.follow(t) {
+                    self.highlight = None;
+                }
+            }
+            (c.frame, if self.waiting.iter().any(|w| matches!(w.then, Then::Read | Then::Find { .. }) && c.frame >= w.after) { c.tree.clone() } else { None }, c.private.clone())
         };
+        if self.highlight.is_some() && self.on_until.is_some() {
+            // (The tree is needed as long as something is pointed at.)
+            self.on_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(KEEP_ON));
+        }
         let mut i = 0;
         while i < self.waiting.len() {
             if frame < self.waiting[i].after {
                 i += 1;
                 continue;
             }
-            let w = self.waiting.remove(i);
-            let reply = match w.done {
-                Some(what) => Reply::Json(json!({"done": what, "next": "Read the panels again with app_ui to see the effect."})),
-                None => match &tree {
+            let mut w = self.waiting.remove(i);
+            w.mask = mask().or(w.mask);
+            let undrawn = || Reply::Error("The panels could not be read (no frame was drawn; is the window minimized?).".into());
+            let hide = |s: &str| w.mask.as_ref().map_or_else(|| s.to_string(), |m| m(s));
+            let reply = match w.then {
+                Then::Find { guarded } if (guarded || private.is_some()) && w.mask.is_none() => Reply::Error("Patient identifiers cannot be masked now: nothing can be pointed at in this tab.".into()),
+                Then::Find { guarded } => match tree.as_ref().map(|t| crate::highlight::find(t, &w.call.args, guarded || private.is_some(), &hide)) {
+                    Some(Ok((id, what))) => {
+                        self.point_at(ctx, id, &w.call.args);
+                        if let (Some(h), Some(t)) = (&mut self.highlight, &tree) {
+                            h.follow(t);
+                        }
+                        self.waiting.push(Waiting { call: w.call, after: frame + 3, mask: w.mask, then: Then::Pointed(self.pointed, id, what) });
+                        continue;
+                    }
+                    Some(Err(e)) => Reply::Error(hide(&e)),
+                    None => undrawn(),
+                },
+                Then::Pointed(n, ..) if n != self.pointed => Reply::Error("Another control was pointed at right after, in place of this one: one at a time.".into()),
+                Then::Pointed(..) if self.highlight.is_none() => Reply::Error("It is over already: the user clicked the control, or the panel changed. Look it up again if it is still wanted.".into()),
+                Then::Pointed(_, id, what) => match crate::highlight::place(ctx, self.highlight.as_ref().map_or(id, |h| h.node())) {
+                    Some(p) if p.covered => Reply::Error("The control is behind another window: ask the user to move or close that window (it blinks once it shows).".into()),
+                    Some(p) if p.share > 0.0 => {
+                        let c = p.shown.center();
+                        Reply::Json(json!({"highlighted": hide(&what), "at": [c.x.round(), c.y.round()], "seconds": crate::highlight::seconds(&w.call.args), "until": "the user clicks it, or the time is up (it waits while Polymix is in the background)"}))
+                    }
+                    _ => Reply::Error("The control is there but outside the visible part of the window: ask the user to make the window larger.".into()),
+                },
+                Then::Done(what) => Reply::Json(json!({"done": what, "next": "Read the panels again with app_ui to see the effect."})),
+                Then::Read if private.is_some() => Reply::Error(private.clone().unwrap_or_default()),
+                Then::Read => match &tree {
                     Some(t) => {
                         let mut v = snapshot(t, &w.call.args);
                         if let Some(m) = &w.mask {
@@ -152,7 +259,7 @@ impl UiAccess {
                         }
                         Reply::Json(v)
                     }
-                    None => Reply::Error("The panels could not be read (no frame was drawn; is the window minimized?).".into()),
+                    None => undrawn(),
                 },
             };
             w.call.answer(reply);
@@ -185,11 +292,11 @@ pub fn id_text(id: NodeId) -> String {
     format!("#{:x}", id.0)
 }
 
-fn parse_id(s: &str) -> Option<NodeId> {
+pub(crate) fn parse_id(s: &str) -> Option<NodeId> {
     u64::from_str_radix(s.trim().trim_start_matches('#'), 16).ok().map(NodeId)
 }
 
-fn role_name(r: Role) -> String {
+pub(crate) fn role_name(r: Role) -> String {
     match r {
         Role::Button | Role::DefaultButton => "button".into(),
         Role::CheckBox => "checkbox".into(),
@@ -230,7 +337,7 @@ fn quote(s: &str) -> String {
 
 /// One widget's line: role, label, value and state, and its id (text has none: there is
 /// nothing to do with it).
-fn describe(id: NodeId, n: &Node) -> Option<String> {
+pub(crate) fn describe(id: NodeId, n: &Node) -> Option<String> {
     let label = n.label().map(str::trim).filter(|l| !l.is_empty());
     let value = n.value().map(str::trim).filter(|v| !v.is_empty() && Some(*v) != label);
     if matches!(n.role(), Role::Label | Role::Paragraph) {

@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Masks patients' identifiers in text (see `VolumeWorkspace::agent_mask`).
 pub type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
-const INSTRUCTIONS: &str = "Polymix is a desktop app for medical images and meshes: the Volume workspace finds and previews images (DICOM, NIfTI, …), Segmentation segments one in three planes, and Mesh edits surface meshes (vessel cleanup for CFD). The tools work on the session the user has open, in front of them. Start with app_status; app_screenshot shows the window as the user sees it, app_ui lists the widgets of the shown panels. Tools that change things work only if the user allowed changes (Agents window); each change is an undo step labelled \"Agent: …\" and shows the workspace it changes. Typed tools first: each workspace's state tool (mesh_scene / mesh_tool_state, volume_catalog, segmentation_state) reports everything it holds and shows, and mesh_tool run, volume_do and segmentation_do list and run every action with typed arguments; app_ui_action only for what they lack. Work that takes time (tools computing, files loading, clicks) finishes after the call returns: call app_wait, then read the result. Lengths are in millimetres. Patient identifiers are masked and dates cut to the year: do not try to recover them.";
+const INSTRUCTIONS: &str = "Polymix is a desktop app for medical images and meshes: the Volume workspace finds and previews images (DICOM, NIfTI, …), Segmentation segments one in three planes, and Mesh edits surface meshes (vessel cleanup for CFD). The tools work on the session the user has open, in front of them. Start with app_status; app_screenshot shows the window as the user sees it, app_ui lists the widgets of the shown panels. When the user asks where a control is or how to do something, point at it with app_highlight (it blinks on their screen) besides telling them. Tools that change things work only if the user allowed changes (Agents window); each change is an undo step labelled \"Agent: …\" and shows the workspace it changes. Typed tools first: each workspace's state tool (mesh_scene / mesh_tool_state, volume_catalog, segmentation_state) reports everything it holds and shows, and mesh_tool run, volume_do and segmentation_do list and run every action with typed arguments; app_ui_action only for what they lack. Work that takes time (tools computing, files loading, clicks) finishes after the call returns: call app_wait, then read the result. Lengths are in millimetres. Patient identifiers are masked and dates cut to the year: do not try to recover them.";
 
 /// Every tool agents get: the shell's and each workspace's (listed even for a workspace that
 /// failed to start).
@@ -91,6 +91,16 @@ pub fn shell_tools() -> Vec<AgentTool> {
         )
         .required(&["id"])
         .kind(ToolKind::Destructive),
+        AgentTool::new(
+            "app_highlight",
+            "Show the user where a control is: it is scrolled into view and blinks, with your short caption beside it, until they click it or the time is up. Use it whenever they ask where something is or how to do something in Polymix. It only points (nothing is clicked or changed), so it works without permission to change things. It finds what is on screen now: for a control in another tab, a closed menu or a folded section, point at what opens it, and at the control once it shows. One control at a time: the next call takes its place. Name the control by `label`, or by `id` from app_ui when several match. While a tab can show patient identifiers (Hide identifiers off) only Polymix's own controls are found, by their whole label, e.g. \"MPR\".",
+            json!({
+                "label": {"type": "string", "description": "The control's text as shown (part of it is enough where app_ui may be read)"},
+                "id": {"type": "string", "description": "Instead of label: the widget's #id from app_ui"},
+                "message": {"type": "string", "description": "Caption beside it, up to 200 characters, e.g. \"Click here for MPR; 2D next to it goes back\""},
+                "seconds": {"type": "number", "description": "How long it blinks (default 10, 2 to 60)"}
+            }),
+        ),
         AgentTool::new(
             "app_show",
             "Show a workspace tab (volume, segmentation or mesh). Tools that change a workspace show it themselves.",

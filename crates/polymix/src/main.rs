@@ -7,6 +7,7 @@ mod camera;
 mod centerline;
 mod commands;
 mod full_screen;
+mod highlight;
 mod icons;
 mod image_planes;
 mod jobs;

@@ -56,6 +56,7 @@ For development and scripted runs:
 | `app_screenshot` | PNG of the window (`max_size`, default 1568 px on the longest side) |
 | `app_ui` | The widgets of the panels shown, one per line: role, label, value, state (checked, disabled, …) and an `#id` (`contains`, `limit`) |
 | `app_ui_action` | Click, set a value, step, expand or collapse a widget by its `#id`, as a screen reader would |
+| `app_highlight` | Show the user where a control is: it is scrolled into view and blinks, with a caption (`label` or `id`, `message`, `seconds`), until they click it or the time is up |
 | `app_wait` | Wait until tools, files and clicks have finished (`seconds`, up to 25) |
 | `app_show` | Show a workspace tab |
 | `app_log` | Recent log messages (`lines`, `level`): Polymix's from info up, libraries' warnings and errors |
@@ -119,6 +120,11 @@ for what the typed calls do not cover.
    are the same widgets you use, read from egui's accessibility tree. Buttons that open a file
    dialog wait for you to answer it.
 
+6. **Pointing.** Asked where a button is, an agent answers with `app_highlight`: a ring closes in
+   on the control and blinks, with the agent's caption beside it (always marked "Agent:"). It
+   never clicks, so it works without *Let agents make changes*. For a control in another tab or a
+   closed menu, the agent points at what opens it first.
+
 Work that takes time finishes after a call returns: computing previews, loading and saving,
 and clicks, which land on the next frames. Replies say when something is still pending, and
 `app_wait` waits for it.
@@ -138,6 +144,10 @@ Whatever an agent reads is sent to its provider, so agents get less than the win
 - Screenshots and panel reads show the window as it is. They are therefore refused while the
   Volume or Segmentation tab is shown, unless *Hide identifiers* is on. The Mesh tab is always
   allowed.
+- `app_highlight` works on every tab. Where panels may not be read, it finds only
+  Polymix's own controls, by their whole label: a label counts only if the program's source has
+  it word for word. Rows made from your data (patients, studies, series, files) are never found,
+  so an agent cannot try out names or dates. No text from the screen is sent back.
 - The typed Volume and Segmentation tools work on every tab, whatever *Hide identifiers* is
   set to, since what they return is masked as above. Segmentation never names the volume.
 

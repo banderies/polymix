@@ -66,6 +66,12 @@ pub struct Call {
 }
 
 impl Call {
+    /// A call not made by an agent, and where its answer comes out (tests).
+    pub fn local(tool: &str, args: Value) -> (Self, impl FnMut() -> Option<Reply>) {
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        (Self { tool: tool.into(), args, reply }, move || answer.try_recv().ok())
+    }
+
     pub fn answer(self, reply: Reply) {
         // The agent may have given up waiting: nobody to tell.
         let _ = self.reply.send(reply);

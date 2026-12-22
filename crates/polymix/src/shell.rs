@@ -389,6 +389,16 @@ impl PolymixApp {
                 ctx.request_repaint();
                 return;
             }
+            "app_highlight" => {
+                // Pointing is allowed in every tab. Where agents may not read the panels, they
+                // name the control and read nothing back (needs the mask, to keep names out).
+                let guarded = self.identifiers_hidden().is_err();
+                if guarded && mask.is_none() {
+                    return call.answer(Reply::Error("The Volume workspace has stopped, so patient identifiers cannot be masked: nothing can be pointed at in this tab.".into()));
+                }
+                self.ui_access.highlight(call, mask, guarded, ctx);
+                return;
+            }
             "app_ui" | "app_ui_action" => {
                 if let Err(e) = self.identifiers_hidden() {
                     return call.answer(Reply::Error(e));
@@ -759,7 +769,8 @@ impl eframe::App for PolymixApp {
         self.sync_mesh_mode(ctx);
         self.serve_agents(ctx);
         self.finish_waits(ctx);
-        self.ui_access.tick(ctx);
+        let volume = &self.volume;
+        self.ui_access.tick(ctx, || volume.live().map(|w| w.agent_mask()));
         self.watch_drawing(ctx);
     }
 
@@ -786,9 +797,13 @@ impl eframe::App for PolymixApp {
                 self.active = tab;
             }
         }
+        self.ui_access.private(self.identifiers_hidden().err());
         self.tab_bar(ui);
+        self.ui_access.private(self.identifiers_hidden().err());
         self.workspace_ui(ui, frame);
+        self.ui_access.private(self.identifiers_hidden().err());
         self.agents.window(&ctx);
+        self.ui_access.paint(&ctx);
         self.update_title(&ctx);
         self.run_script(&ctx);
     }
