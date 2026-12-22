@@ -1,6 +1,6 @@
-# Segmentation tab: UX prototypes
+# Volumes tab: UX prototypes
 
-The Segmentation tab has a
+The Volumes tab has a
 **Layout** strip above its toolbar that switches between the panel as it is today and three
 redesigns. They drive the same tools, settings and data, so switching loses nothing, and the
 choice is remembered. "Current" is the default.
@@ -49,8 +49,7 @@ every layout.
   looks like a label while off, its Undo and Redo (of the placement) are named like those of the
   segments, and its text says the centerline is "below" where it is in the Analyze tab.
 - The 3D view's own controls are cut off when that view is narrow, in every layout, as before.
-- In the light theme, the 3D view's labels and the scan fader's names are dark on dark, in every
-  layout, as before.
+- In the light theme, the 3D view's labels are dark on dark, in every layout, as before.
 
 ## Also changed in the current layout
 

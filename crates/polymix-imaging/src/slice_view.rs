@@ -98,11 +98,14 @@ pub struct SliceOptions {
     pub brush_mm: Option<f32>,
     /// ⌘ / Ctrl + right drag is a tool's ([`SliceResponse::tool_drag`]) instead of a pan.
     pub tool_secondary_drag: bool,
+    /// What is written and drawn over the image: the plane's name, the patient's directions,
+    /// the position and the window, and the crosshair or MPR lines. Off: the image alone.
+    pub info: bool,
 }
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true }
     }
 }
 
@@ -267,7 +270,7 @@ impl ViewMap {
     }
 
     /// Over the image (not the view's margins).
-    fn on_image(&self, p: Pos2) -> bool {
+    pub(crate) fn on_image(&self, p: Pos2) -> bool {
         let (u, v) = ((p.x - self.image.min.x) / self.image.width(), (p.y - self.image.min.y) / self.image.height());
         (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)
     }
@@ -998,7 +1001,7 @@ impl SliceView {
         let grid = Grid::new(vol, self.plane);
         let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
         self.follow_planes(vol, state, index);
-        let lines = state.mpr && opts.crosshair;
+        let lines = state.mpr && opts.crosshair && opts.info;
         let busy = !opts.left_drag_scrolls;
         let grabbed = if lines {
             let map = self.map(vol, &grid, state, index, rect);
@@ -1273,6 +1276,9 @@ impl SliceView {
             painter.circle_stroke(p, (r * map.points_per_mm(vol.geometry.spacing)).max(1.5), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
         let axes = grid.axes;
+        if !opts.info {
+            return;
+        }
         if opts.crosshair && !state.mpr {
             match (&map.oblique, &state.frames) {
                 // Where the other planes cut this one: lines through the cursor.

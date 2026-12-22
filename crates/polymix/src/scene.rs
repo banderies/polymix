@@ -64,7 +64,7 @@ pub struct SceneObject {
     /// A Mesh tab object sent to the Assembly tab: the moves made to it since (see
     /// [`crate::link`]). Part of the history, with the mesh it goes with.
     pub placed: Option<crate::link::Placed>,
-    /// Made in Segmentation from one of two scans: where it came from and the moves made to
+    /// Made in Volumes from one of two scans: where it came from and the moves made to
     /// it here (see [`crate::scan_place`]). Part of the history, with the mesh it goes with.
     pub from_scan: Option<crate::scan_place::FromScan>,
     bvh: Option<Arc<Bvh>>,
@@ -277,7 +277,7 @@ pub struct Scene {
     /// The frame the last tool that records one worked in (not saved in projects).
     pub last_tool_frame: Option<ToolFrame>,
     /// A tool moved this object, made from one of two scans, and was asked to send the
-    /// placement to Segmentation: the workspace does so next (not kept).
+    /// placement to Volumes: the workspace does so next (not kept).
     pub send_placement: Option<([String; 2], glam::DMat4)>,
     /// The transforms made to the objects while they are tracked (the Transforms browser).
     pub transforms: crate::transforms::TransformLog,

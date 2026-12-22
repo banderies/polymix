@@ -1,4 +1,4 @@
-//! The application shell: the workspace tabs (Volume | Segmentation | Mesh | Assembly) above
+//! The application shell: the workspace tabs (Volume | Volumes | Mesh | Assembly) above
 //! independent workspaces. Assembly is shown by the Mesh workspace with a scene, camera and undo
 //! of its own and only the assembly tools (posing kit parts by their joints): its parts are
 //! copies of Mesh objects sent to it, which take the edits made to those objects' shapes.
@@ -50,8 +50,8 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Volume => "Volume",
-            Tab::Segmentation => "Segmentation",
+            Tab::Volume => "Browser",
+            Tab::Segmentation => "Volumes",
             Tab::Mesh => "Mesh",
             Tab::Assembly => "Assembly",
         }
@@ -72,7 +72,12 @@ impl Tab {
     }
 
     fn from_key(k: &str) -> Option<Tab> {
-        Tab::ALL.into_iter().find(|t| t.key() == k)
+        // (The keys are the names the tabs first had, which settings and scripts keep.)
+        match k {
+            "browser" => Some(Tab::Volume),
+            "volumes" => Some(Tab::Segmentation),
+            _ => Tab::ALL.into_iter().find(|t| t.key() == k),
+        }
     }
 
     fn hotkey(self) -> egui::Key {
@@ -123,11 +128,11 @@ pub struct PolymixApp {
     brought_forward: bool,
     /// Until when work in the Mesh workspace is an agent's (after its last change).
     agent_work_until: Option<Instant>,
-    /// What Segmentation's overlay choices were listed for.
+    /// What Volumes' overlay choices were listed for.
     overlay_key: Option<OverlayKey>,
 }
 
-/// The catalog, volume and *Hide identifiers* setting Segmentation's overlay choices were
+/// The catalog, volume and *Hide identifiers* setting Volumes' overlay choices were
 /// listed for. The catalog is held weakly: that keeps its address from going to a newer
 /// catalog while it is remembered, without keeping a replaced catalog's contents alive.
 struct OverlayKey {
@@ -191,8 +196,8 @@ impl PolymixApp {
             idle_until: None,
         });
         // Workspaces that fail to start are shown stopped, like a crash later on.
-        let volume = slot("Volume", || VolumeWorkspace::new(ctx, storage));
-        let segmentation = slot("Segmentation", || SegmentationWorkspace::new(ctx, storage));
+        let volume = slot("Browser", || VolumeWorkspace::new(ctx, storage));
+        let segmentation = slot("Volumes", || SegmentationWorkspace::new(ctx, storage));
         let mesh = slot("Mesh", || MeshWorkspace::new(ctx, cc.wgpu_render_state.as_ref(), storage));
         // A recovery prompt (or similar) must be seen: show that workspace first.
         if mesh.live().is_some_and(|w| w.needs_attention()) {
@@ -208,7 +213,7 @@ impl PolymixApp {
     }
 
     /// Open paths in the workspaces that take them (meshes and projects → Mesh, images and
-    /// folders → Volume), showing the workspace that got them.
+    /// folders → Browser), showing the workspace that got them.
     fn open_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let (mut mesh, mut volume) = (Vec::new(), Vec::new());
         for p in paths {
@@ -295,8 +300,8 @@ impl PolymixApp {
                     });
                 }
                 Slot::Crashed(report) => {
-                    if guard::crash_card(ui, report, "Restart opens an empty Volume workspace; your folders are scanned again.") == CardAction::Restart || restart {
-                        self.volume = slot("Volume", || VolumeWorkspace::new(&ctx, frame.storage()));
+                    if guard::crash_card(ui, report, "Restart opens an empty Browser workspace; your folders are scanned again.") == CardAction::Restart || restart {
+                        self.volume = slot("Browser", || VolumeWorkspace::new(&ctx, frame.storage()));
                     }
                 }
             },
@@ -327,8 +332,8 @@ impl PolymixApp {
                     });
                 }
                 Slot::Crashed(report) => {
-                    if guard::crash_card(ui, report, "Restart opens Segmentation again with its work as last saved or autosaved, if it was, or else empty with the volume selected in Volume.") == CardAction::Restart || restart {
-                        self.segmentation = slot("Segmentation", || SegmentationWorkspace::new(&ctx, frame.storage()));
+                    if guard::crash_card(ui, report, "Restart opens Volumes again with its work as last saved or autosaved, if it was, or else empty with the volume selected in Browser.") == CardAction::Restart || restart {
+                        self.segmentation = slot("Volumes", || SegmentationWorkspace::new(&ctx, frame.storage()));
                     }
                 }
             },
@@ -394,7 +399,7 @@ impl PolymixApp {
                 // name the control and read nothing back (needs the mask, to keep names out).
                 let guarded = self.identifiers_hidden().is_err();
                 if guarded && mask.is_none() {
-                    return call.answer(Reply::Error("The Volume workspace has stopped, so patient identifiers cannot be masked: nothing can be pointed at in this tab.".into()));
+                    return call.answer(Reply::Error("The Browser workspace has stopped, so patient identifiers cannot be masked: nothing can be pointed at in this tab.".into()));
                 }
                 self.ui_access.highlight(call, mask, guarded, ctx);
                 return;
@@ -426,8 +431,8 @@ impl PolymixApp {
             },
             tool => {
                 let (name, r) = match tool.split('_').next().unwrap_or("") {
-                    "volume" => ("Volume", self.volume.call(|w| agents::workspace_call(w, tool, &call.args, ctx))),
-                    "segmentation" => ("Segmentation", self.segmentation.call(|w| agents::workspace_call(w, tool, &call.args, ctx))),
+                    "volume" => ("Browser", self.volume.call(|w| agents::workspace_call(w, tool, &call.args, ctx))),
+                    "segmentation" => ("Volumes", self.segmentation.call(|w| agents::workspace_call(w, tool, &call.args, ctx))),
                     "mesh" => ("Mesh", self.mesh.call(|w| agents::workspace_call(w, tool, &call.args, ctx))),
                     _ => ("", Some(AgentReply::error(format!("unknown tool {tool}")))),
                 };
@@ -463,7 +468,7 @@ impl PolymixApp {
     fn identifiers_hidden(&self) -> Result<(), String> {
         let hiding = self.volume.live().is_some_and(|w| w.hides_identifiers());
         if matches!(self.active, Tab::Volume | Tab::Segmentation) && !hiding {
-            return Err(format!("The {} tab can show patient identifiers: agents see it only with Hide identifiers on (Volume tab toolbar). The Mesh tab is always allowed.", self.active.label()));
+            return Err(format!("The {} tab can show patient identifiers: agents see it only with Hide identifiers on (Browser tab toolbar). The Mesh tab is always allowed.", self.active.label()));
         }
         Ok(())
     }
@@ -689,19 +694,19 @@ impl eframe::App for PolymixApp {
     /// Background work for every workspace, every frame (also while the window is hidden).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let active = self.active;
-        // Segmentation shows the volume selected in Volume (read only while it is shown, so
-        // browsing in Volume loads nothing).
+        // Volumes shows the volume selected in Browser (read only while it is shown, so
+        // browsing there loads nothing).
         let shown = if active == Tab::Segmentation { self.volume.call(|w| w.current_volume()).flatten() } else { None };
         if let Some((catalog, k, label)) = &shown {
             let save_dir = self.volume.call(|w| w.derived_dir_for(&catalog.volumes[*k])).flatten();
             self.segmentation.call(|w| w.show_volume(&catalog.volumes[*k], label, save_dir, ctx));
         }
-        // Images that can be shown over the one in Segmentation (its Overlay menu): listed
+        // Images that can be shown over the one in Volumes (its Overlay menu): listed
         // again when asked, when another is shown, when the catalog changes, or when *Hide
         // identifiers* changes how they are labelled.
         let asked = self.segmentation.call(|w| w.wants_overlay_choices()) == Some(true);
         if active == Tab::Segmentation || asked {
-            // Showing it in Segmentation changed nothing in Volume: no need to ask again.
+            // Showing it in Volumes changed nothing in Browser: no need to ask again.
             let current = if active == Tab::Segmentation { shown } else { self.volume.call(|w| w.current_volume()).flatten() };
             let hide = self.volume.live().is_some_and(|w| w.hides_identifiers());
             let same = match (&current, &self.overlay_key) {
@@ -715,19 +720,19 @@ impl eframe::App for PolymixApp {
                 self.segmentation.call(|w| w.set_overlay_choices(choices));
             }
         }
-        // Images that can be opened as Segmentation's second scan (its Two scans menu): every
+        // Images that can be opened as Volumes' second scan (its Two scans menu): every
         // image, the same patient's first, listed when asked.
         if self.segmentation.call(|w| w.wants_scan_choices()) == Some(true) {
             let current = self.volume.call(|w| w.current_volume()).flatten().map(|(_, k, _)| k);
             let choices = self.volume.call(|w| w.scan_choices(current)).unwrap_or_default();
             self.segmentation.call(|w| w.set_scan_choices(choices));
         }
-        // The Segmentation tab's image, for the image slices in Mesh.
+        // The Volumes tab's image, for the image slices in Mesh.
         if active.is_mesh() {
             let source = self.segmentation.call(|w| w.view_for_mesh()).flatten().map(|i| crate::app::slices::SliceSource { volume: i.volume, name: i.name, cursor: i.cursor, window: i.window, placed: i.placed });
             self.mesh.call(|w| w.set_image_source(source));
         }
-        // Meshes sent from Mesh become segments in Segmentation, which is shown.
+        // Meshes sent from Mesh become segments in Volumes, which is shown.
         if let Some(meshes) = self.mesh.call(|w| w.take_for_segmentation()).filter(|m| !m.is_empty()) {
             self.segmentation.call(|w| {
                 for (name, mesh) in meshes {
@@ -736,17 +741,17 @@ impl eframe::App for PolymixApp {
             });
             self.active = Tab::Segmentation;
         }
-        // Scan 2's placement read from Mesh's meshes goes to Segmentation's Two scans, which is
+        // Scan 2's placement read from Mesh's meshes goes to Volumes' Two scans, which is
         // shown.
         if let Some((scans, pose)) = self.mesh.call(|w| w.take_placement_for_segmentation()).flatten() {
             self.segmentation.call(|w| w.take_mesh_placement(&scans, pose));
             self.active = Tab::Segmentation;
         }
-        // Images saved in Segmentation (Mask volume) are listed in Volume.
+        // Images saved in Volumes (Mask volume) are listed in Browser.
         if let Some(paths) = self.segmentation.call(|w| w.take_volumes()).filter(|p| !p.is_empty()) {
             self.volume.call(|w| w.add_derived(paths, false, ctx));
         }
-        // Meshes made in Segmentation go to Mesh, which is shown.
+        // Meshes made in Volumes go to Mesh, which is shown.
         if let Some((meshes, by_agent)) = self.segmentation.call(|w| w.take_meshes()).filter(|(m, _)| !m.is_empty()) {
             self.mesh.call(|w| w.add_meshes(meshes, by_agent));
             self.active = Tab::Mesh;
@@ -861,23 +866,23 @@ impl eframe::App for PolymixApp {
     }
 }
 
-/// Project files hold the work of Segmentation beside Mesh's and Assembly's: pass it to the Mesh
+/// Project files hold the work of Volumes beside Mesh's and Assembly's: pass it to the Mesh
 /// workspace, which writes and reads them, and an opened project's back. `selected`: the image
-/// selected in Volume. Gives the tab to show, when another is to be.
+/// selected in Browser. Gives the tab to show, when another is to be.
 fn pass_project_work(segmentation: &mut Slot<SegmentationWorkspace>, mesh: &mut Slot<MeshWorkspace>, selected: &mut dyn FnMut() -> Option<(Arc<Catalog>, usize, String)>, ctx: &egui::Context) -> Option<Tab> {
     let mut show = None;
     // (First: what a save just done holds is not unsaved when a project is opened below.)
     if let Some(content) = mesh.call(|w| w.take_work_saved()).flatten() {
         segmentation.call(|w| w.work_saved(content));
     }
-    // Asked for in Segmentation.
+    // Asked for in Volumes.
     if let Some(r) = segmentation.call(|w| w.take_project_request()).flatten() {
         if mesh.call(|w| w.project_request(r, ctx)).is_none() {
             segmentation.call(|w| w.project_note("The Mesh workspace, which keeps project files, has stopped: restart it in its tab".into(), true));
         }
     }
     // A project was opened: its segmentation is taken up, and shown if there is nothing else in
-    // it. (With Segmentation stopped it stays with the project.)
+    // it. (With Volumes stopped it stays with the project.)
     if segmentation.live().is_some() {
         while let Some(work) = mesh.call(|w| w.take_work_to_open()).flatten() {
             let selected = selected();
@@ -887,7 +892,7 @@ fn pass_project_work(segmentation: &mut Slot<SegmentationWorkspace>, mesh: &mut 
             } else if mesh.call(|w| w.take_show_mesh()) == Some(true) {
                 show = Some(Tab::Mesh);
             }
-            // Should Segmentation stop before the next save, this is its work, or the project's.
+            // Should Volumes stop before the next save, this is its work, or the project's.
             if asks {
                 mesh.call(|w| w.segmentation_offered(work));
             } else if work.is_some() {
@@ -1080,7 +1085,7 @@ mod tests {
         a.segment(&img, "sinus");
         let segments = a.segments();
         assert!(segments.len() == 1 && segments[0].1 > 100, "{segments:?}");
-        // Segments alone, saved from Segmentation: no mesh is needed.
+        // Segments alone, saved from Volumes: no mesh is needed.
         let alone = dir.join("alone.polymix");
         a.ask(format!("seg.save_project:{}", alone.display()));
         let p = crate::project::load(&alone).unwrap();
@@ -1101,14 +1106,14 @@ mod tests {
             assert_eq!(b.segments()[0], segments[0]);
             assert_eq!(b.shown, None, "Mesh has objects: it stays shown");
         }
-        // Nothing but segments: Segmentation is shown.
+        // Nothing but segments: Volumes is shown.
         let mut b = Both::new();
         b.open(&alone);
         assert_eq!((b.shown, b.segments()), (Some(Tab::Segmentation), segments.clone()));
         // Saved, they are replaced by another project's without asking.
         b.open(&from_mesh);
         assert_eq!(b.segments().len(), 2);
-        // Segmentation stopped: a save has its work as last taken, not none.
+        // Volumes stopped: a save has its work as last taken, not none.
         b.ask(format!("seg.save_project:{}", dir.join("again.polymix").display()));
         b.segmentation.call(|_| panic!("crash test"));
         let after = dir.join("after.polymix");

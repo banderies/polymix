@@ -1,5 +1,5 @@
 //! Volumetric image data for Polymix: find, read and organise DICOM, NIfTI, Analyze, NRRD,
-//! MetaImage and MGH files, and stacks of 2D images. No GUI; the Volume workspace (`polymix-volume`) shows what this finds.
+//! MetaImage and MGH files, and stacks of 2D images. No GUI; the Browser workspace (`polymix-volume`) shows what this finds.
 
 pub mod geometry;
 pub mod model;

@@ -1,9 +1,9 @@
-//! The Segmentation workspace for agents: `segmentation_state` (what it shows, the segments
+//! The Volumes workspace for agents: `segmentation_state` (what it shows, the segments
 //! in it, the effects' settings) and the actions the shell offers as `segmentation_do` (what
 //! the editor panel and the views do: segments, effects, masking, undo, meshes, saving).
 //!
 //! The volume is not named here (its name can carry a patient's): `volume_catalog` says which
-//! volume is selected in the Volume workspace, which is the one shown here.
+//! volume is selected in the Browser workspace, which is the one shown here.
 
 use crate::effects::{Effect, IslandOp, LocalPick, LocalShape, LogicalOp, MaskFill, ScissorsOp, ScissorsRange, ScissorsShape, SmoothMethod};
 use crate::segmentation::{EditableArea, Overwrite, Segmentation};
@@ -20,7 +20,7 @@ pub fn tools() -> Vec<AgentTool> {
     vec![
         AgentTool::new(
             "segmentation_state",
-            "The Segmentation workspace: the volume shown (grid, spacing, orientation, value range, window), the crosshair (voxel, RAS mm, value), the segments (label, name, colour, visibility, voxel count and volume in mL), the selected segment and effect, masking, and any loading, running operation or message. The volume shown is the one selected in the Volume workspace (see volume_catalog).",
+            "The Volumes workspace: the volume shown (grid, spacing, orientation, value range, window), the crosshair (voxel, RAS mm, value), the segments (label, name, colour, visibility, voxel count and volume in mL), the selected segment and effect, masking, and any loading, running operation or message. The volume shown is the one selected in the Browser workspace (see volume_catalog).",
             json!({}),
         ),
         AgentTool::new(
@@ -47,7 +47,7 @@ pub fn call(ws: &mut SegmentationWorkspace, tool: &str, args: &Value, _ctx: &egu
         "segmentation_statistics" => statistics(ws, args),
         "segmentation_centerline" => AgentReply::Now(centerline(ws, args)),
         "segmentation_compare" => AgentReply::Now(comparison(ws, args)),
-        _ => AgentReply::error(format!("the Segmentation workspace has no tool {tool}")),
+        _ => AgentReply::error(format!("the Volumes workspace has no tool {tool}")),
     }
 }
 
@@ -132,6 +132,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "display": {
             "opacity": round(ws.opacity as f64, 2),
             "crosshair": ws.crosshair,
+            "info": ws.info,
             "smooth_slices": ws.smooth,
             "colour_map": ws.state.as_ref().map(|s| s.colour_map.key()),
             "layout": ws.layout.key(),
@@ -164,7 +165,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         })),
         "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.frame.is_none().then_some(m.slice), "turned_plane": m.frame.is_some(), "result": m.text()})).collect::<Vec<_>>(),
         "overlay_choices": ws.overlay_choices.iter().map(|(_, l)| polymix_workspace::guard::scrub_paths(l)).collect::<Vec<_>>(),
-        "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Volume workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
+        "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Browser workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
         "running": ws.running.as_ref().map(|r| r.what.clone()),
         "message": ws.message.as_ref().map(|(text, error)| json!({"text": polymix_workspace::guard::scrub_paths(text), "error": error})),
         "maximized_view": ws.maximized.map(|k| match k {
@@ -172,7 +173,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             k => format!("{:?}", PLANES[[0, 0, 1, 2][k.min(3)]]).to_lowercase(),
         }),
         "meshes_waiting_for_mesh_tab": ws.outbox.len(),
-        "note": ws.volume.is_none().then_some("No volume loaded: the Segmentation tab loads the volume selected in the Volume workspace when the tab is shown."),
+        "note": ws.volume.is_none().then_some("No volume loaded: the Volumes tab loads the volume selected in the Browser workspace when the tab is shown."),
     })
 }
 
@@ -285,7 +286,7 @@ fn statistics_of(vol: &LoadedVolume, labels: &[u8], dims: [usize; 3], segments: 
 }
 
 /// The start of `segmentation_do`'s description.
-pub const ABOUT: &str = "Work the Segmentation workspace as its editor panel and views do. Effects change the selected segment (give `segment` to select one first) where the masking lets them. Whole-volume effects, meshes and saving run in the background: app_wait, then segmentation_state for the result. Positions are RAS millimetres, or voxel indices (i, j, k) with in_voxels. Segments are named by label number or name (segmentation_state lists them). Edits are steps of the workspace's own undo (undo / redo).";
+pub const ABOUT: &str = "Work the Volumes workspace as its editor panel and views do. Effects change the selected segment (give `segment` to select one first) where the masking lets them. Whole-volume effects, meshes and saving run in the background: app_wait, then segmentation_state for the result. Positions are RAS millimetres, or voxel indices (i, j, k) with in_voxels. Segments are named by label number or name (segmentation_state lists them). Edits are steps of the workspace's own undo (undo / redo).";
 
 fn segment(about: &str) -> Value {
     json!({"type": ["integer", "string"], "description": about})
@@ -386,12 +387,12 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "mask_volume",
-            "Mask volume: save a new image with the volume's scans (in the folder added in the Volume workspace that holds it, and listed there): the volume with `inside` filled in inside the segment, `outside` outside it, or both (a binary image), the boundary softened over soft_mm",
+            "Mask volume: save a new image with the volume's scans (in the folder added in the Browser workspace that holds it, and listed there): the volume with `inside` filled in inside the segment, `outside` outside it, or both (a binary image), the boundary softened over soft_mm",
             json!({"fill": arg::choice(&keys(&MaskFill::ALL, MaskFill::key), "Where to fill in values"), "inside": arg::number("Value inside"), "outside": arg::number("Value outside"), "soft_mm": arg::number("Soft edge, mm (0: sharp)"), "segment": target()}),
         ),
         Action::new(
             "split_volume",
-            "Split volume: save a new image per visible segment with the volume's scans (in the folder added in the Volume workspace that holds it, and listed there): the volume cropped to the segment's box grown by margin_mm, with fill_outside (when given) outside the segment",
+            "Split volume: save a new image per visible segment with the volume's scans (in the folder added in the Browser workspace that holds it, and listed there): the volume cropped to the segment's box grown by margin_mm, with fill_outside (when given) outside the segment",
             json!({"margin_mm": arg::number("Margin around each segment, mm (default 5)"), "fill_outside": arg::number("Value outside the segment (default: the image's own values)")}),
         ),
         Action::new("fast_marching", "Fast marching: grow the segment over the most similar voxels nearest to it until it is `percent` of the volume", json!({"percent": arg::number("Final size, % of the volume"), "segment": target()})).required(&["percent"]),
@@ -483,8 +484,8 @@ pub fn actions() -> Vec<Action> {
         .required(&["text", "at"]),
         Action::new(
             "measure",
-            "Measure in a slice of `plane` (through points[0]): ruler (distance between two points, mm), angle (at the second of three points, degrees), region (a circle: centre points[0], a point of its edge points[1]; area and the image's mean, SD, min and max in it). The measurement is listed and drawn on its slice; clear: remove them all",
-            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "clear": arg::boolean("Remove every measurement")}),
+            "Measure or annotate in a slice of `plane` (through points[0]). Two points: ruler (distance, mm), vertical (straight down the view), region (circular ROI: centre, a point of its edge), ellipse (centre, a corner of its box), sphere (centre, a point of its surface), arrow (tip, tail), circle (an annotation, not measured). Three: angle (at the second), freehand and freehand_3d (an outline of three points or more). Four, as two lines: perpendicular (long and short axis), ratio, angle_two_lines, cobb. One: point (the value there), text (or two: what it points at, then the text). Regions give area or volume and the image's mean, SD, min and max. What is made is listed and drawn on its slice; clear: remove them all",
+            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "text": arg::text("A text shown with it (required for text)"), "all_slices": arg::boolean("Show it on every slice of the plane, not its own alone"), "clear": arg::boolean("Remove every measurement")}),
         ),
         Action::new(
             "centerline",
@@ -562,6 +563,7 @@ pub fn actions() -> Vec<Action> {
                 "auto_window": arg::boolean("Back to the automatic window"),
                 "opacity": arg::number("Segments' fill opacity in the slices, 0–1"),
                 "crosshair": arg::boolean("Show the crosshair"),
+                "info": arg::boolean("Show what is written and drawn over the slice views (names, positions, directions, crosshair, measurements, opacity slider; the user's Space key)"),
                 "smooth_slices": arg::boolean("Interpolate the slices"),
                 "maximize": arg::choice(&["axial", "sagittal", "coronal", "3d", "none"], "The view filling the view area (none: all four)"),
                 "colour_map": arg::choice(&polymix_imaging::ColourMap::ALL.map(|m| m.key()), "Colours of the image"),
@@ -634,7 +636,7 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "answer_volume_switch",
-            "Answer the prompt shown when a volume on another voxel grid is selected in the Volume workspace (segmentation_state volume_switch_prompt): discard (open it, discarding the segmentation) or keep (keep segmenting this one)",
+            "Answer the prompt shown when a volume on another voxel grid is selected in the Browser workspace (segmentation_state volume_switch_prompt): discard (open it, discarding the segmentation) or keep (keep segmenting this one)",
             json!({"choice": arg::choice(&["discard", "keep"], "The answer")}),
         )
         .required(&["choice"])
@@ -870,10 +872,10 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
         }
         "measure" => {
             if a.opt_bool("clear") == Some(true) {
-                ws.measure.items.clear();
+                ws.measure.clear();
                 return Ok("Measurements removed".into());
             }
-            let tool = polymix_imaging::MeasureTool::ALL.into_iter().find(|t| Some(t.key()) == a.opt_str("tool")).ok_or("tool is ruler, angle or region")?;
+            let tool = polymix_imaging::MeasureTool::ALL.into_iter().find(|t| Some(t.key()) == a.opt_str("tool")).ok_or_else(|| format!("tool is one of {}", polymix_imaging::MeasureTool::ALL.map(|t| t.key()).join(", ")))?;
             let plane = match a.opt_str("plane") {
                 Some("sagittal") => Plane::Sagittal,
                 Some("coronal") => Plane::Coronal,
@@ -881,16 +883,22 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             };
             let in_voxels = a.opt_bool("in_voxels") == Some(true);
             let mut points = a.points("points")?.into_iter().map(|p| voxel(&vol, p, in_voxels)).collect::<Result<Vec<_>, _>>()?;
-            if points.len() != tool.points() {
-                return Err(format!("{} takes {} points", tool.label(), tool.points()));
+            if !tool.takes(points.len()) {
+                return Err(format!("{} takes {} points{}", tool.label(), tool.points(), if tool.takes(tool.points() + 1) { " or more" } else { "" }));
             }
             let axis = mm_volume::slice::plane_axes(&vol.geometry, plane).slice;
             let slice = seed(&vol, points[0])[axis];
             points.iter_mut().for_each(|p| p[axis] = slice as f64);
-            let m = polymix_imaging::measure::measure(&vol, tool, plane, slice, points);
+            let mut m = polymix_imaging::measure::measure(&vol, tool, plane, slice, points);
+            m.note = a.opt_str("text").unwrap_or_default().trim().to_string();
+            m.everywhere = a.opt_bool("all_slices").unwrap_or(false);
+            if tool == polymix_imaging::MeasureTool::Text && m.note.is_empty() {
+                return Err("Give the text".into());
+            }
             let text = m.text();
             ws.measure.items.push(m);
-            Ok(format!("{}: {text}", tool.label()))
+            ws.info = true;
+            Ok(if text.is_empty() { tool.label().to_string() } else { format!("{}: {text}", tool.label()) })
         }
         "centerline" => {
             let in_voxels = a.opt_bool("in_voxels") == Some(true);
@@ -1055,7 +1063,7 @@ fn loaded(ws: &SegmentationWorkspace) -> Result<Arc<LoadedVolume>, String> {
     if let Some(e) = &ws.error {
         return Err(format!("The volume could not be shown: {}", polymix_workspace::guard::scrub_paths(e)));
     }
-    ws.volume.clone().ok_or_else(|| "No volume is loaded. The Segmentation tab loads the volume selected in the Volume workspace (volume_do select) while it is shown, and it is shown now: app_wait, then try again.".into())
+    ws.volume.clone().ok_or_else(|| "No volume is loaded. The Volumes tab loads the volume selected in the Browser workspace (volume_do select) while it is shown, and it is shown now: app_wait, then try again.".into())
 }
 
 /// A segment's index, from its label number or name.
@@ -1451,7 +1459,7 @@ fn effect(ws: &mut SegmentationWorkspace, vol: &LoadedVolume, action: &str, a: &
             Some(e) => (e, None),
             None => return Err("No effect is in use".into()),
         },
-        _ => return Err(format!("the Segmentation workspace has no action {action}")),
+        _ => return Err(format!("the Volumes workspace has no action {action}")),
     };
     ws.effect = Some(effect);
     ws.start_op(effect, seed, ctx);
@@ -1523,6 +1531,9 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
     // (After MPR, which shows its lines and puts the setting back.)
     if let Some(c) = a.opt_bool("crosshair") {
         ws.crosshair = c;
+    }
+    if let Some(i) = a.opt_bool("info") {
+        ws.info = i;
     }
     let state = ws.state.as_ref().ok_or("No volume")?;
     if let Some(l) = a.opt_str("layout") {
@@ -1790,8 +1801,12 @@ mod tests {
         assert_eq!(ws.effect, Some(Effect::ALL[0]));
         press(&mut ws, egui::Key::Num1, true);
         assert_eq!(ws.effect, Some(Effect::ALL[10]));
-        press(&mut ws, egui::Key::Space, false);
+        press(&mut ws, egui::Key::Backtick, false);
         assert_eq!(ws.effect, Some(Effect::ALL[0]), "back to the one before");
+        press(&mut ws, egui::Key::Space, false);
+        assert!(!ws.info && ws.effect == Some(Effect::ALL[0]), "Space hides what is over the images");
+        press(&mut ws, egui::Key::Space, false);
+        assert!(ws.info);
         press(&mut ws, egui::Key::I, false);
         assert!(ws.masking.intensity.is_some());
         press(&mut ws, egui::Key::I, false);
@@ -2225,7 +2240,7 @@ mod tests {
         assert!((f[1][2].dot(DVec3::X) - 30f64.to_radians().cos()).abs() < 1e-9, "the sagittal plane turned 30°");
         // Measurements: a ruler across the tube, a region in it.
         let r = run(&mut ws, &ctx, "measure", json!({"tool": "ruler", "points": [[5, 12, 16], [5, 20, 16]], "in_voxels": true})).unwrap();
-        assert_eq!(r["done"], "Ruler: 8.00 mm");
+        assert_eq!(r["done"], "Distance: 8.00 mm");
         run(&mut ws, &ctx, "measure", json!({"tool": "region", "points": [[16, 16, 16], [16, 18, 16]], "in_voxels": true, "plane": "sagittal"})).unwrap();
         let s = state(&mut ws);
         assert_eq!(s["measurements"].as_array().unwrap().len(), 2);

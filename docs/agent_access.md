@@ -78,19 +78,22 @@ For development and scripted runs:
 | `mesh_tool` | open (`tool`, `settings`), set (`settings`), run (`command`, `args`: one of the tool's actions), accept, cancel, click (`at`: the surface nearest a point) |
 | `mesh_file` | Open meshes or a project, export (`scope`), save the project. Absolute paths only; existing files are kept unless `overwrite` |
 
-### Volume and Segmentation
+### Browser and Volumes
+
+(The tools keep the names these tabs first had: `volume_*` work on Browser, `segmentation_*` on
+Volumes.)
 
 | Tool | What it does |
 |---|---|
 | `volume_catalog` | Folders, scan state, the DICOM tree (patients numbered), every volume (kind, format, dimensions, spacing), selected and previewed volume with its slice and window, image preparation (operation, running, last result) (`search`, `limit`) |
 | `volume_info` | One volume (`volume`): grid and voxel → RAS affine, orientation, data type, warnings, files, header fields by group |
-| `volume_do` | Volume's actions: select a volume (Segmentation then shows it), slice, window, add / remove a folder, rescan, cancel the scan, prepare an image (N4, denoise, resample, crop, reorient, register, subtract, normalise, vesselness, slab, time points, phase contrast, de-identified export), cancel it |
+| `volume_do` | Browser's actions: select a volume (Volumes then shows it), slice, window, add / remove a folder, rescan, cancel the scan, prepare an image (N4, denoise, resample, crop, reorient, register, subtract, normalise, vesselness, slab, time points, phase contrast, de-identified export), cancel it |
 | `segmentation_state` | The volume shown (grid, value range, window), crosshair voxel / RAS / value, segments with voxel counts and volumes in mL, effect and every effect's settings (with Otsu's threshold), masking, undo, display, running operation, message, a waiting volume-switch prompt |
-| `segmentation_do` | Segmentation's actions: add, select, rename / recolour / show / remove segments; threshold (or its preview), paint and erase strokes, flood fill, islands, margin, smoothing, logical operations; apply, cancel; masking; undo, redo; make a mesh for the Mesh tab; save (.seg.nrrd, .nii.gz); move the crosshair; window, opacity and views; answer the volume-switch prompt |
+| `segmentation_do` | Volumes' actions: add, select, rename / recolour / show / remove segments; threshold (or its preview), paint and erase strokes, flood fill, islands, margin, smoothing, logical operations; apply, cancel; masking; undo, redo; make a mesh for the Mesh tab; save (.seg.nrrd, .nii.gz); move the crosshair; window, opacity and views; answer the volume-switch prompt |
 
 Lengths are in millimetres. Volume numbers stay valid until the folders are scanned again.
 Mesh objects are addressed by their id, which never changes, and open boundaries by the number
-`mesh_object` gives them. Segmentation positions are RAS millimetres, or voxel indices with
+`mesh_object` gives them. Volumes' positions are RAS millimetres, or voxel indices with
 `in_voxels`, and segments are named by label number or name.
 
 ## How agents work the app
@@ -137,21 +140,21 @@ Whatever an agent reads is sent to its provider, so agents get less than the win
   whatever *Hide identifiers* is set to. Patients are numbered, never named.
 - Dates are cut to the year (the HIPAA Safe Harbor rule counts exact dates of care as
   identifiers).
-- The parts of patients' names and IDs found in the Volume catalog are masked in every text an
+- The parts of patients' names and IDs found in the Browser's catalog are masked in every text an
   agent receives. That includes mesh object names (which often come from file names), panel
   text and the log.
 - File paths in the log and in error messages are replaced with `<path>`.
 - Screenshots and panel reads show the window as it is. They are therefore refused while the
-  Volume or Segmentation tab is shown, unless *Hide identifiers* is on. The Mesh tab is always
+  Browser or Volumes tab is shown, unless *Hide identifiers* is on. The Mesh tab is always
   allowed.
 - `app_highlight` works on every tab. Where panels may not be read, it finds only
   Polymix's own controls, by their whole label: a label counts only if the program's source has
   it word for word. Rows made from your data (patients, studies, series, files) are never found,
   so an agent cannot try out names or dates. No text from the screen is sent back.
-- The typed Volume and Segmentation tools work on every tab, whatever *Hide identifiers* is
-  set to, since what they return is masked as above. Segmentation never names the volume.
+- The typed Browser and Volumes tools work on every tab, whatever *Hide identifiers* is
+  set to, since what they return is masked as above. Volumes never names the volume.
 
-Masking names in text relies on the DICOM patients the Volume workspace has found. A name in a
+Masking names in text relies on the DICOM patients the Browser workspace has found. A name in a
 file that is not DICOM and was not matched to a DICOM patient is not known, so it is not
 masked.
 
@@ -210,10 +213,10 @@ gets an error saying so.
 
 ## Limits
 
-- Segmentation's undo steps are not labelled; its status message says "Agent: …" instead.
+- Volumes' undo steps are not labelled; its status message says "Agent: …" instead.
 - The image preparation options are keys and values as the panel names them (listed in
   `volume_do`'s description), not a JSON Schema.
-- *Hide identifiers* and the Volume browser's filters are left to the user.
+- *Hide identifiers* and the Browser's filters are left to the user.
 - `app_ui` sees the shown tab only, plus open windows. Painted views (the 3D viewport, slice
   views) are not widgets, so `app_screenshot` and the read tools cover them.
 - Nothing is pushed to agents: they ask again (or `app_wait`) to see changes.

@@ -9,23 +9,23 @@ happens to segments afterwards. Goal: at least everything Slicer does. Sources: 
 [SegmentEditorExtraEffects](https://github.com/lassoan/SlicerSegmentEditorExtraEffects) and
 SlicerVMTK.
 
-**Which tab:** a tool lives in the tab of what it produces: images in **Volume**, segments
-(label maps) in **Segmentation**, surfaces in **Mesh**. A derived image (bias-corrected,
-denoised, resampled, vesselness) joins the Volume catalog as a Derived volume and can then be
-chosen as the Segmentation tab's source volume. Hand-offs are the exception: Make mesh and
-Mask volume sit where the work finishes (Segmentation) as buttons that send the result to the
+**Which tab:** a tool lives in the tab of what it produces: images in **Browser**, segments
+(label maps) in **Volumes**, surfaces in **Mesh**. A derived image (bias-corrected,
+denoised, resampled, vesselness) joins the Browser's catalog as a Derived volume and can then be
+chosen as the Volumes tab's source volume. Hand-offs are the exception: Make mesh and
+Mask volume sit where the work finishes (Volumes) as buttons that send the result to the
 tab that owns it.
 
 | Tab | Sections |
 |---|---|
-| Volume | [7. Image preparation](#7-image-preparation--volume-tab) |
-| Segmentation | [1](#1-foundations-needed-by-most-tools)–[6](#6-ai-assisted-segmentation-slicer-extensions) |
-| Volume and Segmentation | [8. Viewer features](#8-viewer-features--volume-and-segmentation-tabs-polymix-imaging) |
+| Browser | [7. Image preparation](#7-image-preparation--browser-tab) |
+| Volumes | [1](#1-foundations-needed-by-most-tools)–[6](#6-ai-assisted-segmentation-slicer-extensions) |
+| Browser and Volumes | [8. Viewer features](#8-viewer-features--browser-and-volumes-tabs-polymix-imaging) |
 | Mesh | [9. After segmentation](#9-after-segmentation--mesh-tab) |
 
 **Status:** ✅ done · 🟡 partial (see notes) · ❌ missing · ⚪ low priority.
 **Engine** is the GUI-free algorithm (`crates/mm-segment`, unit-tested); **UI** is the tool in
-the Segmentation tab (`crates/polymix-segmentation`). A tool is finished when both are ✅.
+the Volumes tab (`crates/polymix-segmentation`). A tool is finished when both are ✅.
 
 **Mouse:** with no tool active, Polymix's slice views keep the user's mapping (left drag =
 slices, right = pan, middle = zoom, left + right = window / level, wheel = slices). A tool that
@@ -49,7 +49,7 @@ needs the left button takes it (`SliceOptions::left_drag_scrolls = false` →
 | Masking — Modify other segments: Overwrite all (default), Overwrite visible, Allow overlap | 🟡 | 🟡 | Overwrite all / visible, and Keep other segments in place of Allow overlap (needs layers) |
 | Source volume and segmentation geometry: Specify geometry (oversampling, ROI extent, Pad output) | ❌ | 🟡 | Labels follow the volume's grid; selecting a volume on the same grid (e.g. its N4-corrected copy) keeps the segments, another grid asks before discarding them |
 | Effects in the 3D view (Paint, Scissors, Islands clicks) | — | ✅ | `VolumeView3d::pick` (first shown segment, else the surface / window centre / brightest voxel as rendered): a click paints a ball, picks an island or a flood-fill seed, or places a Draw tube / Surface cut / Guided vessel point; ⌘ / Ctrl + drag paints or draws Scissors (plain drags turn the camera) |
-| Shortcuts: ← / → slice, Shift + move = scroll to the pointer, Ctrl + wheel zoom, Esc, Space = last two effects, 1–0 / Shift + 1–0 = effects, i = intensity masking | — | ✅ | All but Shift + move (⚪); − / + resize the brush |
+| Shortcuts: ← / → slice, Shift + move = scroll to the pointer, Ctrl + wheel zoom, Esc, ` = last two effects (Space hides what is over the images, as in Visage), 1–0 / Shift + 1–0 = effects, i = intensity masking | — | ✅ | All but Shift + move (⚪); − / + resize the brush |
 
 ## 2. Segment Editor effects (Slicer core)
 
@@ -68,7 +68,7 @@ needs the left button takes it (`SliceOptions::left_drag_scrolls = false` →
 | **Scissors** — Erase inside / Erase outside / Fill inside / Fill outside; free-form, circle or rectangle (lines can snap horizontal / vertical); slice cut: Unlimited, Positive, Negative, Symmetric with thickness; slice or 3D views; Apply to visible segments | ✅ | ✅ | In the slice views (with slice ranges), and in the 3D view: ⌘ / Ctrl + drag, cutting through the whole depth along the view. Line snapping ⚪ |
 | **Islands** — Keep largest; Remove small (minimum size); Split islands to segments; Keep selected; Remove selected; Add selected (click an empty region) | ✅ | ✅ | All six; island clicks in the slice views |
 | **Logical operators** — Copy, Add, Subtract, Intersect, Invert, Clear, Fill; Bypass masking | ✅ | ✅ | All seven; Bypass masking |
-| **Mask volume** — Fill inside, Fill outside, or Fill inside and outside (binary) with fill values; Soft edge (Gaussian σ); output to a new or the same volume | ✅ | ✅ | Always a new image among the derived images (Volume tab) |
+| **Mask volume** — Fill inside, Fill outside, or Fill inside and outside (binary) with fill values; Soft edge (Gaussian σ); output to a new or the same volume | ✅ | ✅ | Always a new image among the derived images (Browser tab) |
 
 ## 3. SegmentEditorExtraEffects
 
@@ -87,23 +87,23 @@ needs the left button takes it (`SliceOptions::left_drag_scrolls = false` →
 
 | Slicer tool | Engine | UI | Notes |
 |---|---|---|---|
-| **Vesselness filtering** — Frangi filter: minimum / maximum vessel diameter, contrast, suppression of plates and blobs; result as a volume to threshold | ✅ | ✅ | In the Volume tab (§7): `mm_image::vessel`, Frangi / Sato / Jerman |
+| **Vesselness filtering** — Frangi filter: minimum / maximum vessel diameter, contrast, suppression of plates and blobs; result as a volume to threshold | ✅ | ✅ | In the Browser tab (§7): `mm_image::vessel`, Frangi / Sato / Jerman |
 | **Level set segmentation** — geodesic active contours from seeds, on the image or its vesselness | ✅ | ✅ | `mm_segment::level_set` (Caselles 1997, narrow band): Level set effect from the segment, on the threshold range or following the overlay shown (e.g. vesselness) |
 | **Guided arterial segmentation** — vessels grown along seed points / a rough centerline | ✅ | ✅ | `mm_segment::guided_vessel`: Guided vessel effect — a minimal path through the clicked points, a thin tube along it grown to the wall by a level set |
 | **Extract centerline** — centerline network / tree with radii, from a segment | ✅ | ✅ | `mm_segment::centerlines` (TEASAR, Sato 2000): Centerline section, ends placed by clicking or found; *At most n side branches* keeps the longest, *n pieces* traces that many separate parts; bumps, thin fins, flattened lumens and holes inside a rough segment give no branches; drawn in the slice and 3D views |
 | **Cross-section analysis** — diameter and area along a centerline | ✅ | ✅ | `mm_segment::{cross_sections, stenosis}`: area, equivalent / min / max diameter every 0.5 mm; the narrowest section and its narrowing; a diameter plot (a click goes there, the planes turned with the vessel); CSV |
-| *(not in Slicer)* **Two scans: register by images, segments, centerlines or matched points** — e.g. a cone-beam CT beside a T1 post-contrast MRI | ✅ | ✅ | Segmentation → Two scans: open a second scan beside the first (from the Volume tab's images, the same patient's first); each keeps its own segmentation, centerline and views, one in the views at a time (the crosshair stays on the same anatomy). Segment the same vessels in both, then Register: `mm_image::register_segments` fits scan 2's segment surface to scan 1's distance map (robust Geman–McClure, coarse-to-fine; parts seen in one scan only are tolerated), rigid by default, Rigid + scale for a CBCT whose magnification is off, from the placement as it is or searching ± mm around it; the surfaces' median distance before → after. *Register by images* needs no segments (`mm_image::ImagePair`): the scan covering less is looked up in the other, a cone-beam field's padding left out, over three resolutions, searching shifts and turns or refining the placement as it is; by *Edges* (normalised gradient fields; the default, best in small fields), *Mutual information* (normalised, what clinical fusion uses for CT with MR), *Bright vessels* (vesselness; a DSA that shows nothing else) or *Correlation* (scans of the same kind). It warns when a different placement fits nearly as well, when little overlaps, and when the measure does not suit the scans. *Match points* fits scan 2 to landmarks marked in both at the crosshair (three or more; the point that disagrees is named). *Try every method* runs all that suit the scans and what is segmented, places scan 2 where independent methods agree (within 5 mm at the field's corners), says when none does, and lists every placement found: click one to see it. All are one undo step. *Register by centerlines* places scan 2 by the two centerlines instead (extract each scan's first), from wherever it lies: for segments clean enough to give the vessels' courses; otherwise clean the meshes in the Mesh tab and use Edit → Register Centerlines there. By hand: turn / shift (and scale) fields about scan 2's centre, the Move tool (drag moves the other scan in a slice view, ⇧ + drag turns it about the crosshair), Undo / Redo, Reset, Centre, Invert. Save / Load as an ITK `.tfm` (fixed: scan 1, as Register writes). Make mesh from scan 2 places its surfaces on scan 1 as registered (names end “· scan 1” / “· scan 2”), so both scans' meshes line up in the Mesh tab, with scan 2's image slices there and meshes sent back; a checkbox keeps them in scan 2's own space instead. Aligning there works too: each mesh knows its scan, and the Mesh tab counts every move, turn and scale made to it (Transform, Align, Point Pairs, Register Centerlines, Align To Target, the 3D mouse; kept through undo and in projects, `scans.txt`), so right-click a mesh of either scan → Send placement to Segmentation (scan 2 placed on scan 1 as the meshes lie, undoable in Two scans) or Save placement as .tfm…, as often as wanted. Agents: `segmentation_do two_scans`; `mesh_edit send_placement_to_segmentation` / `save_placement` |
+| *(not in Slicer)* **Two scans: register by images, segments, centerlines or matched points** — e.g. a cone-beam CT beside a T1 post-contrast MRI | ✅ | ✅ | Volumes → Two scans: open a second scan beside the first (from the Browser tab's images, the same patient's first); each keeps its own segmentation, centerline and views, one in the views at a time (the crosshair stays on the same anatomy). Segment the same vessels in both, then Register: `mm_image::register_segments` fits scan 2's segment surface to scan 1's distance map (robust Geman–McClure, coarse-to-fine; parts seen in one scan only are tolerated), rigid by default, Rigid + scale for a CBCT whose magnification is off, from the placement as it is or searching ± mm around it; the surfaces' median distance before → after. *Register by images* needs no segments (`mm_image::ImagePair`): the scan covering less is looked up in the other, a cone-beam field's padding left out, over three resolutions, searching shifts and turns or refining the placement as it is; by *Edges* (normalised gradient fields; the default, best in small fields), *Mutual information* (normalised, what clinical fusion uses for CT with MR), *Bright vessels* (vesselness; a DSA that shows nothing else) or *Correlation* (scans of the same kind). It warns when a different placement fits nearly as well, when little overlaps, and when the measure does not suit the scans. *Match points* fits scan 2 to landmarks marked in both at the crosshair (three or more; the point that disagrees is named). *Try every method* runs all that suit the scans and what is segmented, places scan 2 where independent methods agree (within 5 mm at the field's corners), says when none does, and lists every placement found: click one to see it. All are one undo step. *Register by centerlines* places scan 2 by the two centerlines instead (extract each scan's first), from wherever it lies: for segments clean enough to give the vessels' courses; otherwise clean the meshes in the Mesh tab and use Edit → Register Centerlines there. By hand: turn / shift (and scale) fields about scan 2's centre, the Move tool (drag moves the other scan in a slice view, ⇧ + drag turns it about the crosshair), Undo / Redo, Reset, Centre, Invert. Save / Load as an ITK `.tfm` (fixed: scan 1, as Register writes). Make mesh from scan 2 places its surfaces on scan 1 as registered (names end “· scan 1” / “· scan 2”), so both scans' meshes line up in the Mesh tab, with scan 2's image slices there and meshes sent back; a checkbox keeps them in scan 2's own space instead. Aligning there works too: each mesh knows its scan, and the Mesh tab counts every move, turn and scale made to it (Transform, Align, Point Pairs, Register Centerlines, Align To Target, the 3D mouse; kept through undo and in projects, `scans.txt`), so right-click a mesh of either scan → Send placement to Segmentation (scan 2 placed on scan 1 as the meshes lie, undoable in Two scans) or Save placement as .tfm…, as often as wanted. Agents: `segmentation_do two_scans`; `mesh_edit send_placement_to_segmentation` / `save_placement` |
 | *(not in Slicer)* **Compare along a centerline** — a second lumen against the centerline's segment, section by section | ✅ | ✅ | `mm_segment::compare`: the same planes cut the other lumen: another segment, the other scan's segment (Two scans, placed as registered), a label map (its own grid, placed by an ITK `.tfm` from Register, either direction) or a mesh (LPS or RAS). Per station: area, equivalent / min / max diameter, wall distance along 36 rays, centroid offset; summary (ends and chosen ranges left out): mean, SD and limits of agreement of test − reference, wall distance by patient direction, each lumen's narrowest. Copy / Save CSV of stations and rays, JSON of the settings; agents: `segmentation_do compare`, `segmentation_compare` |
 
 ## 5. Segmentations module, statistics, import and export
 
 | Slicer | Engine | UI | Notes |
 |---|---|---|---|
-| Export segments as a label map: NIfTI, `.seg.nrrd` with segment names and colours | ✅ | ✅ | Save segmentation…; Slicer and the Volume tab read them back |
+| Export segments as a label map: NIfTI, `.seg.nrrd` with segment names and colours | ✅ | ✅ | Save segmentation…; Slicer and the Browser tab read them back |
 | Import a label map / `.seg.nrrd` / NIfTI labels as segments | ✅ | ✅ | Load segmentation…: `.seg.nrrd` (names, colours, status) or NIfTI (names from Polymix's description); another grid is resampled by position (nearest) |
 | Export segments as models (STL / OBJ / PLY), closed-surface smoothing | ✅ | 🟡 | Make mesh → Mesh tab (closed, manifold, LPS like Slicer), exported from there |
 | **Send to the Mesh tab** (Polymix) | ✅ | ✅ | Selected or every visible segment; arrives through Mesh's import (Append / Replace) |
-| Import a model as a segment (voxelise) | ✅ | ✅ | Mesh tab: right-click an object → Send to Segmentation; LPS or RAS chosen by overlap, inside by winding number |
+| Import a model as a segment (voxelise) | ✅ | ✅ | Mesh tab: right-click an object → Send to Volumes; LPS or RAS chosen by overlap, inside by winding number |
 | Copy / move segments between segmentations; convert representations | ❌ | ❌ | ⚪ |
 | **Segment statistics** — voxel count, volume (mm³, cm³), surface area, mean / SD / min / max / median intensity, centroid, bounding box, Feret diameter, roundness, elongation | ✅ | ✅ | `mm_segment::segment_stats` (surface within 1% on balls); Statistics section with a CSV copy; agents: `segmentation_statistics` |
 | Standard terminology (anatomical names and colours) | ❌ | ❌ | ⚪ |
@@ -117,11 +117,11 @@ needs the left button takes it (`SliceOptions::left_drag_scrolls = false` →
 | nnInteractive (segment from clicks, boxes, scribbles) | ❌ | ❌ | ⚪ external model |
 | Brain mask / skull stripping (SynthStrip, HD-BET) | ❌ | ❌ | A mask for N4, cropping and editable area; a classic (non-AI) fallback is possible |
 
-## 7. Image preparation — Volume tab
+## 7. Image preparation — Browser tab
 
 Image → image. Each result is a Derived volume (with where it came from, e.g. "N4 of Series 8")
-that the Segmentation tab can segment. **Engine** is GUI-free code (`mm-volume` or a new
-crate), **UI** the Volume tab. Parked ideas (slice geometry regularization, CT padding, CTA bone
+that the Volumes tab can segment. **Engine** is GUI-free code (`mm-volume` or a new
+crate), **UI** the Browser tab. Parked ideas (slice geometry regularization, CT padding, CTA bone
 removal, TOF slab correction, skull stripping, …): [future_work.md](future_work.md).
 
 | Tool | Engine | UI | Notes |
@@ -141,21 +141,23 @@ removal, TOF slab correction, skull stripping, …): [future_work.md](future_wor
 | **Save derived volumes** (NIfTI / NRRD) | ✅ | ✅ | `mm_volume::write::nifti` (u8 / i16 / f32); saved to `<data dir>/volume/derived`, listed as *Derived images* |
 | De-identified export (identifiers stripped, optional defacing) | ✅ | ✅ | `mm_volume::deid`: DICOM PS3.15 basic profile subset (UIDs replaced, dates shiftable, private tags dropped, screenshots skipped), NIfTI / Analyze / NRRD / MetaImage free text cleared, files named after the label; defacing ❌ |
 
-## 8. Viewer features — Volume and Segmentation tabs (`polymix-imaging`)
+## 8. Viewer features — Browser and Volumes tabs (`polymix-imaging`)
 
 | Feature | Status | Notes |
 |---|---|---|
-| Before / after comparison (toggle or split view) | ✅ | Compare with (Volume viewer) / Overlay (Segmentation): wipe with a divider, or toggle (T) |
+| Before / after comparison (toggle or split view) | ✅ | Compare with (Browser's viewer) / Overlay (Volumes): wipe with a divider, or toggle (T) |
 | Two volumes overlaid: foreground over background, opacity, colour map | ✅ | `layers::Fusion`: resampled by position onto the shown grid; window, colour map, opacity |
-| A fader between two scans | ✅ | Segmentation with two scans: the other scan, sampled where its placement puts each pixel (`layers::Placed`; black past its edge, so the far end shows it alone), blended over the one in the views; a wide slider under the views slides from scan 1 alone to scan 2 alone (drag, click, wheel; double-click: half and half; T: one end, then the other). Wipe and Toggle work too. The 3D view fades with it: the other scan, where it is placed, seen by the same camera, each with its own segments (`render3d::Over`) |
+| A fader between two scans | ✅ | Volumes with two scans: the other scan, sampled where its placement puts each pixel (`layers::Placed`; black past its edge, so the far end shows it alone), blended over the one in the views; a short slider in the top left corner of each view (as Visage has it) slides from scan 1 alone to scan 2 alone (drag, click, wheel; double-click: half and half; T: one end, then the other). Wipe and Toggle work too. The 3D view fades with it: the other scan, where it is placed, seen by the same camera, each with its own segments (`render3d::Over`) |
 | Window presets (CT brain / bone / angio; MR automatic) and colour maps | ✅ | Window ▾ (automatic, file, full range, six CT windows); grey, hot, rainbow, viridis and single hues |
 | Histogram while the window / level is dragged | ✅ | `polymix_imaging::histogram`: bottom left of the view, log counts, the window's ends and ramp; volume in slice views, the slice in the thumbnail |
 | Thick-slab MIP in the slice views | ✅ | MIP / MinIP / mean over a thickness in mm, on grid and oblique planes |
 | Oblique reslicing: rotate a plane, plane along a vessel | ✅ | ⌥ + drag turns the other two planes about a view; Straighten; the planes turned with a vessel at a centerline section. Every slice tool (Paint, Draw, Scissors, Level tracing, Threshold's local histogram, Engrave) and the measurements work on a turned plane, on the voxels it passes through (`polymix-segmentation/src/planar.rs`) |
-| MPR as in Visage 7 | ✅ | Segmentation: **2D / MPR** in the toolbar, in the bar under each view, or `M`. Coloured view frames and scout lines (blue axial, green coronal, red sagittal): drag the crossing or a line to move planes, a dot to turn them, a triangle for the slab; arrows show which way each view looks. *2D* puts the stock views back (planes, thin slices, and the zoom and pan of before); ⟲ (`R`) straightens only the planes (`polymix_imaging::mpr`). One slab thickness for the three views |
+| MPR as in Visage 7 | ✅ | Volumes: **2D / MPR** in the toolbar, in the bar under each view, or `M`. Coloured view frames and scout lines (blue axial, green coronal, red sagittal): drag the crossing or a line to move planes, a dot to turn them, a triangle for the slab; arrows show which way each view looks. *2D* puts the stock views back (planes, thin slices, and the zoom and pan of before); ⟲ (`R`) straightens only the planes (`polymix_imaging::mpr`). One slab thickness for the three views |
 | Layouts: one view, 1 × 3, 2 × 2; maximise a view | ✅ | Four-up, 3D over the three planes, three planes in a row; double-click fills the view area with a view and back |
-| A viewer in the Volume tab (for preparing images) | ✅ | *Viewer*: three planes under the browser with the same controls and Compare with |
-| Measurements in the views: ruler, angle, region statistics | ✅ | Ruler, Angle, Region (circle: area, mean ± SD, min, max) in the toolbar; listed, copied as text |
+| A viewer in the Browser tab (for preparing images) | ✅ | *Viewer*: three planes under the browser with the same controls and Compare with |
+| Measurements and annotations in the views, as in Visage 7 | ✅ | *Measure ▾* and five buttons in the toolbar: distance, perpendicular, vertical, ratio; angle, angle of two lines, Cobb's (a chain of lines); circular, elliptic, freehand, point, spherical and 3D freehand ROIs (area or volume, mean ± SD, min, max); arrow, text and circle annotations. Drag or click to draw; drag an end to change; right-click for *Show on all slices*, *Set size as default*, text, copy, delete. Kept in projects; agents have them too. Not taken over: Calibrate (volumes have a scale), spine labelling, balloon contours |
+| Everything over the images shown or hidden (Visage's Toggle All) | ✅ | **Space** or *Info* in the toolbar: names, position, window, directions, crosshair, MPR lines, measurements, matched points, centerline, opacity slider |
+| Names of the images in the views' top left corner | ✅ | One line each, brighter as more of it shows; masked by Hide identifiers |
 | Screenshots | ❌ | ⚪ |
 
 ## 9. After segmentation — Mesh tab
@@ -163,8 +165,8 @@ removal, TOF slab correction, skull stripping, …): [future_work.md](future_wor
 | Feature | Status | Notes |
 |---|---|---|
 | Receive segment meshes (`MeshWorkspace::add_meshes`) | ✅ | Through the import prompts |
-| Image slices in the Mesh 3D view, to check the surface against the image | ✅ | View → Image slices: the Segmentation tab's image through its crosshair (or placed by sliders), LPS or RAS |
-| Mesh → segment (voxelise; round trip for fixes) | ✅ | Right-click an object → Send to Segmentation |
+| Image slices in the Mesh 3D view, to check the surface against the image | ✅ | View → Image slices: the Volumes tab's image through its crosshair (or placed by sliders), LPS or RAS |
+| Mesh → segment (voxelise; round trip for fixes) | ✅ | Right-click an object → Send to Volumes |
 | Aneurysm morphology: neck width, dome height, aspect and size ratios | ❌ | ⚪ on surface + centerline |
 | Smoothing, remeshing, trim branch, flow extensions, centerline, CFD check | ✅ | See [feature_parity.md](feature_parity.md) |
 
@@ -175,7 +177,7 @@ removal, TOF slab correction, skull stripping, …): [future_work.md](future_wor
 1. Foundations: segment list, labels drawn in the slice and 3D views, undo / redo, masking
    (editable area, intensity range, overwrite modes); source volume picker.
 2. Threshold (preview, automatic), Islands, Paint / Erase (sphere brush), Local threshold and
-   Flood filling. In Volume: N4, crop, resample, saving derived volumes, and a viewer to
+   Flood filling. In Browser: N4, crop, resample, saving derived volumes, and a viewer to
    compare before and after.
 3. Make mesh → Mesh tab; save `.seg.nrrd` / NIfTI.
 4. Margin, Smoothing, Logical operators, Scissors, Hollow; thick-slab MIP in the views.

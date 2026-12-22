@@ -1,6 +1,6 @@
 # Future work: image preparation
 
-Ideas for the Volume tab's *Prepare image* that are parked until the vessel workflow needs
+Ideas for the Browser tab's *Prepare image* that are parked until the vessel workflow needs
 them (discussed 2026-10-19). Each entry says what goes wrong without it, how to build it and
 where it plugs in. What exists today: [segmentation_tools.md §7](segmentation_tools.md#7-image-preparation--volume-tab).
 Ordered by value for brain vessels → CFD.
@@ -128,7 +128,7 @@ first, no model needed. The result is a label map usable as N4's mask, an editab
 
 ## Also
 
-- **A viewer in the Volume tab, before / after comparison** (§8 of the tracking doc): tuning
+- **A viewer in the Browser tab, before / after comparison** (§8 of the tracking doc): tuning
   any of the above on a thumbnail is hard.
 
 ## Deferred further

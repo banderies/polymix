@@ -1,4 +1,4 @@
-//! Segmentation's work as a project file keeps it, beside the Mesh and Assembly tabs': for one
+//! Volumes' work as a project file keeps it, beside the Mesh and Assembly tabs': for one
 //! scan or two, the segments and their label maps, the crosshair and window, the measurements,
 //! the masking and centerline settings, and how scan 2 is placed on scan 1.
 //!
@@ -6,7 +6,7 @@
 //! keeps where their files are, and they are read again when it is opened. An image that is not
 //! there any more costs no work: its segments open on an empty image of the same grid, can be
 //! meshed, saved and registered as before, and go back over the image once it is selected in
-//! the Volume tab. The centerline is extracted again; undo steps and comparisons are not kept.
+//! the Browser tab. The centerline is extracted again; undo steps and comparisons are not kept.
 //!
 //! Entries: `segmentation/work.json`, and a label per voxel (one byte, x fastest) for each scan
 //! in `segmentation/scan_1.labels` and `segmentation/scan_2.labels`.
@@ -40,7 +40,7 @@ fn labels_entry(scan: usize) -> String {
     format!("segmentation/scan_{}.labels", scan + 1)
 }
 
-/// The work of the Segmentation tab at one moment. Copying it copies no label map.
+/// The work of the Volumes tab at one moment. Copying it copies no label map.
 #[derive(Clone)]
 pub struct SavedWork {
     about: Value,
@@ -206,6 +206,9 @@ impl ScanRef<'_> {
                 "slice": m.slice,
                 "frame": m.frame.map(|f| f.map(|v| v.to_array())),
                 "points": m.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                "rings": m.rings,
+                "text": m.note,
+                "everywhere": m.everywhere,
             })).collect::<Vec<_>>(),
             "centerline": {
                 "min_branch_mm": v.min_branch_mm,
@@ -226,7 +229,7 @@ impl ScanRef<'_> {
             (&s.name, s.colour.to_array(), s.label, s.status.key()).hash(h);
         }
         for m in &self.measure.items {
-            (m.tool.key(), m.plane.label(), m.slice).hash(h);
+            (m.tool.key(), m.plane.label(), m.slice, &m.rings, &m.note, m.everywhere).hash(h);
             hash_points(&m.points, h);
             hash_points(m.frame.as_ref().map_or(&[], |f| f.as_slice()), h);
         }
@@ -255,7 +258,7 @@ fn hash_points(points: &[DVec3], h: &mut impl Hasher) {
 }
 
 /// What a project just opened holds for this tab (`None`: nothing), which waits for the user to
-/// say whether it replaces their unsaved work, and the image selected in the Volume tab then.
+/// say whether it replaces their unsaved work, and the image selected in the Browser tab then.
 pub(crate) type Offer = (Option<SavedWork>, Option<Source>);
 
 /// A project's work being read: the images again, from their files.
@@ -489,7 +492,7 @@ impl SegmentationWorkspace {
 
     /// Take up the work of a project just opened (`None`: it has none, and the work open here
     /// is not its): at once when nothing unsaved is open, else after asking (then true).
-    /// `selected`: the image selected in the Volume tab, which does not replace the project's
+    /// `selected`: the image selected in the Browser tab, which does not replace the project's
     /// until another is.
     pub fn open_work(&mut self, work: Option<SavedWork>, selected: Option<&Volume>, ctx: &egui::Context) -> bool {
         // The Mesh tab's work was recovered, and with it what there was here then: what is open
@@ -635,7 +638,7 @@ impl SegmentationWorkspace {
         } else if missing.is_empty() {
             self.say("Opened the project's segmentation", false);
         } else {
-            self.say(format!("Opened the project's segments, but an image was not found, and is shown empty ({}). To bring it back, add its folder in the Volume tab and select it", missing.join("; ")), true);
+            self.say(format!("Opened the project's segments, but an image was not found, and is shown empty ({}). To bring it back, add its folder in the Browser tab and select it", missing.join("; ")), true);
         }
     }
 
@@ -659,13 +662,23 @@ impl SegmentationWorkspace {
             let points: Vec<DVec3> = m["points"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
             let slice = m["slice"].as_u64().unwrap_or(0) as usize;
             let axis = mm_volume::slice::plane_axes(&r.volume.geometry, plane).slice;
-            if points.len() == tool.points() && slice < r.volume.dims[axis] {
+            if tool.takes(points.len()) && slice < r.volume.dims[axis] {
                 // (On an oblique plane: its right, down and normal.)
                 let frame: Vec<DVec3> = m["frame"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
-                measure.items.push(match <[DVec3; 3]>::try_from(frame) {
+                let mut made = match <[DVec3; 3]>::try_from(frame) {
                     Ok(f) => polymix_imaging::measure::measure_oblique(&r.volume, tool, plane, f, points),
                     Err(_) => polymix_imaging::measure::measure(&r.volume, tool, plane, slice, points),
-                });
+                };
+                made.note = m["text"].as_str().unwrap_or_default().to_string();
+                made.everywhere = m["everywhere"].as_bool().unwrap_or(false);
+                // (A 3D freehand region's outlines, if they are of its points.)
+                let rings: Vec<usize> = m["rings"].as_array().into_iter().flatten().filter_map(|n| n.as_u64()).map(|n| n as usize).collect();
+                let whole = rings.iter().try_fold(0usize, |a, &n| a.checked_add(n)) == Some(made.points.len());
+                if tool == MeasureTool::Freehand3d && whole && rings.iter().all(|n| *n >= 3) {
+                    made.rings = rings;
+                    made.evaluate(&r.volume);
+                }
+                measure.items.push(made);
             }
         }
         let mut vessels = read_vessels(&about["centerline"]);
@@ -721,7 +734,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    /// `vol` as an image file and its entry, as the Volume tab has it.
+    /// `vol` as an image file and its entry, as the Browser tab has it.
     fn on_disk(dir: &Path, name: &str, vol: &LoadedVolume) -> Volume {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
@@ -798,7 +811,13 @@ mod tests {
         ws.measure.items = vec![
             polymix_imaging::measure::measure(&vol, MeasureTool::Ruler, Plane::Axial, 20, vec![c, c + DVec3::X]),
             polymix_imaging::measure::measure_oblique(&vol, MeasureTool::Region, Plane::Axial, frame, vec![c, edge]),
+            polymix_imaging::measure::measure(&vol, MeasureTool::Sphere, Plane::Coronal, 20, vec![c, c + DVec3::X * 3.0]),
         ];
+        let corners = |z: f64| [(10.0, 10.0), (20.0, 10.0), (15.0, 20.0)].map(|(x, y)| DVec3::new(x, y, z));
+        let mut drawn = polymix_imaging::measure::measure(&vol, MeasureTool::Freehand3d, Plane::Axial, 20, [corners(20.0), corners(21.0)].concat());
+        (drawn.rings, drawn.note, drawn.everywhere) = (vec![3, 3], "bulb".into(), true);
+        drawn.evaluate(&vol);
+        ws.measure.items.push(drawn);
         // Each change is another state.
         let version = ws.work_version().unwrap();
         ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
@@ -816,7 +835,7 @@ mod tests {
         // While its images are read the work is there to be saved again, whole.
         let meanwhile = back.work().expect("the project's");
         assert_eq!(meanwhile.about, work.about);
-        // What is selected in the Volume tab does not replace it.
+        // What is selected in the Browser tab does not replace it.
         back.show_volume(&v1, "MRI", None, &ctx);
         settle(&mut back, &ctx);
         back.show_volume(&v1, "MRI", None, &ctx);

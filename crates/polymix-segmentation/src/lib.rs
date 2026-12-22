@@ -1,11 +1,11 @@
-//! The Segmentation workspace: the volume selected in the Volume workspace, in three planes —
+//! The Volumes workspace: the volume selected in the Browser workspace, in three planes —
 //! axial (top left), sagittal (bottom left) and coronal (bottom right) — beside a 3D view
 //! (top right), with an editor on the left like 3D Slicer's Segment Editor: segments, effects
 //! (threshold, paint, erase, flood fill, islands, margin, smoothing, logical operators),
 //! masking, undo, saving, and meshes for the Mesh workspace.
 //!
 //! It depends only on `polymix-workspace` and the libraries (`mm-volume`, `mm-segment`,
-//! `polymix-imaging`), never on another workspace: the shell hands it the Volume workspace's
+//! `polymix-imaging`), never on another workspace: the shell hands it the Browser workspace's
 //! selection through [`SegmentationWorkspace::show_volume`] and takes its meshes through
 //! [`SegmentationWorkspace::take_meshes`].
 
@@ -61,20 +61,20 @@ const BACKDROP: Color32 = Color32::from_rgb(12, 12, 14);
 /// The planes, in the order of [`SegmentationWorkspace::views`].
 const PLANES: [Plane; 3] = [Plane::Axial, Plane::Sagittal, Plane::Coronal];
 
-/// The volume shown: enough of the Volume workspace's entry to recognise it again.
+/// The volume shown: enough of the Browser workspace's entry to recognise it again.
 #[derive(Clone)]
 struct Source {
     name: String,
     first_file: Option<PathBuf>,
     files: usize,
-    /// Its name as the Volume workspace lists it (identifiers masked when hidden there).
+    /// Its name as the Browser workspace lists it (identifiers masked when hidden there).
     label: String,
     /// Volumes in a 4D set (only the first is shown).
     volumes: usize,
     /// Where images made from it (Mask volume, Split volume) are saved: with its scans, in
-    /// the folder added in the Volume workspace that holds it.
+    /// the folder added in the Browser workspace that holds it.
     save_dir: Option<PathBuf>,
-    /// The Volume workspace's entry itself: where its files are, for a project to read it again.
+    /// The Browser workspace's entry itself: where its files are, for a project to read it again.
     image: Option<Arc<Volume>>,
     /// Its files were not found when a project was opened: an empty image is shown for it.
     missing: bool,
@@ -198,6 +198,8 @@ pub struct SegmentationWorkspace {
     views: [SliceView; 3],
     view3d: VolumeView3d,
     crosshair: bool,
+    /// What is written and drawn over the slice views is shown (Space).
+    info: bool,
     /// The crosshair setting from before MPR.
     crosshair_2d: Option<bool>,
     /// The planes changed under a left drag: it does nothing more until the button is up.
@@ -234,9 +236,9 @@ pub struct SegmentationWorkspace {
     outbox: Vec<(String, Mesh, Option<MeshOrigin>)>,
     /// They were made for an agent (Mesh adds them without asking).
     outbox_by_agent: bool,
-    /// Images saved for the Volume workspace (Mask volume).
+    /// Images saved for the Browser workspace (Mask volume).
     volume_outbox: Vec<PathBuf>,
-    /// A volume selected in the Volume workspace whose grid does not fit the segmentation:
+    /// A volume selected in the Browser workspace whose grid does not fit the segmentation:
     /// waiting for the user to discard the segmentation or keep working.
     pending: Option<(Source, Volume)>,
     /// A selection the user chose not to switch to.
@@ -250,7 +252,7 @@ pub struct SegmentationWorkspace {
     sketch: Option<sketch::Sketch>,
     /// Level tracing's region under the pointer.
     traced: Option<sketch::Traced>,
-    /// The effect in use before the current one, and the current one as last seen (Space
+    /// The effect in use before the current one, and the current one as last seen (`
     /// switches between the two).
     effects_seen: (Option<Effect>, Option<Effect>),
     /// The segment list shows segments whose names contain this, with this status.
@@ -272,13 +274,15 @@ pub struct SegmentationWorkspace {
     vessels: vessels::Vessels,
     /// The centerline's segment compared with another lumen along it.
     compare: compare::Compare,
-    /// Images that can be shown over this one (from the Volume workspace, asked for when the
+    /// Images that can be shown over this one (from the Browser workspace, asked for when the
     /// Overlay menu opens), and the one being loaded.
     overlay_choices: Vec<(Volume, String)>,
     wants_choices: bool,
     /// The Overlay menu was open last frame.
     overlay_menu_open: bool,
     fusion_job: Option<OverlayLoad>,
+    /// The Overlay menu's image shown (or being read): its name follows the menu's.
+    overlay_of: Option<Volume>,
     /// Threshold's local histogram: the region drawn and its values.
     local: Option<sketch::LocalRegion>,
     /// Segment statistics last measured (label, measures), for the label map at a version.
@@ -304,7 +308,7 @@ pub struct SegmentationWorkspace {
     look: look::State,
 }
 
-/// What Segmentation asks of the workspace that keeps project files.
+/// What Volumes asks of the workspace that keeps project files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectRequest {
     /// To the project's file (asking for one when it has none).
@@ -314,7 +318,7 @@ pub enum ProjectRequest {
     Open,
 }
 
-/// The image the Segmentation tab shows: its name, the crosshair (voxel coordinates) and the
+/// The image the Volumes tab shows: its name, the crosshair (voxel coordinates) and the
 /// window.
 pub struct ShownImage {
     pub volume: Arc<LoadedVolume>,
@@ -348,6 +352,7 @@ impl SegmentationWorkspace {
             views: PLANES.map(SliceView::new),
             view3d: VolumeView3d::new(),
             crosshair: true,
+            info: storage.filter(|_| !polymix_workspace::scripted()).and_then(|s| s.get_string("segmentation.info")).is_none_or(|v| v != "off"),
             crosshair_2d: None,
             press_again: false,
             smooth: true,
@@ -391,6 +396,7 @@ impl SegmentationWorkspace {
             wants_choices: false,
             overlay_menu_open: false,
             fusion_job: None,
+            overlay_of: None,
             local: None,
             stats: None,
             grow: None,
@@ -405,7 +411,7 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// Show `v`, the volume selected in the Volume workspace, listed there as `label`, whose
+    /// Show `v`, the volume selected in the Browser workspace, listed there as `label`, whose
     /// derived images are saved in `save_dir`. The same volume is not read again; one on the
     /// same grid keeps the segmentation; one on another grid replaces it only after the user
     /// agrees, if there are segments.
@@ -499,7 +505,7 @@ impl SegmentationWorkspace {
         self.overlay_choices.clear();
         self.wants_choices = true;
         if !keep {
-            self.measure.items.clear();
+            self.measure.clear();
             self.vessels = vessels::Vessels::default();
         }
         if !keep {
@@ -552,7 +558,7 @@ impl SegmentationWorkspace {
     /// the result arrives as a new segment).
     pub fn import_mesh(&mut self, name: String, mesh: Mesh, ctx: &egui::Context) {
         let Some(vol) = self.volume.clone() else {
-            self.say(format!("{name}: select the volume to segment in the Volume tab first, then send the mesh again"), true);
+            self.say(format!("{name}: select the volume to segment in the Browser tab first, then send the mesh again"), true);
             return;
         };
         if self.running.is_some() {
@@ -594,7 +600,7 @@ impl SegmentationWorkspace {
         self.scans_dialog_answers(ctx);
     }
 
-    /// Images saved for the Volume workspace (it lists them), taken by the shell.
+    /// Images saved for the Browser workspace (it lists them), taken by the shell.
     pub fn take_volumes(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.volume_outbox)
     }
@@ -800,7 +806,7 @@ impl SegmentationWorkspace {
             Ok(Outcome::Volumes { paths }) => {
                 let n = paths.len();
                 self.volume_outbox.extend(paths);
-                (format!("Saved {n} cropped image(s) with the volume's scans (Volume tab)"), false)
+                (format!("Saved {n} cropped image(s) with the volume's scans (Browser tab)"), false)
             }
             Ok(Outcome::Centerline(r)) => {
                 let (n, left_out) = (r.tree.branches.len(), r.tree.left_out);
@@ -832,7 +838,7 @@ impl SegmentationWorkspace {
             Ok(Outcome::Volume { path }) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.volume_outbox.push(path);
-                (format!("Saved “{name}” with the volume's scans (Volume tab)"), false)
+                (format!("Saved “{name}” with the volume's scans (Browser tab)"), false)
             }
             Ok(Outcome::Registered(r)) => (self.registered(*r), false),
             Ok(Outcome::LinesRegistered(r)) => self.lines_registered(*r),
@@ -1242,7 +1248,7 @@ impl SegmentationWorkspace {
     /// The keys, as in 3D Slicer's Segment Editor: ⌘Z / ⇧⌘Z undo and redo; Esc drops a shape
     /// in progress, then the effect; ← → ↑ ↓ the slice under the pointer; i intensity
     /// masking on / off (the threshold range); 1–0 the first ten effects, ⇧1–⇧0 the next;
-    /// Space the effect used before; − / + the brush; q / w the previous / next segment; in
+    /// ` the effect used before; Space what is written and drawn over the slice views; − / + the brush; q / w the previous / next segment; in
     /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight.
     fn keys(&mut self, ctx: &egui::Context) {
         if self.effect != self.effects_seen.1 {
@@ -1250,10 +1256,16 @@ impl SegmentationWorkspace {
             // Points (seeds) belong to the effect they were placed for.
             self.markers.clear();
         }
-        if ctx.egui_wants_keyboard_input() || self.running.is_some() {
+        use egui::{Key, Modifiers};
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
-        use egui::{Key, Modifiers};
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+            self.info = !self.info;
+        }
+        if self.running.is_some() {
+            return;
+        }
         let drawing = self.effect == Some(Effect::Draw);
         let numbers = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
         struct Pressed {
@@ -1267,7 +1279,7 @@ impl SegmentationWorkspace {
             toggle: bool,
             mpr: bool,
             straighten: bool,
-            space: bool,
+            previous: bool,
             brush: i32,
             segment: i32,
             effect: Option<usize>,
@@ -1284,7 +1296,7 @@ impl SegmentationWorkspace {
                 toggle: i.consume_key(Modifiers::NONE, Key::T),
                 mpr: i.consume_key(Modifiers::NONE, Key::M),
                 straighten: i.consume_key(Modifiers::NONE, Key::R),
-                space: i.consume_key(Modifiers::NONE, Key::Space),
+                previous: i.consume_key(Modifiers::NONE, Key::Backtick),
                 brush: 0,
                 segment: 0,
                 effect: None,
@@ -1368,7 +1380,7 @@ impl SegmentationWorkspace {
             self.effect = Some(*e);
             self.look.show_tool();
         }
-        if k.space {
+        if k.previous {
             self.effect = self.effects_seen.0;
         }
         // Esc in a segment's new name only drops that name. (egui takes the keyboard from the
@@ -1380,10 +1392,10 @@ impl SegmentationWorkspace {
             self.scans.move_tool = false;
         } else if escape && self.vessels.placing {
             self.vessels.placing = false;
+        } else if escape && self.measure.cancel_pending() {
+            // (A measurement being made, its menu or its text.)
         } else if escape && self.measure.tool.is_some() {
-            if !self.measure.cancel_pending() {
-                self.measure.tool = None;
-            }
+            self.measure.choose(None);
         } else if escape && self.sketch.take().is_none() {
             if self.markers.is_empty() {
                 self.effect = None;
@@ -1407,7 +1419,7 @@ impl SegmentationWorkspace {
             // seg.register[:<motion>[,<search mm>]]; seg.fit; seg.scans_close.
             "seg.scan2" | "seg.scan2!" => {
                 if self.scans.choices.is_empty() && cmd == "seg.scan2" {
-                    // Ask the Volume tab for the list, and try once more when it has come.
+                    // Ask the Browser tab for the list, and try once more when it has come.
                     self.scans.wants_choices = true;
                     self.script.push_front(format!("seg.scan2!:{arg}"));
                     return;
@@ -1646,6 +1658,16 @@ impl SegmentationWorkspace {
                         st.margin_mm = arg.parse().unwrap_or(st.margin_mm);
                         self.effect = Some(Effect::Margin);
                     }
+                    // seg.draw:<tool>,<axial|sagittal|coronal>,<x,y,z of each point (voxels)>
+                    "seg.draw" => {
+                        let mut parts = arg.splitn(3, ',');
+                        let (tool, plane, at) = (parts.next(), parts.next().unwrap_or("axial"), nums(parts.next().unwrap_or("")));
+                        let points: Vec<[f64; 3]> = at.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
+                        let r = crate::agent::act(self, "measure", &serde_json::json!({"tool": tool, "plane": plane, "points": points, "in_voxels": true, "text": if tool == Some("text") { "Text" } else { "" }}), ctx);
+                        if let polymix_workspace::agent::AgentReply::Now(Err(e)) = r {
+                            log::warn!("seg.draw: {e}");
+                        }
+                    }
                     "seg.smooth" => {
                         let (m, mm) = arg.split_once(',').unwrap_or((arg, ""));
                         if let Some(m) = SmoothMethod::ALL.into_iter().find(|x| x.key() == m) {
@@ -1677,7 +1699,7 @@ impl SegmentationWorkspace {
                         st.mesh_all_visible = arg == "all";
                         self.make_mesh(ctx);
                     }
-                    _ => log::warn!("unknown Segmentation script step {step}"),
+                    _ => log::warn!("unknown Volumes script step {step}"),
                 }
             }
         }
@@ -1732,7 +1754,7 @@ impl SegmentationWorkspace {
     fn switch_prompt(&mut self, ctx: &egui::Context) {
         let Some((p, v)) = self.pending.clone().filter(|_| self.editing_first()) else { return };
         egui::Window::new("Open another volume?").anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0)).collapsible(false).resizable(false).fade_in(false).show(ctx, |ui| {
-            ui.label(format!("{} is selected in the Volume tab.", p.label));
+            ui.label(format!("{} is selected in the Browser tab.", p.label));
             ui.label("Its voxel grid differs from this volume's, so opening it discards the segmentation.");
             ui.horizontal(|ui| {
                 if ui.button("Discard and open").clicked() {
@@ -1756,7 +1778,7 @@ impl SegmentationWorkspace {
             };
             ui.label(egui::RichText::new(&src.label).strong());
             if src.missing {
-                ui.colored_label(WARN, "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid: they can be meshed, saved and registered. To bring the image back, add its folder in the Volume tab and select it (scan 2: Replace scan 2)");
+                ui.colored_label(WARN, "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid: they can be meshed, saved and registered. To bring the image back, add its folder in the Browser tab and select it (scan 2: Replace scan 2)");
             }
             if let Some(v) = &self.volume {
                 let g = &v.geometry;
@@ -1797,6 +1819,7 @@ impl SegmentationWorkspace {
                     }
                 }
             });
+            polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.toggle_value(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.separator();
             self.measure.tool_buttons(ui);
@@ -1828,7 +1851,7 @@ impl SegmentationWorkspace {
         let mut pick = None;
         let menu = ui.menu_button("Overlay ▾", |ui| {
             if self.overlay_choices.is_empty() {
-                ui.weak("No other image overlaps this one (images are listed in the Volume tab)");
+                ui.weak("No other image overlaps this one (images are listed in the Browser tab)");
             }
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (k, (_, label)) in self.overlay_choices.iter().enumerate() {
@@ -1857,6 +1880,7 @@ impl SegmentationWorkspace {
     /// Load overlay choice `k` (in the background) to show over `vol`.
     fn start_overlay(&mut self, vol: Arc<LoadedVolume>, k: usize, ctx: &egui::Context) {
         let Some((other, label)) = self.overlay_choices.get(k).cloned() else { return };
+        self.overlay_of = Some(other.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let c = cancel.clone();
         // Replacing the load in progress (another choice) stops it.
@@ -1884,6 +1908,18 @@ impl SegmentationWorkspace {
 
     pub fn set_overlay_choices(&mut self, choices: Vec<(Volume, String)>) {
         self.overlay_choices = choices;
+        self.name_overlay();
+        // (Listed anew, the images may be named otherwise: Hide identifiers. Scan 2's name comes
+        // with the other list.)
+        self.scans.wants_choices |= self.scans.other.is_some() || self.scans.loading.is_some();
+    }
+
+    /// The overlay's name, as the Browser tab lists it now.
+    fn name_overlay(&mut self) {
+        let Some(label) = self.overlay_of.as_ref().and_then(|o| self.overlay_choices.iter().find(|(v, _)| v == o)).map(|c| c.1.clone()) else { return };
+        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|f| f.placed.is_none()) {
+            f.name = label;
+        }
     }
 
     fn status(&self, ui: &mut egui::Ui) {
@@ -1916,6 +1952,8 @@ impl SegmentationWorkspace {
                     "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if self.vessels.placing {
                     "Click: place an end of the centerline · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
+                } else if let Some(m) = self.measure.mouse_hint().filter(|_| !over_3d) {
+                    m
                 } else if let Some(m) = mouse {
                     m
                 } else if tool {
@@ -1930,13 +1968,7 @@ impl SegmentationWorkspace {
     }
 
     fn views_ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
-        let mut full = ui.available_rect_before_wrap();
-        // Two scans blended: the fader under the views.
-        if self.fader_shown() {
-            let bar = Rect::from_min_max(egui::pos2(full.left(), full.bottom() - scans::FADER_HEIGHT), full.max);
-            full.max.y = bar.top() - 1.0;
-            self.fader(ui, bar);
-        }
+        let full = ui.available_rect_before_wrap();
         // Axial, 3D, sagittal and coronal as the layout places them; or one of them filling
         // the area.
         self.rects = match self.maximized {
@@ -1970,12 +2002,19 @@ impl SegmentationWorkspace {
         let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
         let moving = self.scans.move_tool && self.scans.other.is_some();
         let effect = self.effect.filter(|_| self.running.is_none() && self.measure.tool.is_none() && !self.vessels.placing && !moving);
+        // What is about to be drawn or placed has to be seen.
+        self.info |= self.measure.take_used() || self.vessels.placing;
+        self.measure.hidden = !self.info;
+        let tool_drags = moving || self.vessels.placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
+        // (A measurement under the pointer has the left button too, to be dragged.)
+        let measuring = self.measure.takes_left(&ctx, &vol, !tool_drags);
         let opts = SliceOptions {
-            left_drag_scrolls: !moving && self.measure.tool.is_none() && !self.vessels.placing && !effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e))),
+            left_drag_scrolls: !tool_drags && !measuring,
             crosshair: self.crosshair,
             smooth: self.smooth,
             brush_mm: matches!(effect, Some(Effect::Paint | Effect::Erase)).then(|| self.settings.as_ref().map_or(5.0, |s| if s.pixel_mode { 0.3 } else { s.brush_mm })),
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
+            info: self.info,
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         self.update_preview(&vol);
@@ -2026,7 +2065,10 @@ impl SegmentationWorkspace {
         self.auto_update(&ctx);
         self.paint_sketches(ui, ctx.pointer_hover_pos(), &maps);
         self.measure.paint(ui, &vol, &maps, ctx.pointer_hover_pos());
-        self.paint_match_points(ui, &maps);
+        if self.info {
+            self.paint_match_points(ui, &maps);
+            self.view_corners(ui, &maps);
+        }
         // 3D: the finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|_| has_segments).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
@@ -2095,7 +2137,7 @@ impl SegmentationWorkspace {
         }
         self.input_3d(&vol, effect, picked, stroking, clicked, &ctx);
         // The centerline over the slice views and the 3D view (drawn after it).
-        self.paint_vessels(ui, &maps, self.rects[1].is_positive().then_some(self.rects[1]));
+        self.paint_vessels(ui, if self.info { &maps } else { &[] }, self.rects[1].is_positive().then_some(self.rects[1]));
         if let Some(at) = toggle {
             self.maximized = if self.maximized.is_some() { None } else { Some(at) };
         }
@@ -2114,14 +2156,14 @@ impl SegmentationWorkspace {
         } else if let Some(e) = &self.error {
             painter.text(centre, egui::Align2::CENTER_CENTER, format!("Cannot show this volume: {e}"), font, WARN);
         } else {
-            painter.text(centre, egui::Align2::CENTER_CENTER, "Select a series or volume in the Volume tab (⌘1) to see it here", font, weak);
+            painter.text(centre, egui::Align2::CENTER_CENTER, "Select a series or volume in the Browser tab (⌘1) to see it here", font, weak);
         }
     }
 }
 
 impl Workspace for SegmentationWorkspace {
     fn name(&self) -> &'static str {
-        "Segmentation"
+        "Volumes"
     }
 
     fn tick(&mut self, ctx: &egui::Context, active: bool) {
@@ -2139,10 +2181,11 @@ impl Workspace for SegmentationWorkspace {
             self.fusion_job = None;
             match r {
                 Ok(f) => {
-                    let name = f.name.clone();
                     if let Some(s) = &mut self.state {
                         s.fusion = Some(f);
                     }
+                    self.name_overlay();
+                    let name = self.state.as_ref().and_then(|s| s.fusion.as_ref()).map_or_else(String::new, |f| f.name.clone());
                     self.say(format!("Showing {name} over the image"), false);
                 }
                 Err(e) => self.say(format!("Overlay: {e:#}"), true),
@@ -2193,6 +2236,7 @@ impl Workspace for SegmentationWorkspace {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("segmentation.look", self.look.look.key().to_string());
+        storage.set_string("segmentation.info", if self.info { "on" } else { "off" }.to_string());
     }
 
     fn title(&self) -> String {
@@ -2201,10 +2245,10 @@ impl Workspace for SegmentationWorkspace {
             Some(_) if self.scans.other.is_some() => {
                 let (a, b) = self.scan_labels();
                 let n = if self.scans.editing_second { 2 } else { 1 };
-                format!("Polymix — Segmentation · {a} + {b} (scan {n} in the views){edited}")
+                format!("Polymix — Volumes · {a} + {b} (scan {n} in the views){edited}")
             }
-            Some(s) => format!("Polymix — Segmentation · {}{edited}", s.label),
-            None => "Polymix — Segmentation".into(),
+            Some(s) => format!("Polymix — Volumes · {}{edited}", s.label),
+            None => "Polymix — Volumes".into(),
         }
     }
 
@@ -2591,13 +2635,79 @@ pub(crate) mod tests {
         // A ruler and a region, on the plane.
         ws.effect = None;
         for tool in [polymix_imaging::MeasureTool::Ruler, polymix_imaging::MeasureTool::Region] {
-            ws.measure.tool = Some(tool);
+            ws.measure.choose(Some(tool));
             stroke(&mut ws, &[c]);
             stroke(&mut ws, &[c + egui::vec2(50.0, 0.0)]);
         }
         let [ruler, region] = &ws.measure.items[..] else { panic!("{:?}", ws.measure.items) };
         assert!(ruler.frame.is_some() && (ruler.value - region.value).abs() < 1e-6 && ruler.value > 1.0);
         assert!(region.stats.as_ref().is_some_and(|s| s.voxels > 20));
+    }
+
+    #[test]
+    fn what_is_over_the_images_and_measuring_by_hand() {
+        let mut ws = painting_ws();
+        ws.source = Some(crate::images::tests::source("scan"));
+        let ctx = egui::Context::default();
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+            texts
+        };
+        let button = |p, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let drag = |ws: &mut SegmentationWorkspace, a: egui::Pos2, b: egui::Pos2| {
+            frame(ws, vec![egui::Event::PointerMoved(a)]);
+            frame(ws, vec![button(a, true)]);
+            frame(ws, vec![egui::Event::PointerMoved(a.lerp(b, 0.5))]);
+            frame(ws, vec![egui::Event::PointerMoved(b)]);
+            frame(ws, vec![button(b, false)]);
+            frame(ws, vec![])
+        };
+        let vol = ws.volume.clone().unwrap();
+        let mut f = polymix_imaging::Fusion::new("other".to_string(), vol.values.to_vec(), polymix_imaging::ColourMap::Hot);
+        f.opacity = 0.0;
+        ws.state.as_mut().unwrap().fusion = Some(f);
+        frame(&mut ws, vec![]);
+        let shown = frame(&mut ws, vec![]);
+        for text in ["scan", "+ other", "0 %"] {
+            assert!(shown.iter().any(|t| t == text), "{text}: {shown:?}");
+        }
+        // The slider, dragged up in the axial view: more of the second image; no slice moves.
+        let cursor = ws.state.as_ref().unwrap().cursor;
+        let view = ws.rects[0];
+        let at = |y: f32| egui::pos2(view.left() + 17.0, view.top() + y);
+        drag(&mut ws, at(130.0), at(90.0));
+        let opacity = ws.state.as_ref().unwrap().fusion.as_ref().unwrap().opacity;
+        assert!((0.3..1.0).contains(&opacity), "{opacity}");
+        assert_eq!(ws.state.as_ref().unwrap().cursor, cursor);
+        // Hidden: nothing is written, and the corner is the image's again.
+        ws.info = false;
+        let shown = frame(&mut ws, vec![]);
+        assert!(shown.iter().all(|t| !t.contains("scan") && !t.contains(" %") && !t.starts_with("Axial")), "{shown:?}");
+        // Measuring brings it back; the line drawn can be dragged without the tool, and Esc
+        // put the tool away.
+        ws.measure.choose(Some(polymix_imaging::MeasureTool::Ruler));
+        let c = view.center();
+        drag(&mut ws, c, c + egui::vec2(60.0, 0.0));
+        assert!(ws.info && ws.measure.items.len() == 1);
+        let mm = ws.measure.items[0].value;
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let _ = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| ws.keys(ui.ctx()));
+        assert!(ws.measure.tool.is_none());
+        drag(&mut ws, c + egui::vec2(60.0, 0.0), c + egui::vec2(30.0, 0.0));
+        assert!((ws.measure.items[0].value / mm - 0.5).abs() < 0.03, "{} of {mm}", ws.measure.items[0].value);
+        assert_eq!(ws.state.as_ref().unwrap().cursor, cursor);
+        // Not while an effect has the left button.
+        ws.effect = Some(Effect::Paint);
+        let was = ws.measure.items.clone();
+        drag(&mut ws, c + egui::vec2(30.0, 0.0), c + egui::vec2(50.0, 0.0));
+        assert_eq!(ws.measure.items, was);
     }
 
     #[test]

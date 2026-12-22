@@ -16,7 +16,7 @@ impl SegmentationWorkspace {
     pub(crate) fn editor(&mut self, ui: &mut egui::Ui) {
         let Some(vol) = self.volume.clone().filter(|_| self.seg.is_some() && self.settings.is_some()) else {
             ui.add_space(8.0);
-            hint(ui, "Select a volume in the Volume tab (⌘1) to segment it.");
+            hint(ui, "Select a volume in the Browser tab (⌘1) to segment it.");
             return;
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -35,10 +35,8 @@ impl SegmentationWorkspace {
     pub(crate) fn measurements_section(&mut self, ui: &mut egui::Ui) {
         let n = self.measure.items.len();
         fold(ui, "segmentation.measurements", if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }, false, |ui| {
-            if n == 0 {
-                hint(ui, "Ruler, Angle and Region (in the toolbar) measure in the slice views.");
-            } else {
-                self.measure.list(ui);
+            if let (Some(at), Some(state)) = (self.measure.list(ui), &mut self.state) {
+                state.cursor = at;
             }
         });
     }
@@ -227,7 +225,7 @@ impl SegmentationWorkspace {
         let mut acts: Vec<Act> = Vec::new();
         let mut close = false;
         let help = format!(
-            "{}.\n\nKeys: 1–0 and ⇧1–⇧0 choose effects · Space: the effect before · i: limit to the threshold range on / off · q / w: previous / next segment · ← →: slices · − / +: brush size · Esc: drop what is being drawn or the points, then the effect.",
+            "{}.\n\nKeys: 1–0 and ⇧1–⇧0 choose effects · `: the effect before · Space: show or hide what is over the images · i: limit to the threshold range on / off · q / w: previous / next segment · ← →: slices · − / +: brush size · Esc: drop what is being drawn or the points, then the effect.",
             effect.hint()
         );
         card::show(ui, effect.key(), effect.label(), effect.summary(), &help, &mut close, |ui, card| {
@@ -707,7 +705,7 @@ impl SegmentationWorkspace {
                         if primary(ui, idle, "Save masked volume").clicked() {
                             acts.push(Act::Apply);
                         }
-                        hint(ui, "A new image, saved with this volume's scans (in the folder added in the Volume tab): it appears there.");
+                        hint(ui, "A new image, saved with this volume's scans (in the folder added in the Browser tab): it appears there.");
                     });
                 }
                 Effect::SplitVolume => {
@@ -730,7 +728,7 @@ impl SegmentationWorkspace {
                         if primary(ui, idle, "Split").clicked() {
                             acts.push(Act::Apply);
                         }
-                        hint(ui, "The images are saved with this volume's scans (in the folder added in the Volume tab), and appear there.");
+                        hint(ui, "The images are saved with this volume's scans (in the folder added in the Browser tab), and appear there.");
                     });
                 }
             }
@@ -877,7 +875,7 @@ impl SegmentationWorkspace {
         let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
         let save = ui.add_enabled(idle && has_segments, egui::Button::new("Save segmentation…")).on_hover_text("3D Slicer .seg.nrrd (names and colours) or a NIfTI label map").clicked();
         let load = ui.add_enabled(idle, egui::Button::new("Load segmentation…")).on_hover_text("Add the segments of a 3D Slicer .seg.nrrd or a NIfTI label map (read onto this volume's grid)").clicked();
-        hint(ui, "Meshes come in from the Mesh tab: right-click an object → Send to Segmentation.");
+        hint(ui, "Meshes come in from the Mesh tab: right-click an object → Send to Volumes.");
         if save {
             self.save_dialog(ctx);
         }

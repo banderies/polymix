@@ -108,7 +108,7 @@ impl SegmentationWorkspace {
         if vol.is_none() {
             card(ui, |ui| {
                 title(ui, "No image yet");
-                ui.label("Select a volume in the Volume tab (⌘1) to segment it.");
+                ui.label("Select a volume in the Browser tab (⌘1) to segment it.");
             });
         }
         vol
@@ -514,7 +514,7 @@ impl SegmentationWorkspace {
                 hint(ui, if x == y && y == z { format!("{x} mm") } else { format!("{x} × {y} × {z} mm") }).on_hover_text(&about);
             }
             if src.missing {
-                ui.colored_label(warn(ui), "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid. To bring the image back, add its folder in the Volume tab and select it (scan 2: Replace scan 2)");
+                ui.colored_label(warn(ui), "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid. To bring the image back, add its folder in the Browser tab and select it (scan 2: Replace scan 2)");
             }
             if let Some(o) = self.volume.as_ref().map(|v| v.geometry.obliquity_deg()).filter(|o| *o > 1.0) {
                 ui.colored_label(warn(ui), format!("⚠ oblique {o:.0}°")).on_hover_text("The views follow the voxel grid: each shows the patient plane nearest to it");
@@ -553,10 +553,10 @@ impl SegmentationWorkspace {
                     }
                 }
             });
+            polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.checkbox(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");
             ui.separator();
-            ui.weak("Measure");
             self.measure.tool_buttons(ui);
         });
         self.fusion_bar(ui);

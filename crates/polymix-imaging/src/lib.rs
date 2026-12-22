@@ -1,4 +1,4 @@
-//! Image views shared by the Volume and Segmentation workspaces: the mouse controls every
+//! Image views shared by the Browser and Volumes workspaces: the mouse controls every
 //! image view uses ([`nav`]), one plane of a volume ([`slice_view`]), the 3D view
 //! ([`render3d`]), the histogram shown while the window / level is dragged ([`histogram`]),
 //! colour maps, slabs, a second image over the first and layouts ([`layers`]), and rulers,

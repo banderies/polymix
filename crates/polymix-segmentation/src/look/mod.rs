@@ -1,4 +1,4 @@
-//! Prototype looks of the Segmentation tab, to compare side by side (branch
+//! Prototype looks of the Volumes tab, to compare side by side (branch
 //! `segmentation-ux`): the current one and three redesigns, switched in the strip above the
 //! toolbar. All of them drive the same tools and settings; only where things stand and how
 //! they look differ.
@@ -17,7 +17,7 @@ mod panels;
 use crate::effects::{Effect, Group};
 use egui::{Color32, FontId, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui};
 
-/// How the Segmentation tab is laid out.
+/// How the Volumes tab is laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Look {
     /// As it was: one panel, every section in a column.

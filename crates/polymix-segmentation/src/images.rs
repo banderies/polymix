@@ -275,7 +275,7 @@ impl SegmentationWorkspace {
             (format!("{said}. Check it: {d}"), true)
         } else if r.every {
             let others = self.scans.tries.iter().filter(|t| t.independent).count() > 1;
-            (format!("{said}. {}", if others { "No other method agrees with it: compare the placements found, with the fader" } else { "Nothing else could be tried to confirm it: check it with the fader" }), true)
+            (format!("{said}. {}", if others { "No other method agrees with it: compare the placements found, with the opacity slider" } else { "Nothing else could be tried to confirm it: check it with the opacity slider" }), true)
         } else {
             (said, false)
         }
@@ -384,7 +384,7 @@ impl SegmentationWorkspace {
     pub(crate) fn tries_ui(&mut self, ui: &mut egui::Ui, idle: bool) -> Option<Result<String, String>> {
         let mut act = None;
         ui.label(RichText::new("Register").strong());
-        let r = ui.add_enabled(idle, egui::Button::new("Try every method")).on_hover_text("Runs each method below that suits these scans (with the centerlines and segments, where both scans have them), and places scan 2 where most of them agree. The rest are listed, to look at with the fader (Undo takes it back)");
+        let r = ui.add_enabled(idle, egui::Button::new("Try every method")).on_hover_text("Runs each method below that suits these scans (with the centerlines and segments, where both scans have them), and places scan 2 where most of them agree. The rest are listed, to look at with the opacity slider (Undo takes it back)");
         if r.clicked() {
             act = Some(self.start_every_method(&ui.ctx().clone()));
         }

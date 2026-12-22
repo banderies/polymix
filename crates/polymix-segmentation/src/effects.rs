@@ -294,7 +294,7 @@ impl Group {
             Group::Image => "Segment by the volume's values: what is bright (or dark) and connected",
             Group::Hand => "Paint, draw and cut in the views; the image's values play no part (unless Limits says so)",
             Group::Segments => "Change segments already made, by their shapes only: the image's values play no part",
-            Group::Images => "Save new images from the volume, cut out or blanked by segments (they appear in the Volume tab)",
+            Group::Images => "Save new images from the volume, cut out or blanked by segments (they appear in the Browser tab)",
         }
     }
 }

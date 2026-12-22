@@ -1,6 +1,6 @@
 [package]
 name = "polymix-imaging"
-description = "Polymix image views shared by the Volume and Segmentation workspaces: mouse controls, slice views, 3D volume rendering"
+description = "Polymix image views shared by the Browser and Volumes workspaces: mouse controls, slice views, 3D volume rendering"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

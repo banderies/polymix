@@ -1,6 +1,6 @@
 [package]
 name = "polymix-segmentation"
-description = "Polymix Segmentation workspace: axial, sagittal and coronal views of a volume, for segmenting it"
+description = "Polymix Volumes workspace: axial, sagittal and coronal views of a volume, for segmenting it"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

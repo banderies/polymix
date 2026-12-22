@@ -1,6 +1,6 @@
 [package]
 name = "polymix-volume"
-description = "Polymix Volume workspace: find, organise and preview medical images (DICOM, NIfTI, NRRD)"
+description = "Polymix Browser workspace: find, organise and preview medical images (DICOM, NIfTI, NRRD)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

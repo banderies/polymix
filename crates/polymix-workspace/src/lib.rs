@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// One top-level workspace.
 pub trait Workspace {
-    /// Name on the tab and in crash reports ("Volume", "Mesh").
+    /// Name on the tab and in crash reports ("Browser", "Mesh").
     fn name(&self) -> &'static str;
     /// Draw the workspace into the space below the tab bar (only while its tab is shown).
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame);
@@ -92,7 +92,7 @@ pub trait Workspace {
     }
 }
 
-/// Where derived images are saved (prepared images, masked volumes): the Volume workspace
+/// Where derived images are saved (prepared images, masked volumes): the Browser workspace
 /// lists them.
 pub fn derived_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("volume").join("derived"))

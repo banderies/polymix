@@ -7,7 +7,7 @@
 //! parts, is in `assembly/`: its own `manifest.txt`, a mesh per part (`objects/N.bin`) unless
 //! the part is its Mesh object placed by a map (`link` and `pose`: it is made again from that
 //! object), and `joints.txt` (see [`crate::assembly::to_text`]). Meshes made from two scans are
-//! listed in `scans.txt`, recorded transforms in `transforms.txt`. The Segmentation tab's work
+//! listed in `scans.txt`, recorded transforms in `transforms.txt`. The Volumes tab's work
 //! is in `segmentation/` (see [`polymix_segmentation::SavedWork`]). Readers that do not know
 //! an entry pass it by.
 //!
@@ -121,7 +121,7 @@ pub struct Project {
     /// The transforms recorded in the Transforms browser (`transforms.txt`, see
     /// [`crate::transforms::to_text`]).
     pub transforms: Option<String>,
-    /// The Segmentation tab's work, or why it cannot be read (the rest opens all the same).
+    /// The Volumes tab's work, or why it cannot be read (the rest opens all the same).
     pub segmentation: Option<SavedWork>,
     pub segmentation_error: Option<String>,
 }
@@ -239,7 +239,7 @@ pub struct SaveProject {
     /// The transforms recorded in the Transforms browser (`transforms.txt`, see
     /// [`crate::transforms::to_text`]).
     pub transforms: Option<String>,
-    /// The Segmentation tab's work.
+    /// The Volumes tab's work.
     pub segmentation: Option<SavedWork>,
 }
 

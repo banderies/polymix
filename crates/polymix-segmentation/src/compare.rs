@@ -380,7 +380,7 @@ impl SegmentationWorkspace {
                 }
             }
             let settings = json!({
-                "reference": {"segment": reference_name, "of": "the image shown in Segmentation"},
+                "reference": {"segment": reference_name, "of": "the image shown in Volumes"},
                 "test": test,
                 "transform": transform,
                 "mesh_coordinates": matches!(input, TestInput::Mesh(_)).then_some(if mesh_lps { "LPS" } else { "RAS" }),
@@ -522,7 +522,7 @@ impl SegmentationWorkspace {
                         ui.checkbox(&mut c.mesh_lps, "LPS coordinates").on_hover_text("As Make mesh and 3D Slicer write meshes; off for RAS");
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(idle, egui::Button::new("Transform…")).on_hover_text("A registration's .tfm (from Volume → Prepare → Register, or 3D Slicer): needed when the file is of another scan").clicked() {
+                        if ui.add_enabled(idle, egui::Button::new("Transform…")).on_hover_text("A registration's .tfm (from Browser → Prepare → Register, or 3D Slicer): needed when the file is of another scan").clicked() {
                             file_dialog::pick_file(&ctx, TRANSFORM_DIALOG, file_dialog::FileDialog::new().set_title("Registration transform").add_filter("ITK transform (.tfm)", &["tfm", "txt"]));
                         }
                         match &c.transform {

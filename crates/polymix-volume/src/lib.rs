@@ -1,4 +1,4 @@
-//! The Volume workspace: find, organise and preview medical images.
+//! The Browser workspace: find, organise and preview medical images.
 //!
 //! Add a folder and Polymix finds the imaging data in it (DICOM, NIfTI, Analyze, NRRD),
 //! however messy the folder: DICOM is organised Patient → Study → Series like 3D Slicer's
@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// File extensions the Volume workspace opens when dropped on the window. (DICOM files
+/// File extensions the Browser workspace opens when dropped on the window. (DICOM files
 /// often have none; folders are always accepted.)
 const VOLUME_EXTENSIONS: [&str; 14] = ["nii", "gz", "dcm", "ima", "nrrd", "nhdr", "hdr", "img", "mha", "mhd", "mgz", "mgh", "tif", "tiff"];
 const WARN: egui::Color32 = egui::Color32::from_rgb(240, 170, 90);
@@ -133,7 +133,7 @@ pub struct VolumeWorkspace {
     viewer: viewer::Viewer,
     /// The images the viewer's can be compared with, and what they were listed for.
     viewer_choices: (Option<ChoicesKey>, Vec<Choice>),
-    /// Images Polymix saved (prepared here, masked or split in Segmentation), kept between
+    /// Images Polymix saved (prepared here, masked or split in Volumes), kept between
     /// sessions: offered first where images are offered to compare.
     made: Vec<PathBuf>,
 }
@@ -243,7 +243,7 @@ impl VolumeWorkspace {
         }
     }
 
-    /// The volume other workspaces show (Segmentation): the selected volume; for a series or
+    /// The volume other workspaces show (Volumes): the selected volume; for a series or
     /// a study, the one previewed if it is in it, else its first image. With its name as
     /// listed here (identifiers masked when hidden).
     /// The folder images derived from `v` are saved in, so that they live with the scans
@@ -253,7 +253,7 @@ impl VolumeWorkspace {
         save_dir(v.files.first()?, &self.roots)
     }
 
-    /// List images just saved (prepared here, masked or split in Segmentation) and scan
+    /// List images just saved (prepared here, masked or split in Volumes) and scan
     /// again: they are in a folder added already ([`Self::derived_dir_for`]); one that is not
     /// (its source was a file added on its own) is added itself. `select` selects the first
     /// when found.
@@ -321,7 +321,7 @@ impl VolumeWorkspace {
         out.into_iter().map(|(_, v, label)| (v, label)).collect()
     }
 
-    /// Images that can be opened as Segmentation's second scan beside the catalog's volume
+    /// Images that can be opened as Volumes' second scan beside the catalog's volume
     /// `current`: every image, overlapping it in space or not (scanners place a patient each in
     /// their own way), with its label (names masked as the browser shows them), the folder
     /// images made from it are saved in, and whether it is `current`'s patient's. That
@@ -419,6 +419,7 @@ impl VolumeWorkspace {
                     }
                 }
             }
+            "vol.viewer" => self.viewer.open = arg != "off",
             "vol.search" => self.search = arg.to_string(),
             // vol.prepare:op=resample,spacing=1 (vol.n4:… is op=n4) — on the previewed volume.
             "vol.prepare" | "vol.n4" => {
@@ -474,7 +475,7 @@ impl VolumeWorkspace {
                     None => println!("[volume] {arg} no catalog ({})", self.scan_error.as_deref().unwrap_or("not scanned")),
                 }
             }
-            _ => log::warn!("unknown Volume script step {step}"),
+            _ => log::warn!("unknown Browser script step {step}"),
         }
     }
 
@@ -633,7 +634,7 @@ impl VolumeWorkspace {
                     polymix_workspace::spinner(ui);
                     ui.label("Looking for images…");
                 } else {
-                    ui.heading("Volume");
+                    ui.heading("Browser");
                     ui.label("Add a folder: Polymix finds the DICOM, NIfTI, Analyze and NRRD data in it, however it is organised.");
                     if ui.button("Add folder…").clicked() {
                         pick_images_folder(&ctx);
@@ -1051,7 +1052,7 @@ fn has_dicom_magic(path: &Path) -> bool {
 
 impl Workspace for VolumeWorkspace {
     fn name(&self) -> &'static str {
-        "Volume"
+        "Browser"
     }
 
     fn tick(&mut self, ctx: &egui::Context, active: bool) {
@@ -1117,8 +1118,8 @@ impl Workspace for VolumeWorkspace {
 
     fn title(&self) -> String {
         match &self.catalog {
-            Some(c) => format!("Polymix — Volume ({} patients, {} other volumes)", c.patients.len(), c.files.len()),
-            None => "Polymix — Volume".into(),
+            Some(c) => format!("Polymix — Browser ({} patients, {} other volumes)", c.patients.len(), c.files.len()),
+            None => "Polymix — Browser".into(),
         }
     }
 

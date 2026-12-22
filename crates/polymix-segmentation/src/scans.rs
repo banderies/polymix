@@ -1,18 +1,18 @@
-//! Two scans in Segmentation: a second scan (e.g. a cone-beam CT beside a T1 post-contrast MRI)
+//! Two scans in Volumes: a second scan (e.g. a cone-beam CT beside a T1 post-contrast MRI)
 //! opened beside the first, each with its own segmentation, views and centerline. One is in the
 //! views and edited at a time; the other is shown over it where the placement puts it, and a
-//! fader under the views slides from one scan to the other.
+//! slider in the views' top left corner fades from one scan to the other.
 //!
 //! The placement is scan 2's world → scan 1's (RAS mm). It is set by hand (turns and shifts in
 //! the panel, or the Move tool's drags in the slice views) and by registering: the scans'
 //! segments to each other ([`mm_image::register_segments`]: the lumen segmented in each is the
 //! same shape), their centerlines ([`crate::lines`]), the images themselves or matched points
-//! ([`crate::images`]). Save writes it as an ITK transform (fixed: scan 1), as Volume → Register does.
+//! ([`crate::images`]). Save writes it as an ITK transform (fixed: scan 1), as Browser → Register does.
 
 use crate::effects::{Histogram, Outcome, Settings};
 use crate::segmentation::{Masking, Segmentation};
 use crate::{compare, vessels, Loading, OverlayKey, Running, SegmentationWorkspace, Source, PLANES};
-use egui::{Color32, RichText};
+use egui::RichText;
 use glam::{DMat3, DMat4, DVec3};
 use mm_image::{ImageParams, Measure, Motion, ScanSegment, SegmentParams, SegmentRegistration, SurfaceFit};
 use mm_segment::Mask;
@@ -29,8 +29,6 @@ const SAVE_TFM: &str = "segmentation.scans.save";
 const LOAD_TFM: &str = "segmentation.scans.load";
 /// Placements kept for Undo.
 const HISTORY: usize = 100;
-/// Height of the fader under the views.
-pub(crate) const FADER_HEIGHT: f32 = 38.0;
 
 /// What a scan has of its own: swapped with the workspace's fields when the other scan is
 /// brought into the views ([`SegmentationWorkspace::switch_scan`]).
@@ -182,7 +180,7 @@ pub(crate) struct Scans {
     pub left_out: Vec<String>,
     /// Matched landmarks (scan 1's, scan 2's), each in its scan's world (RAS mm).
     pub points: [Vec<DVec3>; 2],
-    /// Images that can be opened as scan 2 (asked of the Volume workspace as the menu opens):
+    /// Images that can be opened as scan 2 (asked of the Browser workspace as the menu opens):
     /// the volume, its label, where images made from it are saved, and whether it is scan 1's
     /// patient's.
     pub choices: Vec<(Volume, String, Option<PathBuf>, bool)>,
@@ -400,7 +398,7 @@ impl SegmentationWorkspace {
     /// An undoable change of the placement.
     pub fn apply_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) -> Result<String, String> {
         if self.scans.other.is_none() {
-            return Err(format!("Open {} with {} as scan 2 in Segmentation (Two scans), then send the placement again", scans[0], scans[1]));
+            return Err(format!("Open {} with {} as scan 2 in Volumes (Two scans), then send the placement again", scans[0], scans[1]));
         }
         let (first, second) = self.scan_labels();
         if [&first, &second] != [&scans[0], &scans[1]] {
@@ -418,7 +416,7 @@ impl SegmentationWorkspace {
     }
 
     /// [`Self::apply_mesh_placement`], said in the status line (the Mesh tab's Send placement
-    /// to Segmentation).
+    /// to Volumes).
     pub fn take_mesh_placement(&mut self, scans: &[String; 2], pose: DMat4) {
         let r = self.apply_mesh_placement(scans, pose);
         self.say_result(r);
@@ -455,7 +453,7 @@ impl SegmentationWorkspace {
     /// into the views first.
     pub(crate) fn open_second(&mut self, v: &Volume, label: &str, save_dir: Option<PathBuf>, ctx: &egui::Context) -> Result<String, String> {
         if self.volume.is_none() {
-            return Err("Open the first scan first (select it in the Volume tab)".into());
+            return Err("Open the first scan first (select it in the Browser tab)".into());
         }
         // (It may be working on the scan 2 this replaces.)
         if let Some(r) = &self.running {
@@ -711,25 +709,51 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// The fader under the views, in `rect` (while the other scan is blended over this one):
-    /// sliding it fades from scan 1 to scan 2.
-    pub(crate) fn fader(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let (first, second) = self.scan_labels();
-        let mut fade = self.scans.look.fade;
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(22, 22, 26));
-        let changed = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| polymix_imaging::layers::fader(ui, rect, &mut fade, &format!("1 · {first}"), &format!("2 · {second}"))).inner;
-        if changed {
-            self.scans.look.fade = fade;
-            let opacity = if self.scans.editing_second { 1.0 - fade } else { fade };
-            if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
-                f.opacity = opacity;
+    /// The top left corner of the slice views: the images shown, by name, and the slider that
+    /// fades between them. With two scans it goes from scan 1 to scan 2, whichever is in the
+    /// views.
+    pub(crate) fn view_corners(&mut self, ui: &mut egui::Ui, maps: &[polymix_imaging::ViewMap]) {
+        let fusion = self.state.as_ref().and_then(|s| s.fusion.as_ref());
+        let blended = fusion.is_some_and(|f| f.compare == Compare::Blend);
+        let ours = fusion.is_some_and(|f| self.scans.is_ours(f));
+        let shows = fusion.map_or(0.0, |f| match f.compare {
+            Compare::Blend => f.opacity,
+            Compare::Wipe => 0.5,
+            Compare::Toggle => f.showing as u8 as f32,
+        });
+        let mut fade = if ours && self.scans.editing_second { 1.0 - shows } else { shows };
+        let mut names = Vec::new();
+        if self.scans.other.is_some() {
+            let (first, second) = self.scan_labels();
+            names.push((format!("1 · {first}"), 1.0 - fade));
+            names.push((format!("2 · {second}"), fade));
+            if !ours {
+                // (Without the other scan over it, only the one in the views shows.)
+                for (k, n) in names.iter_mut().enumerate() {
+                    n.1 = if (k == 1) == self.scans.editing_second { 1.0 - shows } else { 0.0 };
+                }
             }
+        } else if let Some(s) = &self.source {
+            names.push((s.label.clone(), 1.0 - shows));
         }
-    }
-
-    /// Whether the fader is shown: the other scan blended over this one.
-    pub(crate) fn fader_shown(&self) -> bool {
-        self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| f.compare == Compare::Blend && self.scans.is_ours(f))
+        if let Some(f) = fusion.filter(|_| !ours) {
+            names.push((format!("+ {}", f.name), shows));
+        }
+        let mut changed = false;
+        for m in maps {
+            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: blended.then_some(&mut fade) });
+        }
+        if !changed {
+            return;
+        }
+        if ours {
+            self.scans.look.fade = fade;
+        }
+        let opacity = if ours && self.scans.editing_second { 1.0 - fade } else { fade };
+        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
+            f.opacity = opacity;
+        }
+        ui.ctx().request_repaint();
     }
 
     /// The Move tool's drags in the slice views: a left drag moves the other scan over this
@@ -818,7 +842,7 @@ impl SegmentationWorkspace {
     }
 
     /// Write the placement as an ITK transform: scan 1 is the fixed image (the file maps scan
-    /// 1's world to scan 2's, as Volume → Register writes it).
+    /// 1's world to scan 2's, as Browser → Register writes it).
     pub(crate) fn save_transform(&mut self, path: &std::path::Path) -> Result<String, String> {
         if self.scans.other.is_none() {
             return Err("There is no second scan".into());
@@ -890,7 +914,7 @@ impl SegmentationWorkspace {
                             ui.colored_label(crate::WARN, "Scan 2's segments are not saved: replacing it discards them");
                         }
                         if self.scans.choices.is_empty() {
-                            ui.weak("No other image (add folders in the Volume tab)");
+                            ui.weak("No other image (add folders in the Browser tab)");
                         }
                         let mut header = None;
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -939,7 +963,7 @@ impl SegmentationWorkspace {
             }
             let other_n = if self.scans.editing_second { 1 } else { 2 };
             ui.horizontal(|ui| {
-                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the fader under the views), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
+                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' top left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
                 if r.changed() && self.scans.show {
                     self.show_over_overlay();
                 }
@@ -1022,7 +1046,7 @@ impl SegmentationWorkspace {
             ui.checkbox(&mut self.scans.meshes_on_first, "Scan 2's meshes placed on scan 1").on_hover_text("Make mesh from scan 2 puts its surfaces where the placement puts scan 2 on scan 1, so both scans' meshes line up in the Mesh tab (with scan 2's image slices there); off: in scan 2's own scanner space");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Save transform…").on_hover_text("An ITK .tfm with scan 1 fixed, as Volume → Register writes it (also for 3D Slicer, and Compare's Transform)").clicked() {
+                if ui.button("Save transform…").on_hover_text("An ITK .tfm with scan 1 fixed, as Browser → Register writes it (also for 3D Slicer, and Compare's Transform)").clicked() {
                     let name = format!("{} to {}.tfm", safe(&second), safe(&first));
                     let mut dialog = file_dialog::FileDialog::new().set_title("Save the placement").set_file_name(name).add_filter("ITK transform (.tfm)", &["tfm"]);
                     let dir = if self.scans.editing_second { self.scans.other.as_ref().and_then(|o| o.source.as_ref()) } else { self.source.as_ref() }.and_then(|s| s.save_dir.clone());
@@ -1120,7 +1144,7 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// For the Volume workspace's list of images: whether the panel's menu asked for it.
+    /// For the Browser workspace's list of images: whether the panel's menu asked for it.
     pub fn wants_scan_choices(&mut self) -> bool {
         std::mem::take(&mut self.scans.wants_choices)
     }
@@ -1128,6 +1152,14 @@ impl SegmentationWorkspace {
     /// The images that can be opened as scan 2: the volume, its label, where images made from
     /// it are saved, and whether it is scan 1's patient's.
     pub fn set_scan_choices(&mut self, choices: Vec<(Volume, String, Option<PathBuf>, bool)>) {
+        // The scans open are named as the list names them now (Hide identifiers).
+        let other = self.scans.other.as_mut().and_then(|o| o.source.as_mut());
+        let loading = self.scans.loading.as_mut().map(|(_, s)| s);
+        for s in self.source.as_mut().into_iter().chain(other).chain(loading) {
+            if let Some((_, label, ..)) = choices.iter().find(|(v, ..)| s.is(v)) {
+                s.label.clone_from(label);
+            }
+        }
         self.scans.choices = choices;
     }
 
@@ -1136,7 +1168,7 @@ impl SegmentationWorkspace {
         self.scans.other.as_ref().and_then(|o| o.source.as_ref()).is_some_and(|s| s.is(v)) || self.scans.loading.as_ref().is_some_and(|(_, s)| s.is(v))
     }
 
-    /// Scan 1 in the views: the Volume tab's selection is scan 1's.
+    /// Scan 1 in the views: the Browser tab's selection is scan 1's.
     pub(crate) fn editing_first(&self) -> bool {
         !self.scans.editing_second
     }
@@ -1504,6 +1536,37 @@ pub(crate) mod tests {
             worst = worst.max((pose.transform_point3(q) - truth.transform_point3(q)).length());
         }
         worst
+    }
+
+    #[test]
+    fn open_scans_are_named_as_the_browser_lists_them_now() {
+        let ctx = egui::Context::default();
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        let v = |name: &str| scan(name, [8, 8, 8], 1.0, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO, DMat4::IDENTITY);
+        let entry = |name: &str| Volume {
+            format: mm_volume::model::Format::Nifti1,
+            kind: mm_volume::model::Kind::Image,
+            name: name.into(),
+            files: Vec::new(),
+            bytes: 0,
+            geometry: None,
+            data_type: None,
+            fields: Vec::new(),
+            warnings: Vec::new(),
+            voxels: mm_volume::model::Voxels::Unsupported("test".into()),
+            window: None,
+            photometric: None,
+            patient: None,
+            frame_time_ms: None,
+        };
+        ws.finish_loading(Ok(v("a")), false);
+        ws.source = Some(source("a"));
+        ws.finish_second(Ok(v("b")), source("b"));
+        ws.wants_scan_choices();
+        ws.set_overlay_choices(Vec::new());
+        assert!(ws.wants_scan_choices(), "asked for again with the other list");
+        ws.set_scan_choices(vec![(entry("b"), "Image 2".into(), None, true), (entry("a"), "Image 1".into(), None, true)]);
+        assert_eq!(ws.scan_labels(), ("Image 1".to_string(), "Image 2".to_string()));
     }
 
     #[test]

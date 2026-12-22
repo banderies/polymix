@@ -225,7 +225,7 @@ pub fn find(tree: &TreeUpdate, args: &Value, guarded: bool, mask: &dyn Fn(&str) 
         best.1.retain(|(_, n)| n.role() != Role::SpinButton || !sliders.contains(&name(n, &nodes)));
     }
     match &best.1[..] {
-        [] if guarded => Err("No control on screen has exactly that label. This tab can show patient identifiers, so agents can point at its controls by their whole label only; with Hide identifiers on (Volume tab toolbar), app_ui lists them and part of a label is enough. The control may also be in another tab, a closed menu or a folded section: point at what opens it first.".into()),
+        [] if guarded => Err("No control on screen has exactly that label. This tab can show patient identifiers, so agents can point at its controls by their whole label only; with Hide identifiers on (Browser tab toolbar), app_ui lists them and part of a label is enough. The control may also be in another tab, a closed menu or a folded section: point at what opens it first.".into()),
         [] => Err("Nothing on screen has that label. It may be in another tab, a closed menu or a folded section: point at what opens it first (app_ui lists what is shown).".into()),
         [(id, n)] => Ok((*id, line(*id, n))),
         many => {
@@ -347,7 +347,7 @@ mod tests {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button("Nested"));
                 });
                 ui.label("Holes: 2");
-                // Rows as the Volume tab makes them from patients' data, with the masked start.
+                // Rows as the Browser tab makes them from patients' data, with the masked start.
                 for row in ["••• •••  ·  ID •••  ·  F  ·  born 1980-01-01   (2 studies)", "2021-03-04 10:22  ·  CT HEAD   (3 series)", "F", "1980-01-01"] {
                     let _ = ui.button(row);
                 }

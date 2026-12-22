@@ -528,48 +528,76 @@ pub fn fusion_controls(ui: &mut egui::Ui, id: &str, f: &mut Fusion) -> bool {
     keep
 }
 
-/// A wide slider between two images, filling `rect`: `value` 0 shows the first alone (named
-/// on the left), 1 the second alone (named on the right). A click or drag on the track sets it,
-/// the wheel slides it (a notch about a tenth), a double-click centres it. Returns whether it
-/// changed.
-pub fn fader(ui: &mut egui::Ui, rect: egui::Rect, value: &mut f32, left: &str, right: &str) -> bool {
-    use egui::{Align2, FontId, Sense, Stroke};
-    let id = ui.scope_id().with("fader");
-    let response = ui.interact(rect, id, Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    let font = FontId::proportional(12.0);
-    let weak = ui.visuals().weak_text_color();
-    let strong = ui.visuals().strong_text_color();
-    // The names at the ends, each brighter as more of its image shows.
-    let mix = |a: Color32, b: Color32, t: f32| a.lerp_to_gamma(b, t.clamp(0.0, 1.0));
-    // (A little above the middle: the value is written under the knob.)
-    let y = rect.center().y - 4.0;
-    let l = painter.text(egui::pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, left, font.clone(), mix(weak, strong, 1.0 - *value));
-    let r = painter.text(egui::pos2(rect.right() - 8.0, y), Align2::RIGHT_CENTER, right, font, mix(weak, strong, *value));
-    let track = egui::Rect::from_min_max(egui::pos2(l.right() + 12.0, y - 3.0), egui::pos2((r.left() - 12.0).max(l.right() + 40.0), y + 3.0));
+/// What the top left corner of a slice view says besides its plane: the images shown, and how
+/// much of the second.
+pub struct Corner<'a> {
+    /// The images' names, one below the other, each with how much of it shows (0–1).
+    pub names: &'a [(String, f32)],
+    /// How much of the second image shows, while one is blended over the first.
+    pub fade: Option<&'a mut f32>,
+}
+
+/// Height of the corner's slider at most.
+const FADE_HEIGHT: f32 = 84.0;
+
+/// Draw `corner` over the slice view that fills `view` (after it: the slider takes the pointer
+/// before the view does). Sliding up shows more of the second image; the wheel slides it, and
+/// a double-click sets half and half. Returns whether the fade changed.
+pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner) -> bool {
+    use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke};
+    let painter = ui.painter_at(view);
+    let mut y = view.top() + 25.0;
+    for (name, shows) in corner.names {
+        // In the left half: the patient's direction stands in the middle.
+        let colour = Color32::from_gray(120).lerp_to_gamma(Color32::from_gray(220), shows.clamp(0.0, 1.0));
+        let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), FontId::proportional(12.0), colour);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((view.width() * 0.5 - 24.0).max(40.0));
+        let galley = painter.layout_job(job);
+        let at = pos2(view.left() + 8.0, y);
+        y += galley.size().y + 1.0;
+        for d in [vec2(1.0, 1.0), vec2(-0.5, 0.5)] {
+            painter.galley_with_override_text_color(at + d, galley.clone(), Color32::from_black_alpha(200));
+        }
+        painter.galley(at, galley, colour);
+    }
+    let Some(value) = corner.fade else { return false };
+    let height = FADE_HEIGHT.min(view.bottom() - y - 60.0);
+    if height < 36.0 {
+        return false;
+    }
+    let rect = Rect::from_min_size(pos2(view.left() + 6.0, y + 6.0), vec2(22.0, height));
+    let response = ui.interact(rect, ui.scope_id().with(("view_fade", id)), Sense::click_and_drag());
+    let track = Rect::from_center_size(rect.center(), vec2(4.0, height - 14.0));
     let before = *value;
     if let Some(p) = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on() || response.clicked()) {
-        *value = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+        *value = ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0);
     }
     if response.double_clicked() {
         *value = 0.5;
     }
     if response.hovered() {
-        let wheel = ui.input(|i| i.smooth_scroll_delta.y - i.smooth_scroll_delta.x);
-        if wheel != 0.0 {
-            *value = (*value + wheel / 500.0).clamp(0.0, 1.0);
+        let wheel = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+        if wheel != egui::Vec2::ZERO {
+            *value = (*value + (wheel.y - wheel.x) / 500.0).clamp(0.0, 1.0);
         }
     }
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, "Opacity"));
     let accent = Color32::from_rgb(255, 230, 120);
-    painter.rect_filled(track, 3.0, Color32::from_gray(60));
-    let x = track.left() + track.width() * *value;
-    painter.rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(x, track.max.y)), 3.0, accent.gamma_multiply(0.45));
+    painter.rect_filled(rect, 5.0, Color32::from_black_alpha(130));
+    painter.rect_filled(track, 2.0, Color32::from_gray(90));
+    let knob = pos2(track.center().x, track.bottom() - track.height() * *value);
+    painter.rect_filled(Rect::from_min_max(pos2(track.left(), knob.y), track.max), 2.0, accent.gamma_multiply(0.7));
     // A tick at the middle.
-    painter.vline(track.center().x, track.y_range().expand(3.0), Stroke::new(1.0, Color32::from_gray(110)));
-    painter.circle(egui::pos2(x, track.center().y), 7.0, accent, Stroke::new(1.0, Color32::BLACK));
-    painter.text(egui::pos2(x, track.bottom() + 6.0), Align2::CENTER_TOP, format!("{:.0} %", *value * 100.0), egui::FontId::proportional(10.0), weak);
-    response.on_hover_text("Slide between the two scans: left shows the first alone, right the second alone · wheel: slide · double-click: half and half · T: one end or the other");
+    painter.hline(track.x_range().expand(3.0), track.center().y, Stroke::new(1.0, Color32::from_gray(140)));
+    painter.circle(knob, if response.hovered() || response.dragged() { 7.0 } else { 6.0 }, accent, Stroke::new(1.0, Color32::BLACK));
+    painter.text(pos2(rect.right() + 5.0, knob.y), Align2::LEFT_CENTER, format!("{:.0} %", *value * 100.0), FontId::proportional(11.0), Color32::from_gray(200));
+    response.on_hover_text("How much of the second image shows: up, the second alone; down, the first alone · wheel: slide · double-click: half and half · T: one or the other");
     *value != before
+}
+
+/// The button that shows or hides everything over the slice views' images.
+pub fn info_button(ui: &mut egui::Ui, info: &mut bool) {
+    ui.toggle_value(info, "Info").on_hover_text("Everything written and drawn over the slice views: image names, position and window, patient directions, crosshair, measurements and the opacity slider. Space shows or hides it");
 }
 
 #[cfg(test)]

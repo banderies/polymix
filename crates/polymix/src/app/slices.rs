@@ -1,18 +1,18 @@
-//! Image slices in the 3D view: the image open in the Segmentation tab as axial, sagittal and
+//! Image slices in the 3D view: the image open in the Volumes tab as axial, sagittal and
 //! coronal planes among the meshes, to check a surface against the image it came from.
 
 use crate::image_planes::{PlaneSettings, PlanesFrame, PLANES};
 use mm_volume::load::LoadedVolume;
 use std::sync::Arc;
 
-/// The image the Segmentation tab shows, with its crosshair and window.
+/// The image the Volumes tab shows, with its crosshair and window.
 #[derive(Clone)]
 pub struct SliceSource {
     pub volume: Arc<LoadedVolume>,
     pub name: String,
     pub cursor: [f64; 3],
     pub window: (f64, f64),
-    /// The image's world → the meshes' (Segmentation's second scan placed on the first).
+    /// The image's world → the meshes' (Volumes' second scan placed on the first).
     pub placed: glam::DMat4,
 }
 
@@ -22,7 +22,7 @@ pub struct ImageSlices {
     pub source: Option<SliceSource>,
     /// Where the planes are and how they look (`None` until there is an image).
     pub settings: Option<PlaneSettings>,
-    /// The planes go through the Segmentation tab's crosshair, with its window.
+    /// The planes go through the Volumes tab's crosshair, with its window.
     pub follow: bool,
 }
 
@@ -31,7 +31,7 @@ impl ImageSlices {
         Self { follow: true, ..Default::default() }
     }
 
-    /// The image open in the Segmentation tab (`None`: none is).
+    /// The image open in the Volumes tab (`None`: none is).
     pub fn set_source(&mut self, source: Option<SliceSource>) {
         let same = match (&self.source, &source) {
             (Some(a), Some(b)) => Arc::ptr_eq(&a.volume, &b.volume),
@@ -45,7 +45,7 @@ impl ImageSlices {
             s.cursor = src.cursor;
             s.window = src.window;
         }
-        // Where the image lies among the meshes follows Segmentation always.
+        // Where the image lies among the meshes follows Volumes always.
         if let (Some(s), Some(src)) = (&mut self.settings, &source) {
             s.placed = src.placed;
         }
@@ -66,11 +66,11 @@ impl ImageSlices {
         let mut open = true;
         egui::Window::new("Image slices").open(&mut open).resizable(false).default_width(260.0).show(ctx, |ui| {
             let (Some(src), Some(s)) = (&self.source, &mut self.settings) else {
-                ui.weak("Open an image in the Segmentation tab (⌘2): its slices are shown here among the meshes.");
+                ui.weak("Open an image in the Volumes tab (⌘2): its slices are shown here among the meshes.");
                 return;
             };
             ui.label(egui::RichText::new(&src.name).strong());
-            ui.checkbox(&mut self.follow, "Follow the Segmentation crosshair").on_hover_text("The planes go through the crosshair of the Segmentation tab's views, with their window");
+            ui.checkbox(&mut self.follow, "Follow the Volumes tab's crosshair").on_hover_text("The planes go through the crosshair of the Volumes tab's views, with their window");
             let vol = &src.volume;
             for (k, plane) in PLANES.iter().enumerate() {
                 let axis = mm_volume::slice::plane_axes(&vol.geometry, *plane).slice;

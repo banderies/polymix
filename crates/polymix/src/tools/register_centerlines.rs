@@ -6,8 +6,8 @@
 //! ([`mm_edit::register_curves`]). The ways they fit are listed, best first, each previewed
 //! when chosen, with what speaks against it.
 //!
-//! Models made in Segmentation from two scans: the scan's other meshes can move along, and
-//! the placement go back to Segmentation, on Accept.
+//! Models made in Volumes from two scans: the scan's other meshes can move along, and
+//! the placement go back to Volumes, on Accept.
 
 use super::*;
 use crate::centerline::{self, WholeCenterlines};
@@ -46,7 +46,7 @@ pub struct RegisterCenterlinesTool {
     params: CurveParams,
     /// Move the other meshes of the object's scan along.
     along: bool,
-    /// Send the placement to Segmentation on Accept.
+    /// Send the placement to Volumes on Accept.
     send: bool,
     job: Option<Job<Option<Found>>>,
     /// Centerlines traced so far, kept for the next registration.
@@ -276,12 +276,12 @@ impl RegisterCenterlinesTool {
             match crate::scan_place::placement_of(cx.scene, id, self.onto.unwrap_or(id)) {
                 Ok(p) => {
                     cx.scene.send_placement = Some(p);
-                    said += "; sending the placement to Segmentation";
+                    said += "; sending the placement to Volumes";
                 }
-                Err(e) => said += &format!("; the placement was not sent to Segmentation: {e}"),
+                Err(e) => said += &format!("; the placement was not sent to Volumes: {e}"),
             }
         } else if pair {
-            said += " (right-click it → Send placement to Segmentation)";
+            said += " (right-click it → Send placement to Volumes)";
         }
         for d in doubts {
             said += &format!(" ⚠ {d}");
@@ -384,10 +384,10 @@ impl Tool for RegisterCenterlinesTool {
         }
         let others = self.object.map_or(0, |id| crate::scan_place::lying_with(cx.scene, id, self.onto).len());
         if others > 0 {
-            ui.checkbox(&mut self.along, format!("Move its scan's other meshes along ({others})")).on_hover_text("The meshes made in Segmentation from the same scan that lie as this one does");
+            ui.checkbox(&mut self.along, format!("Move its scan's other meshes along ({others})")).on_hover_text("The meshes made in Volumes from the same scan that lie as this one does");
         }
         if self.is_pair(cx.scene) {
-            ui.checkbox(&mut self.send, "Then send the placement to Segmentation").on_hover_text("On Accept: place scan 2 on scan 1 in Segmentation's Two scans as the meshes then lie (undoable there), and show it");
+            ui.checkbox(&mut self.send, "Then send the placement to Volumes").on_hover_text("On Accept: place scan 2 on scan 1 in Volumes' Two scans as the meshes then lie (undoable there), and show it");
         }
         let (accept, cancel) = ui_util::accept_cancel(ui, self.fit().is_some());
         if accept && self.commit(cx) {
@@ -492,8 +492,8 @@ impl Tool for RegisterCenterlinesTool {
             "max_turn_deg": {"type": "number", "description": "How far it may be turned from how it lies, degrees (5 to 180; 180 for a scan whose patient orientation is unknown). A better match beyond it is listed after the others"},
             "scale": {"type": "boolean", "description": "Also scale it evenly (0.8 to 1.25), for a cone-beam CT whose magnification is off"},
             "agree_mm": {"type": "number", "description": "How closely the centerlines should agree where they show the same vessel, mm (0.25 to 5)"},
-            "move_scan_along": {"type": "boolean", "description": "Move the other meshes made in Segmentation from the same scan along"},
-            "send_placement": {"type": "boolean", "description": "On accept, also send the placement to Segmentation's Two scans (meshes made from two scans only)"},
+            "move_scan_along": {"type": "boolean", "description": "Move the other meshes made in Volumes from the same scan along"},
+            "send_placement": {"type": "boolean", "description": "On accept, also send the placement to Volumes' Two scans (meshes made from two scans only)"},
         }}))
     }
 

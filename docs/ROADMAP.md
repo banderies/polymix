@@ -126,8 +126,8 @@ holes and Thicken (M18), which printed flow models need.
       "remember my choice".
 - [x] **M7.4 Project files**: save/open a scene (objects, groups, patch names, view, history-free).
 - [x] **M7.5 Autosave and crash recovery.**
-- [x] **M7.7 One project for every tab**: ⌘S in Mesh, Assembly or Segmentation (and autosave)
-      writes the work of all three; Segmentation's is in `segmentation/`
+- [x] **M7.7 One project for every tab**: ⌘S in Mesh, Assembly or Volumes (and autosave)
+      writes the work of all three; Volumes' is in `segmentation/`
       (`polymix_segmentation::SavedWork`), its images by reference.
 - [x] **M7.6 Formats**: AMF import/export; COLLADA, VRML, SMESH export; export selection only;
       Import Bunny / Sphere / Plane.
@@ -195,7 +195,7 @@ two holes (double-click each open edge, then `F`).
 
 ## M11 — Workspaces and shell
 
-Three top-level workspaces, **Volume | Segmentation | Mesh**, for the whole
+Three top-level workspaces, **Browser | Volumes | Mesh** (at first named Volume and Segmentation), for the whole
 DICOM / NIfTI → segmentation → mesh pipeline. Each lives in its own crate and is called
 through a crash guard, so a bug in one cannot stop the others.
 
@@ -209,7 +209,7 @@ through a crash guard, so a bug in one cannot stop the others.
 
 ## M12 — Volume data (`mm-volume`)
 
-The library behind the Volume workspace: no GUI, fully unit-tested.
+The library behind the Browser workspace: no GUI, fully unit-tested.
 
 - [x] **M12.1 Model and geometry**: catalog entries, DICOM patient / study / series tree,
       geometry (dims, spacing, RAS affine, orientation codes, obliquity), kinds (image, label
@@ -241,7 +241,7 @@ The library behind the Volume workspace: no GUI, fully unit-tested.
 
 ## M14 — Volume viewer
 
-Lives in the Segmentation tab, which shows the volume selected in Volume. Views are shared
+Lives in the Volumes tab, which shows the volume selected in Browser. Views are shared
 (`polymix-imaging`) so every image view behaves the same.
 
 - [x] **M14.1 Mouse controls for image views**: left drag slices, right drag pan, middle drag
@@ -262,27 +262,31 @@ Lives in the Segmentation tab, which shows the volume selected in Volume. Views 
       angles and regions (area and statistics), oblique planes (⌥ + drag turns the other two
       planes about a view; *Straighten*), the planes turned with a vessel at a centerline
       section (`polymix_imaging::{layers, measure, oblique}`).
-- [x] **M14.5 Viewer in the Volume tab**: *Viewer* shows the selected image in three planes
+- [x] **M14.8 Measuring and view information as in Visage 7**: sixteen tools (distances, angles,
+      regions of interest in 2D and 3D, annotations) drawn by dragging or clicking, changed by
+      their ends and a right-click menu; image names and a short opacity slider in the views' top
+      left corner; Space hides everything over the images.
+- [x] **M14.5 Viewer in the Browser tab**: *Viewer* shows the selected image in three planes
       under the browser, with the same controls and *Compare with* (derived images first:
       before and after N4, denoising, registration).
-- [x] **M14.7 MPR as in Visage 7** (Segmentation): scout lines with handles to move, turn and
+- [x] **M14.7 MPR as in Visage 7** (Volumes): scout lines with handles to move, turn and
       thicken the three planes, coloured view frames, a bar of viewer controls under each view,
       and *2D* to go back to the stock views; the slice tools and measurements on turned planes.
-- [x] **M14.6 Image slices in the Mesh 3D view**: the Segmentation tab's image as three
+- [x] **M14.6 Image slices in the Mesh 3D view**: the Volumes tab's image as three
       planes among the meshes (through its crosshair, LPS like meshes made from segments, or
       RAS), depth-tested, see-through, outlined in Slicer's colours (View → Image slices).
 
 ## M15 — Segmentation
 
 Every tool, effect by effect against 3D Slicer's Segment Editor (plus image preparation in
-the Volume tab and the viewer features they share), with engine and UI status:
+the Browser tab and the viewer features they share), with engine and UI status:
 [segmentation_tools.md](segmentation_tools.md).
 
 - [x] **M15.1 Engine** (`mm-segment`, no GUI): masks, threshold, region growing, islands,
       grow / shrink / open / close in mm (exact distance transforms), majority smoothing,
       hole filling; a mask to a closed, manifold mesh (smoothed distance field →
       `mm_solid::mesh_implicit`, LPS or RAS); NIfTI and Slicer `.seg.nrrd` label maps.
-- [x] **M15.2 Tools in the Segmentation tab** (see the tracking doc): every Segment Editor
+- [x] **M15.2 Tools in the Volumes tab** (see the tracking doc): every Segment Editor
       effect — Threshold with the eleven automatic methods and a local histogram, Paint /
       Erase (mm or % of the view, sphere, pixel mode), Draw, Level tracing, Scissors,
       Islands, Margin, Hollow, Smoothing (median, opening, closing, fill holes, Gaussian,
@@ -298,8 +302,8 @@ the Volume tab and the viewer features they share), with engine and UI status:
       smoothing region (⚪).
 - [x] **M15.3 Hand-off**: *Make mesh* sends the segment to the Mesh tab; save and load label
       maps (`.seg.nrrd`, NIfTI; another grid resampled by position); a mesh from the Mesh tab
-      (right-click → *Send to Segmentation*) becomes a segment.
-- [x] **M15.4 Image preparation in the Volume tab** (`mm-image`; Volume → *Prepare image*): N4
+      (right-click → *Send to Volumes*) becomes a segment.
+- [x] **M15.4 Image preparation in the Browser tab** (`mm-image`; Browser → *Prepare image*): N4
       bias correction, denoising (Gaussian, median, gradient / curvature diffusion, non-local
       means), resampling, crop / pad, reorientation and header fixes, rigid / affine
       registration (mutual information, `.tfm` for Slicer), subtraction, intensity

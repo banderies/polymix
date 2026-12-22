@@ -1,8 +1,8 @@
-//! The Segmentation tab's work in the project files this workspace keeps: a project saved in
+//! The Volumes tab's work in the project files this workspace keeps: a project saved in
 //! either tab, and every autosave, holds the work of both.
 //!
 //! The workspaces do not know each other; the shell passes between them, each frame: which
-//! state Segmentation's work is in ([`MeshWorkspace::segmentation_is_at`]), the work itself
+//! state Volumes' work is in ([`MeshWorkspace::segmentation_is_at`]), the work itself
 //! when a save waits for it ([`MeshWorkspace::wants_segmentation_work`]), and the work of a
 //! project opened here ([`MeshWorkspace::take_work_to_open`]).
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct SegmentationWork {
-    /// The state Segmentation's work is in (`None`: it has none).
+    /// The state Volumes' work is in (`None`: it has none).
     now: Option<u64>,
     /// The work as last taken from there.
     kept: Option<SavedWork>,
@@ -23,28 +23,28 @@ pub(super) struct SegmentationWork {
     autosave: bool,
     /// The work of a project just opened (`Some(None)`: it has none), not handed on yet.
     to_open: Option<Option<SavedWork>>,
-    /// The user's unsaved work of a Segmentation that stopped, while a project opened since is
+    /// The user's unsaved work of a Volumes that stopped, while a project opened since is
     /// `to_open`: given back first when it starts again, so that it asks about the project's.
     mine: Option<SavedWork>,
-    /// What the project Segmentation asks about holds for it.
+    /// What the project Volumes asks about holds for it.
     offer: Option<Option<SavedWork>>,
-    /// Take Segmentation's work once, though no save waits: another is open there now, and is
+    /// Take Volumes' work once, though no save waits: another is open there now, and is
     /// what there is should it stop.
     take_once: bool,
-    /// Segmentation has stopped, and not started again since.
+    /// Volumes has stopped, and not started again since.
     stopped: bool,
-    /// Segmentation waits for the user to say whether a project just opened replaces unsaved
+    /// Volumes waits for the user to say whether a project just opened replaces unsaved
     /// work there. Until then the project cannot be saved.
     asking: bool,
     /// Show that question: a save was asked for.
     show_question: bool,
     /// What the project being saved holds ([`SavedWork::content`]), and whether that is done.
     saving: Option<(u64, Arc<AtomicBool>)>,
-    /// Saving or opening was asked for in Segmentation: how it goes is said there too.
+    /// Saving or opening was asked for in Volumes: how it goes is said there too.
     asked_there: bool,
     /// What to say there (and whether it is an error).
     notes: Vec<(String, bool)>,
-    /// Asked for in Segmentation, a project without segmentation work was opened: show it.
+    /// Asked for in Volumes, a project without segmentation work was opened: show it.
     show_mesh: bool,
 }
 
@@ -66,7 +66,7 @@ impl SegmentationWork {
         }
     }
 
-    /// The work as it is now: `None` until it was taken from Segmentation.
+    /// The work as it is now: `None` until it was taken from Volumes.
     pub fn current(&self) -> Option<Option<SavedWork>> {
         if let Some(w) = &self.to_open {
             return Some(w.clone());
@@ -78,7 +78,7 @@ impl SegmentationWork {
     }
 
     /// The work for an autosave: the user's own where a project opened may yet replace it (that
-    /// project has its own in its file). `None` until it was taken from Segmentation.
+    /// project has its own in its file). `None` until it was taken from Volumes.
     pub fn to_autosave(&self) -> Option<Option<SavedWork>> {
         match &self.mine {
             Some(w) => Some(Some(w.clone().beside_another_project())),
@@ -100,7 +100,7 @@ impl SegmentationWork {
     pub fn hold_save(&mut self) -> Option<String> {
         self.asking.then(|| {
             self.show_question = true;
-            "Not saved yet: first say in the Segmentation tab whether the project opened replaces the unsaved work there".into()
+            "Not saved yet: first say in the Volumes tab whether the project opened replaces the unsaved work there".into()
         })
     }
 
@@ -118,7 +118,7 @@ impl SegmentationWork {
 
     pub fn open(&mut self, work: Option<SavedWork>) {
         self.show_mesh = self.asked_there && work.is_none();
-        // With Segmentation stopped the user's unsaved work waits for it here. (Else it is there.)
+        // With Volumes stopped the user's unsaved work waits for it here. (Else it is there.)
         if self.stopped {
             let kept = self.kept.take().filter(|w| w.unsaved);
             self.mine = self.mine.take().or(kept);
@@ -136,7 +136,7 @@ impl SegmentationWork {
 }
 
 impl MeshWorkspace {
-    /// The state Segmentation's work is in (`None`: it has none).
+    /// The state Volumes' work is in (`None`: it has none).
     pub fn segmentation_is_at(&mut self, version: Option<u64>) {
         let s = &mut self.segmentation;
         s.now = version;
@@ -151,7 +151,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Segmentation waits for an answer (see [`SegmentationWork::hold_save`]).
+    /// Volumes waits for an answer (see [`SegmentationWork::hold_save`]).
     pub fn segmentation_asks(&mut self, asking: bool) {
         let s = &mut self.segmentation;
         s.take_once |= asking != s.asking;
@@ -161,7 +161,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Segmentation asks whether `work`, a project's, replaces the unsaved work there.
+    /// Volumes asks whether `work`, a project's, replaces the unsaved work there.
     pub fn segmentation_offered(&mut self, work: Option<SavedWork>) {
         self.segmentation.offer = Some(work);
     }
@@ -179,7 +179,7 @@ impl MeshWorkspace {
         std::mem::take(&mut self.segmentation.show_question)
     }
 
-    /// Segmentation stopped working: its work as last taken is what there is.
+    /// Volumes stopped working: its work as last taken is what there is.
     pub fn segmentation_stopped(&mut self) {
         let s = &mut self.segmentation;
         // It stopped with its question open: the project keeps its own work, and the user's
@@ -196,7 +196,7 @@ impl MeshWorkspace {
         s.now = s.kept.as_ref().map(|w| w.version);
     }
 
-    /// A save or autosave waits for Segmentation's work ([`Self::take_segmentation_work`]).
+    /// A save or autosave waits for Volumes' work ([`Self::take_segmentation_work`]).
     pub fn wants_segmentation_work(&self) -> bool {
         let s = &self.segmentation;
         s.take_once || (s.save_to.is_some() || s.autosave) && s.current().is_none()
@@ -209,7 +209,7 @@ impl MeshWorkspace {
     }
 
     /// The segmentation work of a project just opened (`Some(None)`: it has none), for
-    /// Segmentation to take up; before it, the user's own from before Segmentation stopped.
+    /// Volumes to take up; before it, the user's own from before Volumes stopped.
     pub fn take_work_to_open(&mut self) -> Option<Option<SavedWork>> {
         let s = &mut self.segmentation;
         if let Some(mut w) = s.mine.take() {
@@ -219,18 +219,18 @@ impl MeshWorkspace {
         s.to_open.take()
     }
 
-    /// Segmentation is the tab to show for the project opened: nothing is in the others.
+    /// Volumes is the tab to show for the project opened: nothing is in the others.
     pub fn is_empty(&self) -> bool {
         let ((mesh, _), (asm, _)) = self.desks();
         mesh.is_empty() && asm.is_empty()
     }
 
-    /// The project opened from Segmentation has work for the Mesh tab only: show that.
+    /// The project opened from Volumes has work for the Mesh tab only: show that.
     pub fn take_show_mesh(&mut self) -> bool {
         std::mem::take(&mut self.segmentation.show_mesh)
     }
 
-    /// What a project saved since the last call holds of Segmentation's work
+    /// What a project saved since the last call holds of Volumes' work
     /// ([`SavedWork::content`]).
     pub fn take_work_saved(&mut self) -> Option<u64> {
         let s = &mut self.segmentation;
@@ -242,7 +242,7 @@ impl MeshWorkspace {
         Some(content)
     }
 
-    /// Save or open a project as asked for in Segmentation.
+    /// Save or open a project as asked for in Volumes.
     pub fn project_request(&mut self, request: ProjectRequest, ctx: &egui::Context) {
         self.segmentation.asked_there = true;
         match request {
@@ -256,7 +256,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Say how saving or opening a project goes: here, and in Segmentation if asked for there.
+    /// Say how saving or opening a project goes: here, and in Volumes if asked for there.
     pub(super) fn project_note(&mut self, text: String, error: bool) {
         if self.segmentation.asked_there {
             self.segmentation.notes.push((text.clone(), error));
@@ -273,7 +273,7 @@ impl MeshWorkspace {
         std::mem::take(&mut self.segmentation.notes)
     }
 
-    /// Go on with a save that waited for Segmentation's work, once that is here, or for the
+    /// Go on with a save that waited for Volumes' work, once that is here, or for the
     /// save before it to end.
     pub(super) fn waiting_save(&mut self, ctx: &egui::Context) {
         if self.save_job.is_some() || self.segmentation.current().is_none() {
@@ -333,7 +333,7 @@ impl MeshWorkspace {
 mod tests {
     use super::*;
 
-    /// Changes in Segmentation are autosaved too, once its work has been handed over, and what
+    /// Changes in Volumes are autosaved too, once its work has been handed over, and what
     /// is recovered is not taken for a saved project.
     #[test]
     fn autosave_holds_segmentation_and_recovery_brings_it_back() {
@@ -344,7 +344,7 @@ mod tests {
         ws.prefs.autosave_minutes = 1;
         ws.autosave = Some(Autosave { file: file.clone(), marker: dir.join("session.lock"), saved_generation: ws.edits(), saved_segmentation: None, last_time: 0.0, job: None });
         assert_eq!(ws.autosave_wait(70.0), None);
-        // Work in Segmentation alone (empty here: only its state matters).
+        // Work in Volumes alone (empty here: only its state matters).
         let work = |version: u64| {
             let grid = mm_volume::geometry::Geometry::from_axes([2, 2, 2, 1], [1.0; 3], [glam::DVec3::X, glam::DVec3::Y, glam::DVec3::Z], glam::DVec3::ZERO);
             let about = serde_json::json!({"version": 1, "scans": [{"name": "an image", "grid": grid, "segments": []}]}).to_string().into_bytes();

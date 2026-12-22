@@ -184,7 +184,7 @@ struct Autosave {
     file: PathBuf,
     marker: PathBuf,
     saved_generation: u64,
-    /// The state of Segmentation's work saved last.
+    /// The state of Volumes' work saved last.
     saved_segmentation: Option<u64>,
     last_time: f64,
     job: Option<Job<()>>,
@@ -265,7 +265,7 @@ struct ImportLook {
     texture: Option<std::sync::Arc<crate::scene::TextureImage>>,
     /// Imported as a reference (File → Import reference…).
     reference: bool,
-    /// Made in Segmentation from one of two scans (Make mesh).
+    /// Made in Volumes from one of two scans (Make mesh).
     origin: Option<polymix_segmentation::MeshOrigin>,
 }
 
@@ -900,7 +900,7 @@ pub struct MeshWorkspace {
     /// saved to / opened from.
     project_job: Option<(PathBuf, Job<OpenedProject>)>,
     project_path: Option<PathBuf>,
-    /// The Segmentation tab's work, saved in the same projects.
+    /// The Volumes tab's work, saved in the same projects.
     segmentation: segmentation_work::SegmentationWork,
     autosave: Option<Autosave>,
     /// An autosave left by a session that did not exit cleanly.
@@ -977,14 +977,14 @@ pub struct MeshWorkspace {
     show_objects: bool,
     /// The object browser folded to its title (click it to open again).
     objects_folded: bool,
-    /// Meshes for the Segmentation workspace (Send to Segmentation), taken by the shell.
+    /// Meshes for the Volumes workspace (Send to Volumes), taken by the shell.
     pub(crate) to_segmentation: Vec<(String, Mesh)>,
-    /// Scan 2's placement for Segmentation (Send placement to Segmentation): the two scans'
+    /// Scan 2's placement for Volumes (Send placement to Volumes): the two scans'
     /// names and scan 2's world → scan 1's. Taken by the shell.
     pub(crate) to_segmentation_placement: Option<([String; 2], glam::DMat4)>,
     /// The object whose placement Save placement… writes when its file panel answers.
     placement_for: Option<ObjectId>,
-    /// The Segmentation tab's image as slices among the meshes.
+    /// The Volumes tab's image as slices among the meshes.
     pub(crate) slices: slices::ImageSlices,
     /// Width of the object browser (drag its left edge).
     objects_width: f32,
@@ -1286,7 +1286,7 @@ impl MeshWorkspace {
         if ctx.input(|i| i.pointer.any_down()) {
             return;
         }
-        // Segmentation's work as it is now comes in the next frame.
+        // Volumes' work as it is now comes in the next frame.
         let Some(work) = self.segmentation.to_autosave() else {
             self.segmentation.wait_to_autosave();
             ctx.request_repaint();
@@ -1390,7 +1390,7 @@ impl MeshWorkspace {
     }
 
     /// The scene as an autosave project. It shares the scene's meshes and UVs: nothing is
-    /// copied here, on the UI thread. `segmentation`: the Segmentation tab's work.
+    /// copied here, on the UI thread. `segmentation`: the Volumes tab's work.
     fn autosave_project(&self, segmentation: Option<polymix_segmentation::SavedWork>) -> crate::project::SaveProject {
         let ((mesh, _), _) = self.desks();
         let objects = mesh.objects.iter().map(|o| save_object(o, o.group_names.iter().map(|(g, n)| (*g, n.clone())).collect())).collect();
@@ -1506,12 +1506,12 @@ impl MeshWorkspace {
         self.import_job = Some(Job::spawn(format!("Importing {n} file(s)"), ctx.clone(), move |progress| import_files(&files, obj_groups, reference, workers, progress)));
     }
 
-    /// The image the Segmentation tab shows, for the image slices (`None`: none is open).
+    /// The image the Volumes tab shows, for the image slices (`None`: none is open).
     pub fn set_image_source(&mut self, source: Option<slices::SliceSource>) {
         self.slices.set_source(source);
     }
 
-    /// Meshes sent to the Segmentation workspace (Send to Segmentation), taken by the shell.
+    /// Meshes sent to the Volumes workspace (Send to Volumes), taken by the shell.
     pub fn take_for_segmentation(&mut self) -> Vec<(String, Mesh)> {
         std::mem::take(&mut self.to_segmentation)
     }
@@ -1524,8 +1524,8 @@ impl MeshWorkspace {
         Some(f)
     }
 
-    /// Scan 2's placement sent to the Segmentation workspace (Send placement to
-    /// Segmentation), taken by the shell.
+    /// Scan 2's placement sent to the Volumes workspace (Send placement to
+    /// Volumes), taken by the shell.
     pub fn take_placement_for_segmentation(&mut self) -> Option<([String; 2], glam::DMat4)> {
         // Asked for by a tool as it was accepted (Register Centerlines).
         if let Some(p) = self.scene.send_placement.take() {
@@ -1551,7 +1551,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Add meshes made in another workspace (Segmentation's Make mesh), in file coordinates
+    /// Add meshes made in another workspace (Volumes' Make mesh), in file coordinates
     /// (LPS, Z up, like 3D Slicer's model files): they go through the import prompts like
     /// imported files, unless they were made for an agent.
     pub fn add_meshes(&mut self, meshes: Vec<(String, Mesh, Option<polymix_segmentation::MeshOrigin>)>, by_agent: bool) {
@@ -1564,7 +1564,7 @@ impl MeshWorkspace {
         let (mut meshes, mut looks): (Vec<_>, Vec<_>) = meshes
             .into_iter()
             .map(|(name, mesh, origin)| {
-                let note = format!("{name}: {} triangles from Segmentation", mesh.triangle_count());
+                let note = format!("{name}: {} triangles from Volumes", mesh.triangle_count());
                 let diagonal = mesh.bounds().diagonal();
                 ((name, mesh, note, diagonal), ImportLook { origin, ..Default::default() })
             })
@@ -1888,7 +1888,7 @@ impl MeshWorkspace {
         crate::transforms::track(self.scenes_mut().0, tracking, "");
         let note = format!("Opened {}", path.display());
         // (What this workspace had at hand when it stopped may lack what is open in
-        // Segmentation, which did not: that is not closed for it.)
+        // Volumes, which did not: that is not closed for it.)
         if segmentation.is_some() || !recovered {
             self.segmentation.open(segmentation.map(|mut w| {
                 w.unsaved = recovered;
@@ -1909,7 +1909,7 @@ impl MeshWorkspace {
     }
 
     /// What the project file panels chose, once they close (whichever tab is shown: they can be
-    /// opened from Segmentation too).
+    /// opened from Volumes too).
     fn project_dialog_answers(&mut self, ctx: &egui::Context) {
         if let Some(path) = file_dialog::take(ctx, OPEN_PROJECT) {
             self.open_project(path, ctx);
@@ -1954,7 +1954,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Save the scene and Segmentation's work as a project (asking for a file when there is
+    /// Save the scene and Volumes' work as a project (asking for a file when there is
     /// none yet or `save_as`; the file comes back in [`Self::project_dialog_answers`]).
     fn save_project(&mut self, ctx: &egui::Context, save_as: bool) {
         if self.is_empty() && !self.segmentation.any() {
@@ -1978,7 +1978,7 @@ impl MeshWorkspace {
         }
     }
 
-    /// Save the scene and Segmentation's work as a project at `path` (in the background).
+    /// Save the scene and Volumes' work as a project at `path` (in the background).
     fn save_project_to(&mut self, path: PathBuf, ctx: &egui::Context) -> Result<String, String> {
         if self.is_empty() && !self.segmentation.any() {
             return Err("Nothing to save.".into());
@@ -1988,7 +1988,7 @@ impl MeshWorkspace {
         }
         let msg = format!("Saving the project to {}", path.display());
         let Some(segmentation) = self.segmentation.current().filter(|_| self.save_job.is_none()) else {
-            // Segmentation's work as it is now comes in the next frame. (Or another save is
+            // Volumes' work as it is now comes in the next frame. (Or another save is
             // under way.)
             self.segmentation.wait_to_save(path);
             ctx.request_repaint();
@@ -2361,7 +2361,7 @@ impl MeshWorkspace {
     }
 
     /// Step `label` was undone or redone. Past the opening of a project the objects are another
-    /// project's than the file (and Segmentation's work) that is open: Save asks for a file.
+    /// project's than the file (and Volumes' work) that is open: Save asks for a file.
     fn crossed_opening(&mut self, label: &str) {
         if label == OPEN_STEP && self.project_path.take().is_some() {
             self.status += ". The objects are no longer the open project's: Save asks for a file";
@@ -2385,7 +2385,7 @@ impl MeshWorkspace {
                     self.project_asked_here();
                     self.open_project_dialog(&ctx);
                 }
-                if ui.button("Save project   ⌘S").on_hover_text("The Mesh, Assembly and Segmentation tabs' work, in one file").clicked() {
+                if ui.button("Save project   ⌘S").on_hover_text("The Mesh, Assembly and Volumes tabs' work, in one file").clicked() {
                     ui.close();
                     self.project_asked_here();
                     self.save_project(&ctx, false);
@@ -2543,8 +2543,8 @@ impl MeshWorkspace {
                 let image = self.slices.source.as_ref().map(|s| s.name.clone());
                 let mut show = self.slices.show;
                 if ui.checkbox(&mut show, "Image slices").on_hover_text(match &image {
-                    Some(n) => format!("{n} (open in the Segmentation tab) as three planes among the meshes"),
-                    None => "The image open in the Segmentation tab as three planes among the meshes (open one there first)".into(),
+                    Some(n) => format!("{n} (open in the Volumes tab) as three planes among the meshes"),
+                    None => "The image open in the Volumes tab as three planes among the meshes (open one there first)".into(),
                 }).changed() {
                     ui.close();
                     self.run(MeshCommand::ImageSlices(show), &ctx, vp);
@@ -2737,7 +2737,7 @@ impl MeshWorkspace {
         let (tracking, how) = (self.tracking, mh.undo_label().unwrap_or("Moved").to_string());
         self.links_synced = generations;
         let (mesh, asm) = self.scenes_mut();
-        // Moves made to meshes from two scans (their placement can go back to Segmentation).
+        // Moves made to meshes from two scans (their placement can go back to Volumes).
         crate::scan_place::track(mesh);
         crate::transforms::track(mesh, tracking, &how);
         let edited = crate::link::sync(mesh, asm);
@@ -3140,7 +3140,7 @@ impl MeshWorkspace {
                     if ui.button("Centerline").on_hover_text("Vessel centerline tree with branch lengths and diameters; export CSV/VTK").clicked() {
                         open = Some("centerline");
                     }
-                    if ui.button("Register Centerlines").on_hover_text("Place this vessel model on another of the same vessels by their centerlines alone (an MRI's venous sinuses and a cone-beam CT's), then send the placement to Segmentation").clicked() {
+                    if ui.button("Register Centerlines").on_hover_text("Place this vessel model on another of the same vessels by their centerlines alone (an MRI's venous sinuses and a cone-beam CT's), then send the placement to Volumes").clicked() {
                         open = Some("registercenterlines");
                     }
                     if ui.button("Virtual stent").on_hover_text("Place a bare or covered stent between two cross-sections and reshape the vessel around it").clicked() {
@@ -3551,16 +3551,16 @@ impl MeshWorkspace {
                                 ui.close();
                             }
                             if !assembling {
-                                if ui.button("Send to Segmentation").on_hover_text("Its inside becomes a segment of the volume shown in the Segmentation tab (a closed mesh, in the volume's space: LPS as from Make mesh or 3D Slicer, or RAS)").clicked() {
+                                if ui.button("Send to Volumes").on_hover_text("Its inside becomes a segment of the volume shown in the Volumes tab (a closed mesh, in the volume's space: LPS as from Make mesh or 3D Slicer, or RAS)").clicked() {
                                     send = Some(o.id);
                                     ui.close();
                                 }
                                 if o.from_scan.is_some() {
-                                    if ui.button("Send placement to Segmentation").on_hover_text("Made from one of two scans: place scan 2 on scan 1 in Segmentation (Two scans) as the two scans' meshes lie here, with every move, turn and scale made to them in this tab (undoable there)").clicked() {
+                                    if ui.button("Send placement to Volumes").on_hover_text("Made from one of two scans: place scan 2 on scan 1 in Volumes (Two scans) as the two scans' meshes lie here, with every move, turn and scale made to them in this tab (undoable there)").clicked() {
                                         send_placement = Some(o.id);
                                         ui.close();
                                     }
-                                    if ui.button("Save placement as .tfm…").on_hover_text("The same placement as an ITK transform with scan 1 fixed, for Segmentation's Two scans → Load…, 3D Slicer or Compare").clicked() {
+                                    if ui.button("Save placement as .tfm…").on_hover_text("The same placement as an ITK transform with scan 1 fixed, for Volumes' Two scans → Load…, 3D Slicer or Compare").clicked() {
                                         save_placement = Some(o.id);
                                         ui.close();
                                     }
@@ -5267,7 +5267,7 @@ impl MeshWorkspace {
                     }
                 }
             }
-            // send_placement:<index in the object list> (Send placement to Segmentation)
+            // send_placement:<index in the object list> (Send placement to Volumes)
             "send_placement" => {
                 if let Some(id) = arg.parse::<usize>().ok().and_then(|i| self.scene.objects.get(i)).map(|o| o.id) {
                     self.run(MeshCommand::SendPlacement(id), ctx, vp);
@@ -5565,7 +5565,7 @@ impl polymix_workspace::Workspace for MeshWorkspace {
     fn emergency_save(&mut self) {
         // After a crash: keep unsaved work where the restarted workspace offers to recover it.
         let Some(auto) = &self.autosave else { return };
-        // (Segmentation's as last taken: this workspace has stopped, that one has not, and
+        // (Volumes' as last taken: this workspace has stopped, that one has not, and
         // keeps its own.)
         let work = self.segmentation.latest();
         let changed = self.edits() != auto.saved_generation || work.as_ref().map(|w| w.version) != auto.saved_segmentation;

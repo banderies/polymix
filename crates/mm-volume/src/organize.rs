@@ -902,7 +902,7 @@ mod tests {
         }
         assert!((s.values[5] - (0.299 * 35.0 + 0.587 * 105.0 + 0.114 * 197.0)).abs() < 1e-3);
         assert_eq!(s.mm_per_pixel, [0.25, 0.25]);
-        // The full loader (the Segmentation workspace) reads frame 3 the same.
+        // The full loader (the Volumes workspace) reads frame 3 the same.
         let l = crate::load::load_volume_at(v, 3, usize::MAX, &|_| true).unwrap();
         assert_eq!(l.dims, [4, 3, 1]);
         assert!(l.values.iter().zip(&s.values).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} / {:?}", l.values, s.values);

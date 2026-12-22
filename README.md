@@ -37,12 +37,12 @@ xattr -dr com.apple.quarantine /Applications/Polymix.app
 
 Polymix has three workspaces, shown as tabs at the top of the window (⌘1 / ⌘2 / ⌘3):
 
-- **Volume**: find, organise and preview medical images (DICOM, NIfTI, NRRD, …) in a folder.
-- **Segmentation**: segment the image selected in Volume, in three planes and in 3D, with
+- **Browser**: find, organise and preview medical images (DICOM, NIfTI, NRRD, …) in a folder.
+- **Volumes**: view, measure, segment and register the image selected in Browser, in three planes and in 3D, with
   3D Slicer's Segment Editor tools; segments go to Mesh as surfaces.
 - **Mesh**: the mesh editor described below.
 
-**Volume** (*Add folder…*): Polymix looks through the folder and everything under it,
+**Browser** (*Add folder…*): Polymix looks through the folder and everything under it,
 recognising files by their contents rather than their names (DICOM files often have none), and
 skips tool folders (virtual environments, version control). It lists:
 
@@ -74,10 +74,10 @@ images under *Derived images* and can be segmented like any other image. *Viewer
 selected image in three planes under the browser; *Compare with* puts another image over it
 or beside it (blend, a wipe with a divider, or toggle with T), e.g. before and after N4.
 
-**Segmentation** shows the image selected in Volume: axial, sagittal and coronal planes with
+**Volumes** shows the image selected in Volume: axial, sagittal and coronal planes with
 a shared crosshair, and a 3D view (maximum intensity projection, volume rendering, or the
 surface above a threshold). Segments are drawn over the image and as surfaces in 3D. The
-effects follow 3D Slicer's Segment Editor (keys too: 1–0 / ⇧1–⇧0 effects, Space the one
+effects follow 3D Slicer's Segment Editor (keys too: 1–0 / ⇧1–⇧0 effects, ` the one
 before, i intensity masking, q / w segments): Threshold (eleven automatic methods, or the
 range from a box, circle or line dragged over the structure), Paint and Erase, Draw, Level
 tracing, Scissors, Islands, Margin, Hollow, Smoothing (median, opening, closing, Gaussian,
@@ -99,14 +99,24 @@ places a point; ⌘ / Ctrl + drag paints.
 *Statistics* measures every segment (volume, surface, intensities, largest diameter,
 roundness, elongation; copy as CSV). *Make mesh* sends segments to Mesh as closed surfaces;
 *Save* / *Load segmentation* read and write 3D Slicer `.seg.nrrd` and NIfTI label maps; and a
-mesh comes back as a segment from Mesh (right-click an object → *Send to Segmentation*).
+mesh comes back as a segment from Mesh (right-click an object → *Send to Volumes*).
 
 The image tabs share their display: window presets (CT and automatic), colour maps, thick
 slabs (MIP, MinIP, mean), layouts (four-up, 3D over the planes, planes in a row), *Overlay*
-(another image over this one), rulers, angles and regions (area and statistics), and oblique
+(another image over this one, with an opacity slider in the views' top left corner), and oblique
 planes (**⌥ + drag** in a view turns the other two; *Straighten* puts them back).
 
-*MPR* in the Segmentation tab (the toolbar, the bar under each view, or **M**) works as in
+**Measure ▾** (and the pictures beside it) has Visage's tools for the slice views: distances
+(plain, perpendicular, vertical, ratio), angles (three points, two lines, Cobb's), regions of
+interest (circle, ellipse, freehand, point, sphere, 3D freehand: area or volume, mean ± SD, min,
+max), and arrows, texts and circles. Drag to draw one (or click its points), drag its ends to change
+it, right-click it for the rest.
+
+The views name the images they show in their top left corner. **Space** (or *Info* in the toolbar)
+hides everything over the images (names, positions, crosshair, measurements, slider) and brings it
+back.
+
+*MPR* in the Volumes tab (the toolbar, the bar under each view, or **M**) works as in
 Visage: each view has a coloured frame and shows the other two planes as lines in their colours.
 Drag where the lines cross to move both planes, a line to move its plane, a **dot** to turn them,
 or a **triangle** to open a slab (MIP, MinIP or average). Every segmentation tool works on the
@@ -114,22 +124,22 @@ turned planes; while one has the left button only the dots and triangles are han
 M again) puts the stock views back, with the zoom and pan from before; ⟲ (or **R**) only
 straightens the planes. The bar under each view also sets the window, slab thickness and zoom.
 
-In the Mesh tab, View → *Image slices* shows the Segmentation tab's image as three planes among the
+In the Mesh tab, View → *Image slices* shows the Volumes tab's image as three planes among the
 meshes, to check a surface against the image.
 
 Every image view uses the same mouse: **left drag** scrolls through slices, **right drag**
 pans, **middle drag** zooms, **left + right drag** sets window / level, the **wheel** scrolls
 slices (⌘ + wheel zooms) and a **click** moves the crosshair. While the window / level is
 dragged, a histogram in the bottom left of the view shows the image's values with the window
-over them. In the Segmentation tab a **double-click** makes a view fill the view area, and
+over them. In the Volumes tab a **double-click** makes a view fill the view area, and
 another brings the four views back (**Fit** resets zoom and pan, **Auto** the window); in the
-Volume tab's thumbnail a double-click resets. In the 3D view, left drag rotates (left + right
+Browser tab's thumbnail a double-click resets. In the 3D view, left drag rotates (left + right
 drag sets the window there too).
 
 Each workspace is independent: if one runs into an internal error it stops on its own (its
 tab shows what happened, with a Restart button and a log in the data folder) and the
 others keep working. Dropped files go to the workspace that opens them (meshes and
-`.polymix` projects to Mesh, images and folders to Volume).
+`.polymix` projects to Mesh, images and folders to Browser).
 
 ## Agent access (MCP)
 
@@ -264,14 +274,14 @@ ParaView/VMTK), **Measure** (cross-section equivalent diameter, distances), **De
 (signed distance to a reference with colour map, mean/RMS/95th percentile/Hausdorff — handy for
 reporting how much a cleanup changed the geometry), **Units/Dimensions**.
 
-**Registering two scans.** Segmentation → *Two scans* → *Try every method* places one scan on another by every means that suits
+**Registering two scans.** Volumes → *Two scans* → *Try every method* places one scan on another by every means that suits
 them and says which agree: by the images themselves (edges, mutual information, bright vessels,
 correlation; nothing needs segmenting), by centerlines and by segments. Each can be run alone, or
-scan 2 placed by matched points. Check the result with the fader: a computed match is a proposal.
+scan 2 placed by matched points. Check the result with the opacity slider: a computed match is a proposal.
 
 **By their vessels alone.** Two scans may share nothing but the vessels, as a T1
 post-contrast MRI and a cone-beam CT made from DSA share the dural venous sinuses. Segment them in
-both (Segmentation → *Two scans*), then either extract a centerline in each and press *Register by
+both (Volumes → *Two scans*), then either extract a centerline in each and press *Register by
 centerlines* there, or make meshes, clean them, and use *Edit → Register Centerlines* in Mesh and
 send the placement back. Neither needs a start or picked points. What speaks against a match is
 said: a lone, evenly curved vessel (the sagittal sinus alone) fits in more places than one.
@@ -310,7 +320,7 @@ Smooth organic surfaces such as segmentations are unaffected; turn it off to smo
 | Edit | Transform (gizmo + numeric, local / world frame, sizes, snapping, centre, drop to ground, principal axes; Face Transform on a selection), Align (picked face to ground / origin / another surface), Plane Cut, Mirror, Make Solid (colours from vertices or the texture), Remesh, Reduce, Smooth, Offset / Hollow (with escape holes), Thicken (a shell with open ends), Boolean (union/difference/intersection; exact or volumetric), Add Tube, Stand (a base and legs to display a print), Mic Pad (a flat pad off the wall for a contact microphone), Fit Primitive (`P` in Select; an adjust gizmo), Create Pivot (incl. from the last tool, symmetric, linked to the target, pivot-to-pivot Align), Align / Attract To Target, Bridge, Separate Shells, Combine, Duplicate, Flip normals |
 | Vessel | Trim branch, Flow extensions, Cap open ends, Thicken into a shell, Stand, Mic Pad, Measure diameter, Centerline, Virtual stent, Boundary patches / CFD export, Check for CFD |
 | Analysis | Inspector, Measure (distance, thickness, gaps, cylinder fit, vessel diameter, snapping), Mesh Query (normals, quality, curvature), Units / Dimensions (incl. scale from measurements), Clearance, Check for CFD, Deviation; centre of mass in the statistics |
-| View & files | Textures (OBJ `vt` and `map_Kd`, or right-click → Texture…), UV checker, X-ray, grid size, image slices from the Segmentation tab; Import reference (a see-through guide), Import parts folder, export one file per region or per object |
+| View & files | Textures (OBJ `vt` and `map_Kd`, or right-click → Texture…), UV checker, X-ray, grid size, image slices from the Volumes tab; Import reference (a see-through guide), Import parts folder, export one file per region or per object |
 
 ## Project layout
 

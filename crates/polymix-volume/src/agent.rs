@@ -1,4 +1,4 @@
-//! The Volume workspace's agent tools: the catalog and one volume's details.
+//! The Browser workspace's agent tools: the catalog and one volume's details.
 //!
 //! Agents always get identifiers masked, whatever *Hide identifiers* is set to in the window:
 //! patient names, IDs, birth dates, sex, age and accession numbers become `•••`, patients' name
@@ -18,14 +18,14 @@ use std::sync::Arc;
 pub fn tools() -> Vec<AgentTool> {
     let info = AgentTool::new(
         "volume_info",
-        "One volume of the Volume workspace's catalog: kind, format, voxel grid (dimensions, spacing in mm, orientation code, voxel → RAS affine), data type, warnings, files and the header fields by group. Identifiers are masked and dates cut to the year.",
+        "One volume of the Browser workspace's catalog: kind, format, voxel grid (dimensions, spacing in mm, orientation code, voxel → RAS affine), data type, warnings, files and the header fields by group. Identifiers are masked and dates cut to the year.",
         json!({"volume": {"type": "integer", "description": "Volume number from volume_catalog"}}),
     )
     .required(&["volume"]);
     vec![
         AgentTool::new(
             "volume_catalog",
-            "The medical images found in the Volume workspace's folders: scan state, the DICOM tree (patients numbered, never named → studies → series with modality, description and the volume numbers they hold), every volume with its kind, format, dimensions and spacing, and what is selected and previewed. Volume numbers stay valid until the folders are scanned again. Identifiers are masked and dates cut to the year.",
+            "The medical images found in the Browser workspace's folders: scan state, the DICOM tree (patients numbered, never named → studies → series with modality, description and the volume numbers they hold), every volume with its kind, format, dimensions and spacing, and what is selected and previewed. Volume numbers stay valid until the folders are scanned again. Identifiers are masked and dates cut to the year.",
             json!({
                 "search": {"type": "string", "description": "Only list volumes whose name, kind or format contains this (case-insensitive)"},
                 "limit": {"type": "integer", "description": "Most volumes to list (default 200, up to 2000)"}
@@ -36,12 +36,12 @@ pub fn tools() -> Vec<AgentTool> {
 }
 
 /// The start of `volume_do`'s description.
-pub const ABOUT: &str = "Work the Volume workspace: choose the image the Segmentation workspace shows, browse its slices, manage the folders scanned, and prepare images (bias correction, resampling, registration, …: each result is saved as a new image in the folder added that holds its source, which is selected when done). Volumes are numbered as volume_catalog lists them. Scans and image operations run in the background: app_wait, then volume_catalog.";
+pub const ABOUT: &str = "Work the Browser workspace: choose the image the Volumes workspace shows, browse its slices, manage the folders scanned, and prepare images (bias correction, resampling, registration, …: each result is saved as a new image in the folder added that holds its source, which is selected when done). Volumes are numbered as volume_catalog lists them. Scans and image operations run in the background: app_wait, then volume_catalog.";
 
 pub fn actions() -> Vec<Action> {
     let volume = |about| arg::integer(about);
     vec![
-        Action::new("select", "Select and preview a volume; the Segmentation workspace then shows it", json!({"volume": volume("Volume number")})).required(&["volume"]),
+        Action::new("select", "Select and preview a volume; the Volumes workspace then shows it", json!({"volume": volume("Volume number")})).required(&["volume"]),
         Action::new("slice", "Show a slice of the previewed volume", json!({"slice": arg::integer("Slice number from 0")})).required(&["slice"]),
         Action::new(
             "frame",
@@ -229,7 +229,7 @@ fn act_now(ws: &mut VolumeWorkspace, action: &str, a: &Args, ctx: &egui::Context
         },
         "cancel_prepare" => if ws.prepare.cancel() { Ok("Image operation cancelled".into()) } else { Err("No image operation is running".into()) },
         "prepare" => prepare(ws, a, ctx),
-        _ => Err(format!("the Volume workspace has no action {action}")),
+        _ => Err(format!("the Browser workspace has no action {action}")),
     }
 }
 
@@ -367,7 +367,7 @@ pub fn call(ws: &mut VolumeWorkspace, tool: &str, args: &Value) -> AgentReply {
     match tool {
         "volume_catalog" => AgentReply::later(move || Ok(catalog(&snap, &args))),
         "volume_info" => AgentReply::later(move || info(&snap, &args)),
-        _ => AgentReply::error(format!("the Volume workspace has no tool {tool}")),
+        _ => AgentReply::error(format!("the Browser workspace has no tool {tool}")),
     }
 }
 
@@ -383,7 +383,7 @@ fn catalog(s: &Snapshot, args: &Value) -> Value {
         "identifiers_hidden_in_window": s.hide_ids,
     });
     let Some(c) = &s.catalog else {
-        out["note"] = json!(if s.roots.is_empty() { "No folders added yet (Volume tab → Add folder…)." } else { "Not scanned yet." });
+        out["note"] = json!(if s.roots.is_empty() { "No folders added yet (Browser tab → Add folder…)." } else { "Not scanned yet." });
         return out;
     };
     let p = &s.privacy;
@@ -443,7 +443,7 @@ fn volume_row(c: &Catalog, k: usize, p: &Privacy) -> Value {
 }
 
 fn info(s: &Snapshot, args: &Value) -> AgentResult {
-    let c = s.catalog.as_ref().ok_or("No catalog yet: add a folder in the Volume tab, or wait for the scan (see volume_catalog).")?;
+    let c = s.catalog.as_ref().ok_or("No catalog yet: add a folder in the Browser tab, or wait for the scan (see volume_catalog).")?;
     let k = args.get("volume").and_then(Value::as_u64).ok_or("Give the volume number (from volume_catalog).")? as usize;
     let v = c.volumes.get(k).ok_or_else(|| format!("No volume {k}: the catalog has {} (numbers change when the folders are scanned again).", c.volumes.len()))?;
     let p = &s.privacy;

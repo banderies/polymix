@@ -1,6 +1,6 @@
 # Volumetric image formats
 
-What the Volume workspace reads today, and the formats other fields use that it could read
+What the Browser workspace reads today, and the formats other fields use that it could read
 later. "Effort" is for a reader of headers and voxels in Rust: **small** (a fixed or text
 header, a day or less), **medium** (a structured container), **large** (a complex codec or
 sparse structure). Researched October 2026; crate versions as of then.
@@ -27,7 +27,7 @@ FITS, VTK legacy, Interfile, ECAT 7.
 |---|---|---|
 | High-Throughput JPEG 2000 DICOM pixels | `j2k-native` or a newer openjp2 | medium |
 | Siemens mosaics (fMRI, DTI) | Unpack the tiles; slice count from the CSA header | medium |
-| DICOM SEG, RT Structure Set | Segmentations and contours from DICOM (useful for the Segmentation workspace) | medium |
+| DICOM SEG, RT Structure Set | Segmentations and contours from DICOM (useful for the Volumes workspace) | medium |
 | NRRD bzip2, multi-file NRRD | `bzip2` crate; `data file: LIST` | small |
 
 ## Medical and research imaging

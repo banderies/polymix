@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Masks patients' identifiers in text (see `VolumeWorkspace::agent_mask`).
 pub type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
-const INSTRUCTIONS: &str = "Polymix is a desktop app for medical images and meshes: the Volume workspace finds and previews images (DICOM, NIfTI, …), Segmentation segments one in three planes, and Mesh edits surface meshes (vessel cleanup for CFD). The tools work on the session the user has open, in front of them. Start with app_status; app_screenshot shows the window as the user sees it, app_ui lists the widgets of the shown panels. When the user asks where a control is or how to do something, point at it with app_highlight (it blinks on their screen) besides telling them. Tools that change things work only if the user allowed changes (Agents window); each change is an undo step labelled \"Agent: …\" and shows the workspace it changes. Typed tools first: each workspace's state tool (mesh_scene / mesh_tool_state, volume_catalog, segmentation_state) reports everything it holds and shows, and mesh_tool run, volume_do and segmentation_do list and run every action with typed arguments; app_ui_action only for what they lack. Work that takes time (tools computing, files loading, clicks) finishes after the call returns: call app_wait, then read the result. Lengths are in millimetres. Patient identifiers are masked and dates cut to the year: do not try to recover them.";
+const INSTRUCTIONS: &str = "Polymix is a desktop app for medical images and meshes: the Browser workspace (tools volume_*) finds and previews images (DICOM, NIfTI, …), Volumes (tools segmentation_*) shows one in three planes to view, measure, segment and register it, and Mesh edits surface meshes (vessel cleanup for CFD). The tools work on the session the user has open, in front of them. Start with app_status; app_screenshot shows the window as the user sees it, app_ui lists the widgets of the shown panels. When the user asks where a control is or how to do something, point at it with app_highlight (it blinks on their screen) besides telling them. Tools that change things work only if the user allowed changes (Agents window); each change is an undo step labelled \"Agent: …\" and shows the workspace it changes. Typed tools first: each workspace's state tool (mesh_scene / mesh_tool_state, volume_catalog, segmentation_state) reports everything it holds and shows, and mesh_tool run, volume_do and segmentation_do list and run every action with typed arguments; app_ui_action only for what they lack. Work that takes time (tools computing, files loading, clicks) finishes after the call returns: call app_wait, then read the result. Lengths are in millimetres. Patient identifiers are masked and dates cut to the year: do not try to recover them.";
 
 /// Every tool agents get: the shell's and each workspace's (listed even for a workspace that
 /// failed to start).
@@ -61,10 +61,10 @@ pub fn workspace_call<W: Workspace>(w: &mut W, tool: &str, args: &Value, ctx: &e
 
 pub fn shell_tools() -> Vec<AgentTool> {
     vec![
-        AgentTool::new("app_status", "Polymix as a whole: version, which workspace tab is shown (Volume, Segmentation or Mesh), whether each workspace is running, busy or stopped by an internal error, and the window size.", json!({})),
+        AgentTool::new("app_status", "Polymix as a whole: version, which workspace tab is shown (Browser, Volumes, Mesh or Assembly), whether each workspace is running, busy or stopped by an internal error, and the window size.", json!({})),
         AgentTool::new(
             "app_screenshot",
-            "A PNG of the Polymix window as the user sees it now (the shown workspace tab only). Refused for the Volume and Segmentation tabs unless Hide identifiers is on in the Volume tab.",
+            "A PNG of the Polymix window as the user sees it now (the shown workspace tab only). Refused for the Browser and Volumes tabs unless Hide identifiers is on in the Browser tab.",
             json!({"max_size": {"type": "integer", "description": "Longest side in pixels (default 1568, 256 to 4096)"}}),
         ),
         AgentTool::new(
@@ -74,7 +74,7 @@ pub fn shell_tools() -> Vec<AgentTool> {
         ),
         AgentTool::new(
             "app_ui",
-            "The widgets of the panels shown now (the shown tab, its tool panel and any open windows), as indented lines: role \"label\" = value, state (checked, selected, disabled…) and an #id to act on with app_ui_action. Refused for the Volume and Segmentation tabs unless Hide identifiers is on.",
+            "The widgets of the panels shown now (the shown tab, its tool panel and any open windows), as indented lines: role \"label\" = value, state (checked, selected, disabled…) and an #id to act on with app_ui_action. Refused for the Browser and Volumes tabs unless Hide identifiers is on.",
             json!({
                 "contains": {"type": "string", "description": "Only lines containing this text (case-insensitive)"},
                 "limit": {"type": "integer", "description": "Most lines (default 400)"}
@@ -103,8 +103,8 @@ pub fn shell_tools() -> Vec<AgentTool> {
         ),
         AgentTool::new(
             "app_show",
-            "Show a workspace tab (volume, segmentation or mesh). Tools that change a workspace show it themselves.",
-            json!({"workspace": {"type": "string", "enum": ["volume", "segmentation", "mesh"]}}),
+            "Show a workspace tab: browser (the volume_* tools' workspace), volumes (the segmentation_* tools') or mesh. Tools that change a workspace show it themselves.",
+            json!({"workspace": {"type": "string", "enum": ["browser", "volumes", "mesh", "volume", "segmentation"]}}),
         )
         .required(&["workspace"])
         .kind(ToolKind::Change),
@@ -605,7 +605,7 @@ impl AgentAccess {
             } else {
                 "Agents only read: nothing they do changes your work."
             });
-            ui.weak("Patient names, IDs, birth dates and accession numbers are masked and dates cut to the year; screenshots and panel reads of the Volume and Segmentation tabs need Hide identifiers on. What an agent reads goes to its provider.");
+            ui.weak("Patient names, IDs, birth dates and accession numbers are masked and dates cut to the year; screenshots and panel reads of the Browser and Volumes tabs need Hide identifiers on. What an agent reads goes to its provider.");
             if let Some(s) = &self.server {
                 let recent = s.recent();
                 if !recent.is_empty() {

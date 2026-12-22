@@ -252,7 +252,7 @@ impl MeshWorkspace {
         });
         ui.add(egui::Slider::new(&mut self.hand_cfg.speed, HAND_SPEED).logarithmic(true).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)).text("of the view's speeds"))
             .on_hover_text("Lower for finer alignment");
-        ui.checkbox(&mut self.hand_cfg.along, "Move its scan's other meshes along").on_hover_text("Meshes made in Segmentation from the same one of two scans, which lie as it does, stay together (so the scan's placement can go back to Segmentation)");
+        ui.checkbox(&mut self.hand_cfg.along, "Move its scan's other meshes along").on_hover_text("Meshes made in Volumes from the same one of two scans, which lie as it does, stay together (so the scan's placement can go back to Volumes)");
     }
 }
 

@@ -1,4 +1,4 @@
-//! The Volume tab's viewer: the image previewed in the browser in three planes side by side,
+//! The Browser tab's viewer: the image previewed in the browser in three planes side by side,
 //! for preparing images — window presets, colour maps and slabs, another image over it or
 //! compared with it (e.g. before and after N4 or denoising, a registration's result over its
 //! target), and rulers, angles and regions.
@@ -58,14 +58,18 @@ pub struct Viewer {
     views: [SliceView; 3],
     pub measure: Measurements,
     fusion_job: Option<Load<Fusion>>,
+    /// The image compared (or being read): its name follows the choices'.
+    compared: Option<Volume>,
     pub error: Option<String>,
     smooth: bool,
     crosshair: bool,
+    /// What is written and drawn over the views is shown (Space).
+    info: bool,
 }
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, error: None, smooth: true, crosshair: true }
+        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, compared: None, error: None, smooth: true, crosshair: true, info: true }
     }
 }
 
@@ -110,6 +114,7 @@ impl Viewer {
     /// still loading is stopped.
     pub fn compare_with(&mut self, other: Volume, label: String, ctx: &egui::Context) {
         let Some((_, vol)) = self.volume.clone() else { return };
+        self.compared = Some(other.clone());
         self.fusion_job = Some(Load::spawn("Loading the image to compare", ctx, move |go_on| {
             let o = load_volume(&other, MAX_VOXELS, go_on)?;
             // Replaced while it loaded: no resampling either.
@@ -157,6 +162,11 @@ impl Viewer {
                         state.colour_map = old.colour_map;
                         state.slab = old.slab;
                     }
+                    if keep {
+                        self.measure.image_changed(&v);
+                    } else {
+                        self.measure.clear();
+                    }
                     self.state = Some(state);
                     self.volume = Some((k, v));
                     self.stale = false;
@@ -185,7 +195,7 @@ impl Viewer {
 
     /// The viewer: its controls above three views. `choices` are the images that can be
     /// compared with this one (with their labels); the one picked is returned.
-    #[allow(dead_code)] // The Volume tab masks the error (`ui_with`); kept for other callers.
+    #[allow(dead_code)] // The Browser tab masks the error (`ui_with`); kept for other callers.
     pub fn ui(&mut self, ui: &mut egui::Ui, name: &str, choices: &[(Volume, String)]) -> Option<usize> {
         self.ui_with(ui, name, choices, &|e| e.to_string())
     }
@@ -194,6 +204,12 @@ impl Viewer {
     /// file, and its path may hold a patient's name (Hide identifiers).
     pub fn ui_with(&mut self, ui: &mut egui::Ui, name: &str, choices: &[(Volume, String)], mask: &dyn Fn(&str) -> String) -> Option<usize> {
         let mut pick = None;
+        // (Hide identifiers renames the image compared too.)
+        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
+            if let Some((_, label)) = self.compared.as_ref().and_then(|c| choices.iter().find(|(v, _)| v == c)).filter(|c| c.1 != f.name) {
+                f.name.clone_from(label);
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(name).strong());
             if self.loading.is_some() {
@@ -226,6 +242,7 @@ impl Viewer {
                 polymix_workspace::spinner(ui);
             }
             ui.separator();
+            layers::info_button(ui, &mut self.info);
             ui.toggle_value(&mut self.crosshair, "Crosshair");
             ui.toggle_value(&mut self.smooth, "Smooth");
             ui.separator();
@@ -245,6 +262,15 @@ impl Viewer {
             ui.allocate_space(ui.available_size());
             return pick;
         };
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            self.info = !self.info;
+        }
+        // Esc drops the measurement being made, then puts the tool away.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.measure.cancel_pending() {
+            self.measure.choose(None);
+        }
+        self.info |= self.measure.take_used();
+        self.measure.hidden = !self.info;
         // T swaps the images compared.
         if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::T)) {
             if let Some(f) = &mut state.fusion {
@@ -256,7 +282,7 @@ impl Viewer {
         }
         let full = ui.available_rect_before_wrap();
         let rects = Layout::Row.rects(full, 2.0);
-        let opts = SliceOptions { left_drag_scrolls: self.measure.tool.is_none(), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false };
+        let opts = SliceOptions { left_drag_scrolls: !self.measure.takes_left(ui.ctx(), &vol, true), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false, info: self.info };
         let mut responses = Vec::new();
         for (view, rect) in self.views.iter_mut().zip([rects[0], rects[2], rects[3]]) {
             let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view.ui(ui, &vol, state, None, &opts)).inner;
@@ -266,8 +292,18 @@ impl Viewer {
         self.measure.input(&vol, &responses);
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos());
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.measure.cancel_pending() {
-            self.measure.tool = None;
+        if self.info {
+            let shows = state.fusion.as_ref().map_or(0.0, |f| match f.compare {
+                polymix_imaging::Compare::Blend => f.opacity,
+                polymix_imaging::Compare::Wipe => 0.5,
+                polymix_imaging::Compare::Toggle => f.showing as u8 as f32,
+            });
+            let mut names = vec![(name.to_string(), 1.0 - shows)];
+            names.extend(state.fusion.as_ref().map(|f| (format!("+ {}", f.name), shows)));
+            let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend).map(|f| &mut f.opacity);
+            for m in &maps {
+                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut() });
+            }
         }
         pick
     }

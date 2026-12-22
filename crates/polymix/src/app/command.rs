@@ -148,11 +148,11 @@ pub enum MeshCommand {
     SplitComplex,
     Duplicate,
     Delete(ObjectId),
-    /// Send a closed object to the Segmentation workspace, where its inside becomes a segment
+    /// Send a closed object to the Volumes workspace, where its inside becomes a segment
     /// of the volume shown there.
     SendToSegmentation(ObjectId),
     /// Send scan 2's placement on scan 1, as the two scans' meshes lie here with the moves
-    /// made to them (see [`crate::scan_place`]), to Segmentation's Two scans; from this
+    /// made to them (see [`crate::scan_place`]), to Volumes' Two scans; from this
     /// object (a mesh of either scan) and the other scan's.
     SendPlacement(ObjectId),
     /// Save that placement as an ITK transform (scan 1 fixed) at the path.
@@ -185,7 +185,7 @@ pub enum MeshCommand {
     Colors(ColorMode),
     Boundaries(bool),
     Grid(bool),
-    /// The Segmentation tab's image as slices among the meshes.
+    /// The Volumes tab's image as slices among the meshes.
     ImageSlices(bool),
     /// Grid spacing in mm (0: automatic).
     GridSize(f64),
@@ -367,20 +367,20 @@ impl MeshWorkspace {
             C::SendToSegmentation(id) => {
                 let o = self.object(id)?;
                 let (name, mesh) = (o.name.clone(), o.mesh.clone());
-                // In the file's coordinates, as exported (Segmentation reads them as LPS or RAS).
+                // In the file's coordinates, as exported (Volumes reads them as LPS or RAS).
                 let mut mesh = (*mesh).clone();
                 if self.prefs.flip_zy {
                     mesh.transform(crate::app::flip_zy_out);
                 }
                 self.to_segmentation.push((name.clone(), mesh));
-                self.status = format!("Sent {name} to the Segmentation tab");
+                self.status = format!("Sent {name} to the Volumes tab");
                 Ok(self.status.clone())
             }
             C::SendPlacement(id) => {
                 crate::scan_place::track(&mut self.scene);
                 let p = crate::scan_place::placement(&self.scene, id)?;
                 self.to_segmentation_placement = Some((p.scans.clone(), p.pose));
-                self.status = format!("Sent scan 2's placement to Segmentation: {}", p.about);
+                self.status = format!("Sent scan 2's placement to Volumes: {}", p.about);
                 Ok(self.status.clone())
             }
             C::SavePlacement(id, path) => {
@@ -558,7 +558,7 @@ impl MeshWorkspace {
                 Ok(match (on, &self.slices.source) {
                     (false, _) => "Image slices hidden".into(),
                     (true, Some(s)) => format!("Slices of {} shown", s.name),
-                    (true, None) => "Image slices: open an image in the Segmentation tab to see its slices".into(),
+                    (true, None) => "Image slices: open an image in the Volumes tab to see its slices".into(),
                 })
             }
             C::Orthographic(on) => {
@@ -1226,12 +1226,12 @@ pub(super) mod tests {
         ws.execute(MeshCommand::Undo, &ctx, vp).unwrap();
         ws.execute(MeshCommand::SendPlacement(ids[1]), &ctx, vp).unwrap();
         assert!(ws.take_placement_for_segmentation().unwrap().1.abs_diff_eq(pose, 1e-9));
-        // A plain object has none; a mesh sent to Segmentation goes in the file's coordinates.
+        // A plain object has none; a mesh sent to Volumes goes in the file's coordinates.
         let plain = ws.scene.add("cube", mm_core::primitives::cube(1.0, 1));
         assert!(ws.execute(MeshCommand::SendPlacement(plain), &ctx, vp).is_err());
         ws.execute(MeshCommand::SendToSegmentation(ids[0]), &ctx, vp).unwrap();
         let back = ws.take_for_segmentation();
         let (made, now) = (mesh(lps), &back[0].1);
-        assert!(made.vertex_ids().all(|v| (made.vertex(v) - now.vertex(v)).length() < 1e-9), "as Segmentation made it");
+        assert!(made.vertex_ids().all(|v| (made.vertex(v) - now.vertex(v)).length() < 1e-9), "as Volumes made it");
     }
 }

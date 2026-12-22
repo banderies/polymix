@@ -1,6 +1,6 @@
-//! Meshes made in Segmentation from one of two scans (Make mesh with Two scans open), and the
+//! Meshes made in Volumes from one of two scans (Make mesh with Two scans open), and the
 //! moves made to them here: scan 2's placement on scan 1 as the two scans' meshes lie in this
-//! tab, to send back to Segmentation or save as an ITK transform.
+//! tab, to send back to Volumes or save as an ITK transform.
 //!
 //! Meshes hold their own world positions (objects have no transforms), so a move is told by
 //! comparing (as for Assembly parts, [`crate::link`], kept apart from it): when an object holds
@@ -91,7 +91,7 @@ pub fn track_onto(f: &mut FromScan, mesh: &Arc<Mesh>) {
 pub struct Placement {
     /// Scan 1's name and scan 2's.
     pub scans: [String; 2],
-    /// Scan 2's world → scan 1's (RAS mm), as Segmentation's Two scans holds it.
+    /// Scan 2's world → scan 1's (RAS mm), as Volumes' Two scans holds it.
     pub pose: DMat4,
     /// Its .tfm's file name and folder (the data of the scan the mesh was made from).
     pub file_name: String,
@@ -105,7 +105,7 @@ pub struct Placement {
 /// mesh of scan 1 here, scan 1 is where its meshes would arrive.
 pub fn placement(scene: &Scene, id: ObjectId) -> Result<Placement, String> {
     let o = scene.get(id).ok_or("There is no such object")?;
-    let f = o.from_scan.as_ref().ok_or_else(|| format!("{} was not made in Segmentation with two scans open, so where its scan lies is not known", o.name))?;
+    let f = o.from_scan.as_ref().ok_or_else(|| format!("{} was not made in Volumes with two scans open, so where its scan lies is not known", o.name))?;
     let pair = &f.origin.scans;
     let of_scan = |scan: u8| -> Vec<(&str, &FromScan)> { scene.objects.iter().filter_map(|o| o.from_scan.as_ref().filter(|g| &g.origin.scans == pair && g.origin.scan == scan).map(|g| (o.name.as_str(), g))).collect() };
     // The chosen object, or the scan's meshes here, which must lie alike.
@@ -117,13 +117,13 @@ pub fn placement(scene: &Scene, id: ObjectId) -> Result<Placement, String> {
         let Some((name, first)) = all.first() else { return Ok(None) };
         let m = first.scan_to_scene();
         if let Some((other, _)) = all.iter().find(|(_, g)| !g.scan_to_scene().abs_diff_eq(m, 1e-6)) {
-            return Err(format!("Scan {scan}'s meshes here were moved apart ({name} and {other}): use one of them (right-click it → Send placement to Segmentation)"));
+            return Err(format!("Scan {scan}'s meshes here were moved apart ({name} and {other}): use one of them (right-click it → Send placement to Volumes)"));
         }
         Ok(Some((name.to_string(), m)))
     };
     let (second, second_name) = match one(2)? {
         Some((name, m)) => (m, name),
-        None => return Err(format!("There is no mesh of scan 2 ({}) here: make one in Segmentation with scan 2 in the views", pair[1])),
+        None => return Err(format!("There is no mesh of scan 2 ({}) here: make one in Volumes with scan 2 in the views", pair[1])),
     };
     let (first, about) = match one(1)? {
         Some((name, m)) => (m, format!("{second_name} on {name}")),
@@ -140,7 +140,7 @@ pub fn placement(scene: &Scene, id: ObjectId) -> Result<Placement, String> {
 /// Scan 2's placement on scan 1 as two objects made from the two scans lie (after [`track`]),
 /// wherever the scans' other meshes are.
 pub fn placement_of(scene: &Scene, a: ObjectId, b: ObjectId) -> Result<([String; 2], DMat4), String> {
-    let of = |id| scene.get(id).and_then(|o| o.from_scan.as_ref()).ok_or("one of them was not made in Segmentation with two scans open");
+    let of = |id| scene.get(id).and_then(|o| o.from_scan.as_ref()).ok_or("one of them was not made in Volumes with two scans open");
     let (f, g) = (of(a)?, of(b)?);
     if f.origin.scans != g.origin.scans || f.origin.scan == g.origin.scan {
         return Err("they were not made from the two scans of one pair".into());
@@ -228,7 +228,7 @@ mod tests {
         MeshOrigin { scan, scans: ["mri.nii".into(), "cbct.nii".into()], made, save_dir: Some("/data/case 1".into()) }
     }
 
-    /// A mesh made from a scan as Segmentation makes it: `world` points (RAS) taken by `made`.
+    /// A mesh made from a scan as Volumes makes it: `world` points (RAS) taken by `made`.
     fn made_mesh(made: DMat4) -> Mesh {
         let mut m = mm_core::primitives::icosphere(5.0, 2);
         m.transform(|p| made.transform_point3(p + DVec3::new(3.0, -2.0, 7.0)));
@@ -324,7 +324,7 @@ mod tests {
         assert!(placement(&s, second).is_ok() && placement(&s, copy).is_ok());
         // An object not made from a scan has no placement.
         let plain = s.add("plain", mm_core::primitives::cube(1.0, 1));
-        assert!(placement(&s, plain).unwrap_err().contains("not made in Segmentation"));
+        assert!(placement(&s, plain).unwrap_err().contains("not made in Volumes"));
     }
 
     #[test]

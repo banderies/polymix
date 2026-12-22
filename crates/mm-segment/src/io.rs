@@ -1,6 +1,6 @@
 //! Saving label maps: NIfTI-1 (`.nii` / `.nii.gz`, uint8, label intent, sform and qform set
 //! from the grid) and 3D Slicer segmentations (`.seg.nrrd`, with segment names and colours),
-//! both readable by the Volume workspace and by Slicer, ITK-SNAP, FSL and nibabel.
+//! both readable by the Browser workspace and by Slicer, ITK-SNAP, FSL and nibabel.
 
 use anyhow::{bail, Context, Result};
 use glam::DVec3;
