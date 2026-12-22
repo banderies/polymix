@@ -105,19 +105,28 @@ pub fn trace_level(vol: &LoadedVolume, axes: [usize; 3], seed: [usize; 3], darke
         return Vec::new();
     }
     let stride = [1, dims[0], dims[0] * dims[1]];
-    let (na, nd) = (dims[axes[0]], dims[axes[1]]);
     let base = seed[axes[2]] * stride[axes[2]];
     let at = |a: usize, d: usize| base + a * stride[axes[0]] + d * stride[axes[1]];
-    let level = vol.values[at(seed[axes[0]], seed[axes[1]])];
+    let region = trace_region([dims[axes[0]], dims[axes[1]]], [seed[axes[0]], seed[axes[1]]], darker, |a, d| vol.values[at(a, d)]);
+    region.into_iter().map(|[a, d]| at(a, d)).collect()
+}
+
+/// As [`trace_level`], on any image of `size` pixels (across, down) whose values `value` gives:
+/// the pixels of the region. A NaN is in no region.
+pub fn trace_region([na, nd]: [usize; 2], seed: [usize; 2], darker: bool, value: impl Fn(usize, usize) -> f32) -> Vec<[usize; 2]> {
+    let level = value(seed[0], seed[1]);
+    if level.is_nan() {
+        return Vec::new();
+    }
     let inside = |v: f32| if darker { v <= level } else { v >= level };
     let mut seen = vec![false; na * nd];
-    let mut stack = vec![(seed[axes[0]], seed[axes[1]])];
-    seen[seed[axes[1]] * na + seed[axes[0]]] = true;
+    let mut stack = vec![(seed[0], seed[1])];
+    seen[seed[1] * na + seed[0]] = true;
     let mut out = Vec::new();
     while let Some((a, d)) = stack.pop() {
-        out.push(at(a, d));
+        out.push([a, d]);
         let mut visit = |a: usize, d: usize| {
-            if !seen[d * na + a] && inside(vol.values[at(a, d)]) {
+            if !seen[d * na + a] && inside(value(a, d)) {
                 seen[d * na + a] = true;
                 stack.push((a, d));
             }

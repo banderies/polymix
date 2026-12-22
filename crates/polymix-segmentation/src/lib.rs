@@ -17,6 +17,8 @@ mod effects;
 mod import;
 mod panel;
 mod lines;
+mod mpr;
+mod planar;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
@@ -165,7 +167,7 @@ struct DabKey {
     label: u8,
     erase: bool,
     radius: f64,
-    disc: Option<usize>,
+    tip: effects::Tip,
     masking: Masking,
     version: u64,
 }
@@ -194,6 +196,10 @@ pub struct SegmentationWorkspace {
     views: [SliceView; 3],
     view3d: VolumeView3d,
     crosshair: bool,
+    /// The crosshair setting from before MPR.
+    crosshair_2d: Option<bool>,
+    /// The planes changed under a left drag: it does nothing more until the button is up.
+    press_again: bool,
     smooth: bool,
     /// The voxel under the pointer, and in which view.
     hover: Option<(Plane, DVec3)>,
@@ -336,6 +342,8 @@ impl SegmentationWorkspace {
             views: PLANES.map(SliceView::new),
             view3d: VolumeView3d::new(),
             crosshair: true,
+            crosshair_2d: None,
+            press_again: false,
             smooth: true,
             hover: None,
             rects: [Rect::NOTHING; 4],
@@ -480,6 +488,7 @@ impl SegmentationWorkspace {
         if !keep {
             self.seg = None;
             self.state = None;
+            self.crosshair = self.crosshair_2d.take().unwrap_or(self.crosshair);
             self.message = None;
         }
     }
@@ -822,11 +831,15 @@ impl SegmentationWorkspace {
         self.message = Some(if agent { (format!("Agent: {}", message.0), message.1) } else { message });
     }
 
-    /// A brush dab at `at` (voxel coordinates) in the view of `plane`; the first one of a
-    /// stroke makes the undo step.
     /// A brush dab or stroke at `at` (voxel coordinates): a disc in `plane`'s slice, or a ball
     /// with the sphere brush or from the 3D view (`plane` `None`).
     fn brush(&mut self, vol: &LoadedVolume, plane: Option<Plane>, at: DVec3, erase: bool) {
+        self.brush_as(vol, plane.map(|p| plane_axes(&vol.geometry, p).slice).into(), at, erase);
+    }
+
+    /// As [`Self::brush`], with a brush shaped as `tip` (a ball with the sphere brush). The
+    /// first dab of a stroke makes the undo step.
+    fn brush_as(&mut self, vol: &LoadedVolume, tip: effects::Tip, at: DVec3, erase: bool) {
         let (Some(seg), Some(st)) = (&mut self.seg, &self.settings) else { return };
         if self.stroke.is_none() {
             if seg.selected.is_none() && (erase || seg.add_segment(None).is_none()) {
@@ -835,15 +848,15 @@ impl SegmentationWorkspace {
             seg.checkpoint();
         }
         let Some(label) = seg.selected_segment().map(|s| s.label) else { return };
-        let disc = plane.filter(|_| !st.sphere).map(|p| plane_axes(&vol.geometry, p).slice);
+        let tip = if st.sphere { effects::Tip::Ball } else { tip };
         let from = self.stroke.unwrap_or(at);
         // Pixel mode: the voxels under the stroke only.
         let radius = if st.pixel_mode { 0.0 } else { st.brush_mm as f64 };
         // The dab at `from` ended the last step of the stroke; unless something changed since,
         // painting it again would change nothing.
-        let key = |at: DVec3, version: u64| DabKey { at, label, erase, radius, disc, masking: self.masking, version };
+        let key = |at: DVec3, version: u64| DabKey { at, label, erase, radius, tip, masking: self.masking, version };
         let painted = self.stroke.is_some() && self.last_dab == Some(key(from, seg.version));
-        let voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, disc, painted);
+        let voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, tip, painted);
         seg.paint(vol, &voxels, label, erase, &self.masking);
         self.last_dab = Some(key(at, seg.version));
         self.stroke = Some(at);
@@ -934,9 +947,12 @@ impl SegmentationWorkspace {
             }
         }
         match effect {
-            // A disc in a slice of the grid; a ball on an oblique plane.
-            Some(e @ (Effect::Paint | Effect::Erase)) => match responses.iter().find_map(|(p, r)| r.left_drag_voxel.map(|v| (r.map.oblique.is_none().then_some(*p), v))) {
-                Some((plane, v)) => self.brush(vol, plane, v, e == Effect::Erase),
+            // A disc in the slice or on the oblique plane shown.
+            Some(e @ (Effect::Paint | Effect::Erase)) => match responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v))) {
+                Some((map, v)) => {
+                    let tip = map.oblique.map_or(effects::Tip::Slice(map.axes.slice), |g| effects::Tip::Plane(planar::steps_along(&g)));
+                    self.brush_as(vol, tip, v, e == Effect::Erase);
+                }
                 None if !self.stroke_3d => self.end_stroke(),
                 None => {}
             },
@@ -965,8 +981,8 @@ impl SegmentationWorkspace {
             }
             Some(Effect::Engrave) => {
                 self.end_stroke();
-                if let Some((map, v)) = responses.iter().filter(|(_, r)| r.map.oblique.is_none()).find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v))) {
-                    self.engrave(vol, map.axes, v);
+                if let Some((map, v)) = responses.iter().find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v))) {
+                    self.engrave(vol, map.axes, map.oblique.as_ref(), v);
                 }
             }
             _ => self.end_stroke(),
@@ -1209,7 +1225,7 @@ impl SegmentationWorkspace {
     /// in progress, then the effect; ← → ↑ ↓ the slice under the pointer; i intensity
     /// masking on / off (the threshold range); 1–0 the first ten effects, ⇧1–⇧0 the next;
     /// Space the effect used before; − / + the brush; q / w the previous / next segment; in
-    /// Draw, Enter fills and x takes back a point.
+    /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight.
     fn keys(&mut self, ctx: &egui::Context) {
         if self.effect != self.effects_seen.1 {
             self.effects_seen = (self.effects_seen.1, self.effect);
@@ -1231,6 +1247,8 @@ impl SegmentationWorkspace {
             slices: i64,
             intensity: bool,
             toggle: bool,
+            mpr: bool,
+            straighten: bool,
             space: bool,
             brush: i32,
             segment: i32,
@@ -1246,6 +1264,8 @@ impl SegmentationWorkspace {
                 slices: 0,
                 intensity: i.consume_key(Modifiers::NONE, Key::I),
                 toggle: i.consume_key(Modifiers::NONE, Key::T),
+                mpr: i.consume_key(Modifiers::NONE, Key::M),
+                straighten: i.consume_key(Modifiers::NONE, Key::R),
                 space: i.consume_key(Modifiers::NONE, Key::Space),
                 brush: 0,
                 segment: 0,
@@ -1300,9 +1320,12 @@ impl SegmentationWorkspace {
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
         if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
-            let (axes, step) = sketch::slicing(vol, plane);
-            let n = vol.dims[axes.slice] as f64;
-            state.cursor[axes.slice] = (state.cursor[axes.slice].round() + (k.slices * step) as f64).clamp(0.0, n - 1.0);
+            polymix_imaging::step_slices(vol, state, plane, k.slices);
+        }
+        if k.mpr {
+            self.set_mpr(!self.in_mpr());
+        } else if k.straighten {
+            self.straighten();
         }
         // T swaps the images compared (the second over the first, or back).
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|_| k.toggle) {
@@ -1536,6 +1559,9 @@ impl SegmentationWorkspace {
                 }
             }
             "seg.keep" => self.declined = self.pending.take().map(|(p, _)| p),
+            // seg.mpr:on / off; seg.straighten
+            "seg.mpr" => self.set_mpr(arg != "off"),
+            "seg.straighten" => self.straighten(),
             // seg.maximize:axial|3d|sagittal|coronal — one view fills the view area (anything
             // else: back to four).
             "seg.maximize" => self.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == arg),
@@ -1614,6 +1640,7 @@ impl SegmentationWorkspace {
         };
         let zoom = self.views.iter().map(|v| format!("{:.2}", v.nav.zoom)).collect::<Vec<_>>().join(",");
         let pan = self.views.iter().map(|v| format!("{:.0}/{:.0}", v.nav.pan.x, v.nav.pan.y)).collect::<Vec<_>>().join(",");
+        let planes = format!(" mpr={} turned={} slab={}/{:.1}", s.mpr, s.frames.is_some(), s.slab.mode.key(), s.slab.mm);
         let segments = match &mut self.seg {
             Some(seg) => {
                 let counts = seg.counts().to_vec();
@@ -1641,7 +1668,7 @@ impl SegmentationWorkspace {
             message += " pending=another-grid";
         }
         println!(
-            "[segmentation] {tag} dims={}x{}x{} cursor={:.1},{:.1},{:.1} window={:.1},{:.1} zoom={zoom} pan={pan}{segments}{message} {rects}",
+            "[segmentation] {tag} dims={}x{}x{} cursor={:.1},{:.1},{:.1} window={:.1},{:.1} zoom={zoom} pan={pan}{planes}{segments}{message} {rects}",
             v.dims[0], v.dims[1], v.dims[2], s.cursor.x, s.cursor.y, s.cursor.z, s.window.0, s.window.1
         );
     }
@@ -1698,10 +1725,13 @@ impl SegmentationWorkspace {
                     l.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            if self.volume.is_some() && self.state.is_some() {
+                ui.separator();
+                self.mpr_switch(ui);
+            }
             let (Some(v), Some(state)) = (&self.volume, &mut self.state) else { return };
             ui.separator();
-            let (c, w) = state.window;
-            ui.weak(format!("Window {w:.0} / level {c:.0}"));
+            // (The window's numbers are in the bar under each view.)
             if ui.small_button("Auto").on_hover_text("1st–99th percentile of the volume").clicked() {
                 state.window = v.auto_window;
             }
@@ -1737,7 +1767,7 @@ impl SegmentationWorkspace {
             ui.separator();
             if ui.button("Fit").on_hover_text("Fit every view to the image (zoom and pan back to the start)").clicked() {
                 for view in &mut self.views {
-                    view.nav.reset();
+                    view.fit();
                 }
                 self.view3d.reset_camera();
             }
@@ -1824,6 +1854,8 @@ impl SegmentationWorkspace {
                     m
                 } else if tool {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
+                } else if self.in_mpr() {
+                    "MPR — lines: move the planes · dots: turn them · triangles: slab · M: back to 2D · R: straighten · Elsewhere, left drag: slices · Right drag: pan · Wheel: slices"
                 } else {
                     "Left drag: slices · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Click: move the crosshair · Double-click: fill the view area / back to four views"
                 });
@@ -1850,6 +1882,19 @@ impl SegmentationWorkspace {
             self.empty_message(ui, full);
             return;
         };
+        // The viewer controls under each slice view.
+        for (k, at) in [0, 2, 3].into_iter().enumerate() {
+            let r = self.rects[at];
+            if r.is_positive() {
+                let bar = Rect::from_min_max(egui::pos2(r.left(), r.bottom() - mpr::BAR), r.max);
+                self.rects[at].max.y = bar.top();
+                self.viewer_bar(ui, k, bar);
+            }
+        }
+        // Planes turned any other way (⌥ + drag, along a vessel) are MPR's.
+        if let Some(s) = &mut self.state {
+            s.mpr |= s.frames.is_some();
+        }
         let ctx = ui.ctx().clone();
         self.sync_regions(&vol);
         let mut colours = self.seg.as_ref().map(|s| s.colours()).unwrap_or_default();
@@ -1898,6 +1943,14 @@ impl SegmentationWorkspace {
             self.overlay = (Some(*key), o.version);
         }
         self.hover = responses.iter().find_map(|(p, r)| r.hover_voxel.map(|v| (*p, v)));
+        self.press_again &= ui.input(|i| i.pointer.primary_down());
+        if self.press_again {
+            responses.iter_mut().for_each(|(_, r)| r.left_drag_voxel = None);
+        }
+        let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
+        if self.sketch.as_mut().is_some_and(|s| !s.follow(&maps)) {
+            self.sketch = None;
+        }
         if moving {
             let shift = ui.input(|i| i.modifiers.shift);
             self.move_input(&vol, &responses, shift);
@@ -1905,7 +1958,6 @@ impl SegmentationWorkspace {
             self.view_input(&vol, &responses, &ctx);
         }
         self.auto_update(&ctx);
-        let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.paint_sketches(ui, ctx.pointer_hover_pos(), &maps);
         self.measure.paint(ui, &vol, &maps, ctx.pointer_hover_pos());
         // 3D: the finished segments (not every brush dab).
@@ -2357,6 +2409,196 @@ mod tests {
             seg.add_segment(None);
         }
         ws
+    }
+
+    #[test]
+    fn every_slice_tool_works_on_a_turned_mpr_plane() {
+        let mut ws = painting_ws();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+        };
+        let button = |p, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let stroke = |ws: &mut SegmentationWorkspace, pts: &[egui::Pos2]| {
+            frame(ws, vec![egui::Event::PointerMoved(pts[0])]);
+            frame(ws, vec![button(pts[0], true)]);
+            for w in pts.windows(2) {
+                for s in 1..=4 {
+                    frame(ws, vec![egui::Event::PointerMoved(w[0].lerp(w[1], s as f32 / 4.0))]);
+                }
+            }
+            frame(ws, vec![button(pts[pts.len() - 1], false)]);
+            frame(ws, Vec::new());
+        };
+        ws.set_mpr(true);
+        ws.crosshair = false;
+        let vol = ws.volume.clone().unwrap();
+        // The axial plane tilted about the patient's left–right axis (turned in the sagittal view).
+        ws.state.as_mut().unwrap().frames = Some(polymix_imaging::mpr::turned(polymix_imaging::grid_frames(&vol), 1, 0.6));
+        frame(&mut ws, Vec::new());
+        let plane = {
+            let s = ws.state.as_ref().unwrap();
+            polymix_imaging::oblique::ObliqueGrid::new(&vol, s.frames.unwrap()[0], s.cursor)
+        };
+        let reach = planar::reach(planar::steps_along(&plane));
+        let c = ws.rects[0].center();
+        // The voxels of the segment, and how far the farthest is from the plane.
+        let taken = |ws: &SegmentationWorkspace| {
+            let seg = ws.seg.as_ref().unwrap();
+            let label = seg.selected_segment().unwrap().label;
+            let far = |n: usize| plane.pixel(vol.geometry.world(DVec3::new((n % 24) as f64, (n / 24 % 20) as f64, (n / 480) as f64))).2.abs() * plane.px;
+            let v: Vec<f64> = seg.labels.iter().enumerate().filter(|(_, &l)| l == label).map(|(n, _)| far(n)).collect();
+            (v.len(), v.into_iter().fold(0.0, f64::max))
+        };
+        let square = [c + egui::vec2(-60.0, -60.0), c + egui::vec2(60.0, -60.0), c + egui::vec2(60.0, 60.0), c + egui::vec2(-60.0, 60.0)];
+
+        // Paint: a disc on the plane, the voxels it passes through.
+        ws.settings.as_mut().unwrap().brush_mm = 3.0;
+        ws.effect = Some(Effect::Paint);
+        stroke(&mut ws, &[c, c + egui::vec2(30.0, 0.0)]);
+        let (n, far) = taken(&ws);
+        assert!(n > 20 && far <= reach + 1e-9, "{n} voxels, up to {far} mm off");
+        // A ball with the sphere brush.
+        ws.settings.as_mut().unwrap().sphere = true;
+        stroke(&mut ws, &[c, c + egui::vec2(3.0, 0.0)]);
+        assert!(taken(&ws).1 > 2.0);
+        let clear = |ws: &mut SegmentationWorkspace| {
+            let seg = ws.seg.as_mut().unwrap();
+            seg.labels.fill(0);
+            seg.changed(true);
+        };
+
+        // Draw.
+        clear(&mut ws);
+        ws.effect = Some(Effect::Draw);
+        stroke(&mut ws, &square);
+        assert!(ws.sketch.as_ref().is_some_and(|s| s.points.len() > 8), "drawn on the plane");
+        ws.finish_draw(&vol);
+        let (drawn, far) = taken(&ws);
+        assert!(drawn > 40 && far <= reach + 1e-9, "{drawn} voxels, up to {far} mm off");
+
+        // Scissors: through the whole depth, then only near the plane.
+        ws.effect = Some(Effect::Scissors);
+        let st = ws.settings.as_mut().unwrap();
+        (st.scissors_op, st.scissors_shape, st.scissors_range) = (effects::ScissorsOp::FillInside, effects::ScissorsShape::Rectangle, effects::ScissorsRange::Unlimited);
+        stroke(&mut ws, &[square[0], square[2]]);
+        let (deep, far) = taken(&ws);
+        assert!(deep > 3 * drawn && far > 4.0, "{deep} voxels, up to {far} mm off");
+        let st = ws.settings.as_mut().unwrap();
+        (st.scissors_op, st.scissors_range, st.scissors_mm) = (effects::ScissorsOp::EraseOutside, effects::ScissorsRange::Symmetric, 100.0);
+        stroke(&mut ws, &[c - egui::vec2(20.0, 20.0), c + egui::vec2(20.0, 20.0)]);
+        assert!((1..deep / 3).contains(&taken(&ws).0));
+
+        // Level tracing: the region under the pointer outlined, and a click adds it.
+        clear(&mut ws);
+        ws.effect = Some(Effect::LevelTracing);
+        frame(&mut ws, vec![egui::Event::PointerMoved(c)]);
+        assert!(ws.traced.as_ref().is_some_and(|t| !t.outline.is_empty() && t.voxels.len() > 20));
+        stroke(&mut ws, &[c]);
+        let (n, far) = taken(&ws);
+        assert!(n > 20 && far <= reach + 1e-9, "{n} voxels, up to {far} mm off");
+
+        // Threshold's local histogram, and Engrave.
+        ws.effect = Some(Effect::Threshold);
+        ws.settings.as_mut().unwrap().local_histogram = true;
+        stroke(&mut ws, &[square[0], square[2]]);
+        assert!(ws.local.as_ref().is_some_and(|l| l.on.is_some() && l.values.len() > 40));
+        clear(&mut ws);
+        ws.effect = Some(Effect::Engrave);
+        let st = ws.settings.as_mut().unwrap();
+        (st.engrave_text, st.engrave_mm, st.engrave_depth_mm, st.engrave_raise) = ("H".into(), 8.0, 1.0, true);
+        stroke(&mut ws, &[c]);
+        assert!(taken(&ws).0 > 10, "{:?}", ws.message);
+
+        // A ruler and a region, on the plane.
+        ws.effect = None;
+        for tool in [polymix_imaging::MeasureTool::Ruler, polymix_imaging::MeasureTool::Region] {
+            ws.measure.tool = Some(tool);
+            stroke(&mut ws, &[c]);
+            stroke(&mut ws, &[c + egui::vec2(50.0, 0.0)]);
+        }
+        let [ruler, region] = &ws.measure.items[..] else { panic!("{:?}", ws.measure.items) };
+        assert!(ruler.frame.is_some() && (ruler.value - region.value).abs() < 1e-6 && ruler.value > 1.0);
+        assert!(region.stats.as_ref().is_some_and(|s| s.voxels > 20));
+    }
+
+    #[test]
+    fn shapes_and_strokes_in_progress_when_the_planes_turn() {
+        let mut ws = painting_ws();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+        };
+        let button = |p, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        ws.crosshair = false;
+        ws.set_mpr(true);
+        ws.crosshair = false;
+        let vol = ws.volume.clone().unwrap();
+        frame(&mut ws, Vec::new());
+        let c = ws.rects[0].center();
+        // An outline begun on the axial slice.
+        ws.effect = Some(Effect::Draw);
+        for d in [egui::vec2(-50.0, -50.0), egui::vec2(50.0, -50.0), egui::vec2(50.0, 50.0)] {
+            frame(&mut ws, vec![egui::Event::PointerMoved(c + d)]);
+            frame(&mut ws, vec![button(c + d, true)]);
+            frame(&mut ws, vec![button(c + d, false)]);
+        }
+        let voxels = |ws: &SegmentationWorkspace| -> Vec<DVec3> { ws.sketch.as_ref().map(|s| s.points.iter().map(|&p| s.map.unflat(p)).collect()).unwrap_or_default() };
+        let before = voxels(&ws);
+        assert!(before.len() >= 3);
+        // Nothing turned: M, R and a slab leave it alone.
+        ws.straighten();
+        ws.set_mpr(false);
+        frame(&mut ws, Vec::new());
+        ws.set_mpr(true);
+        ws.set_mpr(true);
+        ws.crosshair = false;
+        frame(&mut ws, Vec::new());
+        assert_eq!(voxels(&ws), before);
+        // The other two planes turned in the axial view: the outline is still on its plane.
+        ws.state.as_mut().unwrap().frames = Some(polymix_imaging::mpr::turned(polymix_imaging::grid_frames(&vol), 0, 0.5));
+        frame(&mut ws, Vec::new());
+        let now = voxels(&ws);
+        assert!(ws.sketch.as_ref().unwrap().map.oblique.is_some() && now.len() >= before.len());
+        assert!(before.iter().zip(&now).all(|(a, b)| a.distance(*b) <= 0.5 + 1e-6), "{before:?} {now:?}");
+        // Straight again and turned again, likewise.
+        ws.straighten();
+        frame(&mut ws, Vec::new());
+        assert!(ws.sketch.as_ref().unwrap().map.oblique.is_none());
+        assert!(before.iter().zip(&voxels(&ws)).all(|(a, b)| a.distance(*b) <= 1.0 + 1e-6));
+        ws.state.as_mut().unwrap().frames = Some(polymix_imaging::mpr::turned(polymix_imaging::grid_frames(&vol), 0, 0.5));
+        frame(&mut ws, Vec::new());
+        // Its own plane turned: gone.
+        let f = ws.state.as_ref().unwrap().frames.unwrap();
+        ws.state.as_mut().unwrap().frames = Some(polymix_imaging::mpr::turned(f, 1, 0.5));
+        frame(&mut ws, Vec::new());
+        assert!(ws.sketch.is_none());
+
+        // A stroke with the planes put straight halfway: over until the button is pressed anew.
+        ws.effect = Some(Effect::Paint);
+        ws.settings.as_mut().unwrap().brush_mm = 1.0;
+        let labelled = |ws: &SegmentationWorkspace| ws.seg.as_ref().unwrap().labels.iter().filter(|&&l| l != 0).count();
+        frame(&mut ws, vec![egui::Event::PointerMoved(c)]);
+        frame(&mut ws, vec![button(c, true)]);
+        frame(&mut ws, vec![egui::Event::PointerMoved(c + egui::vec2(10.0, 0.0))]);
+        assert!(ws.stroke.is_some());
+        let n = labelled(&ws);
+        ws.straighten();
+        frame(&mut ws, vec![egui::Event::PointerMoved(c + egui::vec2(60.0, 40.0))]);
+        assert!(ws.stroke.is_none() && labelled(&ws) == n, "nothing joined across the planes");
+        frame(&mut ws, vec![button(c, false)]);
+        frame(&mut ws, vec![button(c + egui::vec2(60.0, 40.0), true)]);
+        assert!(ws.stroke.is_some() && labelled(&ws) > n);
+        frame(&mut ws, vec![button(c + egui::vec2(60.0, 40.0), false)]);
+
+        ws.crosshair = true;
+        ws.set_mpr(true);
+        ws.set_mpr(false);
+        assert!(!ws.crosshair, "as it was before MPR");
     }
 
     #[test]

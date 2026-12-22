@@ -1,8 +1,9 @@
 //! Measurements in the slice views: a ruler (distance between two points), an angle (at the
 //! middle of three points) and a region (a circle on a slice: area and the image's values in
-//! it). Points are clicked in a view (they lie on its slice); each measurement is drawn on the
-//! slice it was made on.
+//! it). Points are clicked in a view (they lie on its slice, or on the oblique plane it shows);
+//! each measurement is drawn on the slice or plane it was made on.
 
+use crate::oblique::{Frame, ObliqueGrid};
 use crate::slice_view::{SliceResponse, ViewMap};
 use egui::{Color32, FontId, Pos2, Stroke};
 use glam::DVec3;
@@ -68,6 +69,9 @@ pub struct Measurement {
     pub tool: MeasureTool,
     pub plane: Plane,
     pub slice: usize,
+    /// Made on an oblique plane: its frame (it goes through the points; `slice` is the slice
+    /// nearest to the first of them).
+    pub frame: Option<Frame>,
     /// Voxel coordinates.
     pub points: Vec<DVec3>,
     /// mm (ruler), degrees (angle) or the radius in mm (region).
@@ -81,8 +85,31 @@ impl Measurement {
         match (self.tool, &self.stats) {
             (MeasureTool::Ruler, _) => format!("{:.2} mm", self.value),
             (MeasureTool::Angle, _) => format!("{:.1}°", self.value),
-            (MeasureTool::Region, Some(s)) => format!("{:.1} mm² · {:.4} ± {:.3} ({:.4} – {:.4}), {} voxels", s.area_mm2, s.mean, s.sd, s.min, s.max, s.voxels),
+            (MeasureTool::Region, Some(s)) => format!("{:.1} mm² · {:.4} ± {:.3} ({:.4} – {:.4}), {} {}", s.area_mm2, s.mean, s.sd, s.min, s.max, s.voxels, if self.frame.is_some() { "samples" } else { "voxels" }),
             (MeasureTool::Region, None) => "empty".into(),
+        }
+    }
+
+    /// Where it was made, in words.
+    pub fn place(&self) -> String {
+        match self.frame {
+            Some(_) => format!("{} (turned)", self.plane.label()),
+            None => format!("{} {}", self.plane.label(), self.slice + 1),
+        }
+    }
+
+    /// How far it lies from the plane `m` shows, in its slices or pixels; `None` when it is not
+    /// drawn there (another slice's, or a circle on a plane at an angle to it).
+    fn off(&self, m: &ViewMap) -> Option<f64> {
+        match (&self.frame, &m.oblique) {
+            (None, None) => (self.plane == m.plane).then(|| self.slice.abs_diff(m.slice) as f64),
+            (frame, on) => {
+                let parallel = frame.zip(on.as_ref()).is_some_and(|(f, g)| f[2].dot(g.frame[2]).abs() > 1.0 - 1e-6);
+                if self.tool == MeasureTool::Region && !parallel {
+                    return None;
+                }
+                Some(self.points.iter().map(|p| m.project(*p).1.abs()).fold(0.0, f64::max))
+            }
         }
     }
 }
@@ -101,7 +128,36 @@ pub fn measure(vol: &LoadedVolume, tool: MeasureTool, plane: Plane, slice: usize
             (r, region(vol, plane, slice, points[0], r))
         }
     };
-    Measurement { tool, plane, slice, points, value, stats }
+    Measurement { tool, plane, slice, frame: None, points, value, stats }
+}
+
+/// Measure `points` (voxel coordinates) with `tool` on the oblique plane of `frame` through the
+/// first of them, seen in the view of `plane`. A region's values are read at the plane's pixels.
+pub fn measure_oblique(vol: &LoadedVolume, tool: MeasureTool, plane: Plane, frame: Frame, points: Vec<DVec3>) -> Measurement {
+    let axis = plane_axes(&vol.geometry, plane).slice;
+    let slice = points[0][axis].round().clamp(0.0, vol.dims[axis] as f64 - 1.0) as usize;
+    // (The slice's own region is not read: the plane's is.)
+    let mut m = match tool {
+        MeasureTool::Region => {
+            let value = vol.geometry.world(points[0]).distance(vol.geometry.world(points[1]));
+            Measurement { tool, plane, slice, frame: None, stats: None, points, value }
+        }
+        _ => measure(vol, tool, plane, slice, points),
+    };
+    m.frame = Some(frame);
+    if tool == MeasureTool::Region {
+        m.stats = oblique_region(vol, &ObliqueGrid::new(vol, frame, m.points[0]), m.points[0], m.value);
+    }
+    m
+}
+
+/// Statistics of the pixels of `g` within `r_mm` of `centre` (voxel coordinates), inside the
+/// volume.
+fn oblique_region(vol: &LoadedVolume, g: &ObliqueGrid, centre: DVec3, r_mm: f64) -> Option<RegionStats> {
+    let (cu, cv, _) = g.pixel(g.to_world.transform_point3(centre));
+    let r = r_mm / g.px;
+    let values = g.sample_masked(vol, |u, v| (u - cu).hypot(v - cv) <= r);
+    stats(values, g.px * g.px)
 }
 
 /// Statistics of the voxels of `slice` (of `plane`) within `r_mm` of `centre`.
@@ -130,6 +186,11 @@ fn region(vol: &LoadedVolume, plane: Plane, slice: usize, centre: DVec3, r_mm: f
             }
         }
     }
+    stats(values, step_a * step_d)
+}
+
+/// The statistics of a region's values, each covering `mm2`.
+fn stats(values: Vec<f32>, mm2: f64) -> Option<RegionStats> {
     if values.is_empty() {
         return None;
     }
@@ -137,7 +198,7 @@ fn region(vol: &LoadedVolume, plane: Plane, slice: usize, centre: DVec3, r_mm: f
     let mean = values.iter().map(|&v| v as f64).sum::<f64>() / n;
     let sd = (values.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();
     let (min, max) = values.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
-    Some(RegionStats { voxels: values.len(), area_mm2: n * step_a * step_d, mean, sd, min, max })
+    Some(RegionStats { voxels: values.len(), area_mm2: n * mm2, mean, sd, min, max })
 }
 
 /// The measurements of a set of views, and the tool in use.
@@ -145,9 +206,9 @@ fn region(vol: &LoadedVolume, plane: Plane, slice: usize, centre: DVec3, r_mm: f
 pub struct Measurements {
     pub tool: Option<MeasureTool>,
     pub items: Vec<Measurement>,
-    /// Points clicked so far for the next one, and the slice they are on.
+    /// Points clicked so far for the next one, and the slice or plane they are on.
     pending: Vec<DVec3>,
-    pending_on: Option<(Plane, usize)>,
+    pending_on: Option<ViewMap>,
 }
 
 const COLOUR: Color32 = Color32::from_rgb(120, 220, 255);
@@ -159,17 +220,18 @@ impl Measurements {
             self.pending.clear();
             return;
         };
-        // (On slices of the voxel grid only: regions are measured in one.)
-        let Some((map, v)) = responses.iter().filter(|(_, r)| r.map.oblique.is_none()).find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v))) else { return };
-        let on = (map.plane, map.slice);
-        if self.pending_on != Some(on) {
+        let Some((map, v)) = responses.iter().find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v))) else { return };
+        if !self.pending_on.is_some_and(|on| on.same_plane(&map)) {
             self.pending.clear();
-            self.pending_on = Some(on);
+            self.pending_on = Some(map);
         }
         self.pending.push(v);
         if self.pending.len() >= tool.points() {
             let points = std::mem::take(&mut self.pending);
-            self.items.push(measure(vol, tool, map.plane, map.slice, points));
+            self.items.push(match &map.oblique {
+                Some(g) => measure_oblique(vol, tool, map.plane, g.frame, points),
+                None => measure(vol, tool, map.plane, map.slice, points),
+            });
         }
     }
 
@@ -181,12 +243,12 @@ impl Measurements {
     /// Draw the measurements on the views showing their slices, and the one being made.
     pub fn paint(&self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], pointer: Option<Pos2>) {
         let font = FontId::proportional(12.0);
-        for m in maps.iter().filter(|m| m.oblique.is_none()) {
+        for m in maps {
             let painter = ui.painter_at(m.rect);
-            let screen = |p: &DVec3| m.screen(p[m.axes.across], p[m.axes.down]);
+            let screen = |p: &DVec3| m.project(*p).0;
             // On their slice in full; fainter within two slices of it.
-            for item in self.items.iter().filter(|i| i.plane == m.plane && i.slice.abs_diff(m.slice) <= 2) {
-                let colour = if item.slice == m.slice { COLOUR } else { COLOUR.gamma_multiply(0.4) };
+            for (item, off) in self.items.iter().filter_map(|i| i.off(m).filter(|d| *d < 2.5).map(|d| (i, d))) {
+                let colour = if off <= 0.5 { COLOUR } else { COLOUR.gamma_multiply(0.4) };
                 let stroke = Stroke::new(1.5, colour);
                 let pts: Vec<Pos2> = item.points.iter().map(screen).collect();
                 match item.tool {
@@ -217,7 +279,7 @@ impl Measurements {
             }
             // The one being made, with a rubber band to the pointer.
             let stroke = Stroke::new(1.5, COLOUR);
-            if !self.pending.is_empty() && self.pending_on == Some((m.plane, m.slice)) {
+            if !self.pending.is_empty() && self.pending_on.is_some_and(|on| on.same_plane(m)) {
                 let mut pts: Vec<Pos2> = self.pending.iter().map(screen).collect();
                 for &p in &pts {
                     painter.circle_filled(p, 2.5, COLOUR);
@@ -258,7 +320,7 @@ impl Measurements {
                 if ui.small_button("×").clicked() {
                     remove = Some(k);
                 }
-                ui.label(format!("{} · {} {}: {}", m.tool.label(), m.plane.label(), m.slice + 1, m.text()));
+                ui.label(format!("{} · {}: {}", m.tool.label(), m.place(), m.text()));
             });
         }
         if let Some(k) = remove {
@@ -266,7 +328,7 @@ impl Measurements {
         }
         ui.horizontal(|ui| {
             if ui.button("Copy").clicked() {
-                let text: Vec<String> = self.items.iter().map(|m| format!("{}\t{} {}\t{}", m.tool.label(), m.plane.label(), m.slice + 1, m.text())).collect();
+                let text: Vec<String> = self.items.iter().map(|m| format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text())).collect();
                 ui.ctx().copy_text(text.join("\n"));
             }
             if ui.button("Clear").clicked() {
@@ -300,5 +362,23 @@ mod tests {
         assert_eq!(s.voxels, 13);
         assert!((s.area_mm2 - 13.0 * 0.25).abs() < 1e-9);
         assert!((s.mean - 10.0).abs() < 1e-9 && (s.min, s.max) == (8.0, 12.0));
+    }
+
+    #[test]
+    fn regions_on_a_turned_plane() {
+        // Values are the position along x (mm); the axial plane turned 60° about y: a circle in
+        // it spans x by its radius × cos 60° each way.
+        let g = Geometry::from_axes([60, 60, 60, 1], [0.5; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let v = LoadedVolume::from_values("t", [60, 60, 60], (0..216_000).map(|n| (n % 60) as f32 * 0.5).collect(), g);
+        let frame = crate::oblique::rotated(crate::slice_view::grid_frames(&v)[0], DVec3::Y, 60f64.to_radians());
+        let c = DVec3::splat(30.0);
+        let edge = c + frame[1] * 10.0;
+        let m = measure_oblique(&v, MeasureTool::Region, Plane::Axial, frame, vec![c, edge]);
+        let s = m.stats.as_ref().unwrap();
+        assert!((m.value - 5.0).abs() < 1e-9);
+        assert!((s.area_mm2 / (std::f64::consts::PI * 25.0) - 1.0).abs() < 0.03, "{}", s.area_mm2);
+        assert!((s.mean - 15.0).abs() < 0.05, "{}", s.mean);
+        assert!((s.max - 17.5).abs() < 0.3 && (s.min - 12.5).abs() < 0.3, "{} – {}", s.min, s.max);
+        assert_eq!(m.place(), "Axial (turned)");
     }
 }

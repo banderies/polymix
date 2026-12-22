@@ -60,6 +60,9 @@ pub struct Nav {
     pub zoom: f32,
     /// Offset of the image centre from the view centre, in points.
     pub pan: Vec2,
+    /// Offset of the image centre in the image's own units (so it zooms with it), on top of
+    /// `pan`: what keeps the crosshair where it is on the screen while a plane turns.
+    pub shift: Vec2,
     /// ⌘ / Ctrl + right drag is a tool's ([`NavEvents::tool_drag`]) rather than a pan.
     pub tool_secondary: bool,
     gesture: Option<Gesture>,
@@ -74,7 +77,7 @@ pub struct Nav {
 
 impl Default for Nav {
     fn default() -> Self {
-        Self { zoom: 1.0, pan: Vec2::ZERO, tool_secondary: false, gesture: None, slice_drag: 0.0, wheel: 0.0, gesture_slices: 0, tool: None }
+        Self { zoom: 1.0, pan: Vec2::ZERO, shift: Vec2::ZERO, tool_secondary: false, gesture: None, slice_drag: 0.0, wheel: 0.0, gesture_slices: 0, tool: None }
     }
 }
 
@@ -102,8 +105,15 @@ impl Nav {
     /// Where an image of physical size `content` (any unit; only the aspect ratio matters)
     /// is drawn in `view`.
     pub fn image_rect(&self, view: Rect, content: Vec2) -> Rect {
-        let fit = (view.width() / content.x.max(1e-6)).min(view.height() / content.y.max(1e-6));
-        Rect::from_center_size(view.center() + self.pan, content * fit * self.zoom)
+        self.image_rect_as(view, content, content)
+    }
+
+    /// As [`Self::image_rect`], at the scale at which an image of size `fit` fits the view: an
+    /// oblique plane's image is larger than the slice it is turned from, and is shown at the
+    /// same scale.
+    pub fn image_rect_as(&self, view: Rect, content: Vec2, fit: Vec2) -> Rect {
+        let scale = (view.width() / fit.x.max(1e-6)).min(view.height() / fit.y.max(1e-6)) * self.zoom;
+        Rect::from_center_size(view.center() + self.pan + self.shift * scale, content * scale)
     }
 
     /// A window / level drag is in progress.
@@ -114,6 +124,7 @@ impl Nav {
     pub fn reset(&mut self) {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+        self.shift = Vec2::ZERO;
     }
 
     /// Zoom by `f` keeping the point `at` (screen) fixed.
@@ -267,6 +278,7 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
         let mut n = Nav::default();
         let content = Vec2::new(4.0, 2.0);
+        n.shift = Vec2::new(0.5, -0.25);
         let at = Pos2::new(150.0, 30.0);
         let before = n.image_rect(view, content);
         let u = (at - before.min) / before.size();
@@ -276,7 +288,7 @@ mod tests {
         assert!((p - at).length() < 1e-3, "{p:?}");
         assert!((after.width() - 2.0 * before.width()).abs() < 1e-3);
         n.reset();
-        assert_eq!(n.image_rect(view, content), before);
+        assert_eq!(n.image_rect(view, content), view, "the whole image again");
     }
 
     #[test]

@@ -10,8 +10,9 @@
 
 use crate::histogram;
 use crate::layers::{ColourMap, Compare, Fusion, Placed, Slab, SlabMode};
-use crate::nav::{drag_window, Nav};
-use crate::oblique::{direction_letter, rotated, standard_frame, Frame, ObliqueGrid};
+use crate::mpr::{self, Grab};
+use crate::nav::{drag_window, Nav, NavEvents};
+use crate::oblique::{direction_letter, Frame, ObliqueGrid};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::DVec3;
 use mm_volume::load::LoadedVolume;
@@ -38,13 +39,23 @@ pub struct ViewState {
     /// Oblique planes (axial, sagittal, coronal views' frames in RAS); `None`: the views
     /// follow the voxel grid.
     pub frames: Option<[Frame; 3]>,
+    /// The views are an MPR set: moved and turned by the lines in them ([`crate::mpr`]).
+    pub mpr: bool,
 }
 
 impl ViewState {
     /// The middle voxel of the volume, with the automatic window.
     pub fn new(vol: &LoadedVolume) -> Self {
         let mid = |a: usize| (vol.dims[a].saturating_sub(1) / 2) as f64;
-        Self { cursor: DVec3::new(mid(0), mid(1), mid(2)), window: vol.auto_window, colour_map: ColourMap::Grey, slab: Slab::default(), fusion: None, frames: None }
+        Self { cursor: DVec3::new(mid(0), mid(1), mid(2)), window: vol.auto_window, colour_map: ColourMap::Grey, slab: Slab::default(), fusion: None, frames: None, mpr: false }
+    }
+
+    /// Back to the stock 2D views: planes along the voxel grid, thin slices, no MPR lines.
+    /// (Each view goes back to the zoom and pan it had before MPR.)
+    pub fn to_2d(&mut self) {
+        self.mpr = false;
+        self.frames = None;
+        self.slab.mode = SlabMode::Off;
     }
 }
 
@@ -131,22 +142,86 @@ pub struct ViewMap {
     pub rect: Rect,
     pub image: Rect,
     size: [usize; 2],
-    /// An oblique plane (the view does not follow the voxel grid: `axes`, `slice` and
-    /// `screen` / `voxel` do not apply; use `project` / `voxel_at`).
+    /// An oblique plane (the view does not follow the voxel grid: `axes` and `slice` do not
+    /// apply, and positions across and down the plane are its image's pixels).
     pub oblique: Option<ObliqueGrid>,
 }
 
 impl ViewMap {
-    /// Screen position of voxel coordinates (across, down) on the slice.
+    /// Where voxel coordinates `v` lie across and down the plane shown: voxel coordinates on a
+    /// slice of the grid, pixels of the image on an oblique plane.
+    pub fn flat(&self, v: DVec3) -> (f64, f64) {
+        match &self.oblique {
+            Some(g) => {
+                let (u, w, _) = g.pixel(g.to_world.transform_point3(v));
+                (u, w)
+            }
+            None => (v[self.axes.across], v[self.axes.down]),
+        }
+    }
+
+    /// Millimetres per unit of [`Self::flat`]'s positions, across and down.
+    pub fn flat_mm(&self, spacing: [f64; 3]) -> (f64, f64) {
+        match &self.oblique {
+            Some(g) => (g.px, g.px),
+            None => (spacing[self.axes.across], spacing[self.axes.down]),
+        }
+    }
+
+    /// Voxel coordinates of a point across and down the plane shown (see [`Self::flat`]).
+    pub fn unflat(&self, (across, down): (f64, f64)) -> DVec3 {
+        match &self.oblique {
+            Some(g) => g.to_voxel.transform_point3(g.world(across, down)),
+            None => {
+                let mut v = DVec3::splat(self.slice as f64);
+                (v[self.axes.across], v[self.axes.down]) = (across, down);
+                v
+            }
+        }
+    }
+
+    /// Whether `o` shows the same plane (wherever it is drawn). A slice of the grid is the same
+    /// plane as an oblique one lying in it (its view keeps its plane when the other two are
+    /// turned), though their positions ([`Self::flat`]) differ: see [`Self::same_positions`].
+    pub fn same_plane(&self, o: &ViewMap) -> bool {
+        // In the slice: along it, and no farther off than to the next one's middle.
+        let lies_in = |g: &ObliqueGrid, slice: &ViewMap| {
+            let off = |a: f64, d: f64, more: f64| {
+                let mut v = slice.unflat((a, d));
+                v[slice.axes.slice] += more;
+                g.pixel(g.to_world.transform_point3(v)).2
+            };
+            let (at, next) = (off(0.0, 0.0, 0.0), off(0.0, 0.0, 1.0));
+            let level = [(100.0, 0.0), (0.0, 100.0)].iter().all(|&(a, d)| (off(a, d, 0.0) - at).abs() < 1e-3);
+            level && at.abs() <= (next - at).abs() * 0.5 + 1e-6
+        };
+        self.plane == o.plane
+            && match (&self.oblique, &o.oblique) {
+                (Some(a), Some(b)) => a.same_plane(b),
+                (None, None) => self.slice == o.slice,
+                (Some(g), None) => lies_in(g, o),
+                (None, Some(g)) => lies_in(g, self),
+            }
+    }
+
+    /// Whether positions across and down `o`'s plane mean the same here (given the same plane).
+    pub fn same_positions(&self, o: &ViewMap) -> bool {
+        self.oblique.is_some() == o.oblique.is_some()
+    }
+
+    /// Screen position of a point across and down the plane shown (see [`Self::flat`]).
     pub fn screen(&self, across: f64, down: f64) -> Pos2 {
+        if self.oblique.is_some() {
+            return Pos2::new(self.image.min.x + (across / self.size[0] as f64) as f32 * self.image.width(), self.image.min.y + (down / self.size[1] as f64) as f32 * self.image.height());
+        }
         let u = if self.axes.flip_across { self.size[0] as f64 - (across + 0.5) } else { across + 0.5 };
         let v = if self.axes.flip_down { self.size[1] as f64 - (down + 0.5) } else { down + 0.5 };
         Pos2::new(self.image.min.x + (u / self.size[0] as f64) as f32 * self.image.width(), self.image.min.y + (v / self.size[1] as f64) as f32 * self.image.height())
     }
 
-    /// Voxel coordinates (across, down) on the slice at a screen position (anywhere, not
-    /// only over the image).
-    pub fn voxel(&self, p: Pos2) -> (f64, f64) {
+    /// Voxel coordinates (across, down) on the slice of the grid at a screen position
+    /// (anywhere, not only over the image).
+    fn voxel(&self, p: Pos2) -> (f64, f64) {
         let u = (p.x - self.image.min.x) as f64 / self.image.width() as f64 * self.size[0] as f64;
         let v = (p.y - self.image.min.y) as f64 / self.image.height() as f64 * self.size[1] as f64;
         let a = if self.axes.flip_across { self.size[0] as f64 - u } else { u };
@@ -168,7 +243,7 @@ impl ViewMap {
         match &self.oblique {
             Some(g) => {
                 let (u, w, d) = g.pixel(g.to_world.transform_point3(v));
-                (Pos2::new(self.image.min.x + (u / self.size[0] as f64) as f32 * self.image.width(), self.image.min.y + (w / self.size[1] as f64) as f32 * self.image.height()), d)
+                (self.screen(u, w), d)
             }
             None => (self.screen(v[self.axes.across], v[self.axes.down]), v[self.axes.slice] - self.slice as f64),
         }
@@ -222,6 +297,94 @@ fn slice_world_axis(p: Plane) -> (usize, &'static str) {
         Plane::Sagittal => (0, "R"),
         Plane::Coronal => (1, "A"),
         Plane::Axial => (2, "S"),
+    }
+}
+
+/// The three planes as the views along the voxel grid show them, as frames (RAS: right and down
+/// on the screen, and towards the next slice): what turning them starts from. Along the
+/// patient's axes for a grid that is; at right angles to each other for a sheared one (gantry
+/// tilt).
+pub fn grid_frames(vol: &LoadedVolume) -> [Frame; 3] {
+    let [x, y, z] = vol.geometry.directions();
+    let x = x.normalize_or(DVec3::X);
+    let y = (y - x * y.dot(x)).normalize_or(x.any_orthonormal_vector());
+    let z = x.cross(y) * if x.cross(y).dot(z) < 0.0 { -1.0 } else { 1.0 };
+    let axis = [x, y, z];
+    crate::PLANES.map(|p| {
+        let g = Grid::new(vol, p);
+        let along = |a: usize, back: bool| if back { -axis[a] } else { axis[a] };
+        [along(g.axes.across, g.axes.flip_across), along(g.axes.down, g.axes.flip_down), along(g.axes.slice, g.step < 0)]
+    })
+}
+
+/// Voxel coordinates `v` brought into the volume.
+pub(crate) fn within(vol: &LoadedVolume, v: DVec3) -> DVec3 {
+    DVec3::from([0, 1, 2].map(|a| v[a].clamp(0.0, vol.dims[a] as f64 - 1.0)))
+}
+
+/// How far (voxels) a position may lie outside the volume by rounding alone.
+const ROUNDING: f64 = 1e-6;
+
+/// `to`, or where the way there from `from` (in the volume) leaves the volume.
+pub(crate) fn towards(vol: &LoadedVolume, from: DVec3, to: DVec3) -> DVec3 {
+    let from = within(vol, from);
+    let t = (0..3).fold(1.0f64, |t, a| {
+        let (by, end) = (to[a] - from[a], vol.dims[a] as f64 - 1.0);
+        if to[a] > end + ROUNDING {
+            t.min((end - from[a]) / by)
+        } else if to[a] < -ROUNDING {
+            t.min(-from[a] / by)
+        } else {
+            t
+        }
+    });
+    within(vol, from + (to - from) * t)
+}
+
+/// The point of the volume nearest to `to` (in voxels) on the plane through `from` (in the
+/// volume) across `normal` (RAS): `to` itself when it is in the volume.
+pub(crate) fn on_plane(vol: &LoadedVolume, from: DVec3, normal: DVec3, to: DVec3) -> DVec3 {
+    let from = within(vol, from);
+    // Millimetres off the plane for each step along i, j and k.
+    let m = vol.geometry.matrix();
+    let steps = DVec3::from([DVec3::X, DVec3::Y, DVec3::Z].map(|e| m.transform_vector3(e).dot(normal)));
+    let steps = DVec3::from(steps.to_array().map(|s| if s.abs() < 1e-9 * steps.abs().max_element() { 0.0 } else { s }));
+    let at = |l: f64| within(vol, to + steps * l);
+    let off = |l: f64| (at(l) - from).dot(steps);
+    if off(0.0).abs() < ROUNDING {
+        return at(0.0);
+    }
+    // The nearest point is `to` moved some way along `steps`, then brought into the volume; the
+    // farther it is moved the farther it lies towards the normal.
+    let (mut lo, mut hi) = (-1.0, 1.0);
+    for _ in 0..80 {
+        if off(lo) <= 0.0 && off(hi) >= 0.0 {
+            break;
+        }
+        (lo, hi) = (lo * 2.0, hi * 2.0);
+    }
+    for _ in 0..100 {
+        let mid = (lo + hi) * 0.5;
+        if off(mid) < 0.0 { lo = mid } else { hi = mid }
+    }
+    at(hi)
+}
+
+/// Move the cursor `n` slices on in the view of `plane` (towards the patient's superior, right
+/// or anterior): along the grid, or along an oblique plane's normal a pixel at a time.
+pub fn step_slices(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i64) {
+    let index = crate::PLANES.iter().position(|p| *p == plane).unwrap_or(0);
+    match state.frames {
+        Some(f) => {
+            let g = ObliqueGrid::new(vol, f[index], state.cursor);
+            let w = g.to_world.transform_point3(state.cursor) + f[index][2] * (g.px * n as f64);
+            state.cursor = within(vol, g.to_voxel.transform_point3(w));
+        }
+        None => {
+            let grid = Grid::new(vol, plane);
+            let (a, dim) = (grid.axes.slice, vol.dims[grid.axes.slice]);
+            state.cursor[a] = (nearest(state.cursor[a], dim) as i64 + n * grid.step).clamp(0, dim as i64 - 1) as f64;
+        }
     }
 }
 
@@ -317,14 +480,24 @@ impl Palette<'_> {
     fn row(&self, y: usize, values: &[f32], out: &mut [Color32]) {
         match &self.second {
             // The colour map alone: a loop the compiler can tighten.
-            None => out.iter_mut().zip(values).for_each(|(c, &v)| *c = self.lut[self.level.grey(v) as usize]),
+            None => out.iter_mut().zip(values).for_each(|(c, &v)| *c = self.first(v)),
             Some(_) => out.iter_mut().zip(values).enumerate().for_each(|(x, (c, &v))| *c = self.colour(y * values.len() + x, x, v)),
+        }
+    }
+
+    /// The image's own colour for `v`; black where it has nothing (a turned plane's pixels
+    /// outside the volume), whatever the window and colour map.
+    fn first(&self, v: f32) -> Color32 {
+        if v.is_nan() {
+            Color32::BLACK
+        } else {
+            self.lut[self.level.grey(v) as usize]
         }
     }
 
     /// The colour of pixel `p` (in column `x`) of value `v`.
     fn colour(&self, p: usize, x: usize, v: f32) -> Color32 {
-        let a = self.lut[self.level.grey(v) as usize];
+        let a = self.first(v);
         let Some(f) = &self.second else { return a };
         // Where the second image has nothing (outside a placed image) it is black, so that
         // fading to it fades the first image out everywhere.
@@ -686,6 +859,14 @@ pub struct SliceView {
     /// Where the labels changed, for the next `ui` call.
     label_dirty: Option<LabelsDirty>,
     shown: Option<Shown>,
+    /// The plane last drawn, while turned from the grid.
+    turned: Option<Frame>,
+    /// The cursor last drawn.
+    cursor: Option<DVec3>,
+    /// The zoom and pan before MPR, to go back to.
+    before_mpr: Option<(f32, Vec2)>,
+    /// The MPR line or handle being dragged.
+    grab: Option<Grab>,
 }
 
 impl SliceView {
@@ -707,7 +888,90 @@ impl SliceView {
             base: Vec::new(),
             label_dirty: None,
             shown: None,
+            turned: None,
+            cursor: None,
+            before_mpr: None,
+            grab: None,
         }
+    }
+
+    /// Show the whole image (zoom and pan back to the start). In MPR, 2D still goes back to its
+    /// own zoom and pan.
+    pub fn fit(&mut self) {
+        self.nav.reset();
+    }
+
+    /// Where the view draws its plane in `rect`.
+    fn map(&self, vol: &LoadedVolume, grid: &Grid, state: &ViewState, index: usize, rect: Rect) -> ViewMap {
+        let slice = nearest(state.cursor[grid.axes.slice], vol.dims[grid.axes.slice]);
+        let oblique = state.frames.map(|f| ObliqueGrid::new(vol, f[index], state.cursor));
+        let (size, content) = match &oblique {
+            Some(g) => (g.size, Vec2::new((g.size[0] as f64 * g.px) as f32, (g.size[1] as f64 * g.px) as f32)),
+            None => (grid.size, grid.content()),
+        };
+        let image = self.nav.image_rect_as(rect, content, grid.content());
+        ViewMap { plane: self.plane, axes: grid.axes, slice, step: grid.step, rect, image, size, oblique }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_now(&self, vol: &LoadedVolume, state: &ViewState, rect: Rect) -> ViewMap {
+        let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+        self.map(vol, &Grid::new(vol, self.plane), state, index, rect)
+    }
+
+    /// Keep the crosshair where it is on the screen when the plane has been turned (an oblique
+    /// image is centred on the volume), and the zoom and pan of before MPR to go back to.
+    fn follow_planes(&mut self, vol: &LoadedVolume, state: &ViewState, index: usize) {
+        match (state.mpr, self.before_mpr) {
+            (true, None) => self.before_mpr = Some((self.nav.zoom, self.nav.pan)),
+            (false, Some((zoom, pan))) => {
+                (self.nav.zoom, self.nav.pan) = (zoom, pan);
+                self.before_mpr = None;
+            }
+            _ => {}
+        }
+        let jumped = self.cursor.replace(state.cursor).is_some_and(|c| c != state.cursor);
+        let Some(now) = state.frames.map(|f| f[index]) else {
+            self.nav.shift = Vec2::ZERO;
+            self.turned = None;
+            return;
+        };
+        let was = self.turned.replace(now).unwrap_or_else(|| grid_frames(vol)[index]);
+        if was != now && jumped {
+            // To another place at another angle (a vessel's next section): nothing to keep in
+            // place, and what earlier turns left over does not add up.
+            self.nav.shift = Vec2::ZERO;
+        } else if was != now {
+            let middle = DVec3::from(vol.dims.map(|n| (n as f64 - 1.0) * 0.5));
+            let c = vol.geometry.world(state.cursor) - vol.geometry.world(middle);
+            let at = |f: &Frame| Vec2::new(c.dot(f[0]) as f32, c.dot(f[1]) as f32);
+            self.nav.shift += at(&was) - at(&now);
+        }
+    }
+
+    /// A press on an MPR line or handle, and its drag: whether it has the pointer (the view's
+    /// other controls and the tools do not get it then).
+    fn drag_planes(&mut self, ui: &egui::Ui, response: &egui::Response, vol: &LoadedVolume, map: &ViewMap, state: &mut ViewState, busy: bool) -> bool {
+        let (pressed, down, others, press, pos, modifiers) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.pointer.press_origin(), i.pointer.latest_pos(), i.modifiers));
+        if let (true, Some(p), false) = (pressed && response.contains_pointer() && !others, press, modifiers.any()) {
+            let scouts = mpr::scouts(map, vol, state);
+            self.grab = mpr::hit(&scouts, p, busy).map(|part| Grab::new(part, p, *map, &scouts, vol, state));
+        }
+        let Some(grab) = &mut self.grab else { return false };
+        // Another button joined: the drag is a window / level one after all.
+        if others {
+            grab.undo(state);
+            self.grab = None;
+            return false;
+        }
+        if let Some(p) = pos {
+            grab.drag(p, vol, state);
+        }
+        if down {
+            return true;
+        }
+        // Let go: a press that never moved is a click like any other.
+        self.grab.take().is_some_and(|g| g.moved)
     }
 
     /// The overlay version of the labels the view holds (`None`: none yet), which a dirty box
@@ -732,67 +996,59 @@ impl SliceView {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let grid = Grid::new(vol, self.plane);
-        let axes = grid.axes;
-        let n = vol.dims[axes.slice];
+        let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+        self.follow_planes(vol, state, index);
+        let lines = state.mpr && opts.crosshair;
+        let busy = !opts.left_drag_scrolls;
+        let grabbed = if lines {
+            let map = self.map(vol, &grid, state, index, rect);
+            self.drag_planes(ui, &response, vol, &map, state, busy)
+        } else {
+            self.grab = None;
+            false
+        };
         let (primary, secondary) = ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
-        let tool_drag = !opts.left_drag_scrolls && primary && !secondary && response.is_pointer_button_down_on();
+        let tool_drag = !grabbed && busy && primary && !secondary && response.is_pointer_button_down_on();
         let brush_wheel = if opts.brush_mm.is_some() && response.hovered() && ui.input(|i| i.modifiers.shift) { take_wheel(ui.ctx()) } else { 0.0 };
         self.nav.tool_secondary = opts.tool_secondary_drag;
-        let ev = self.nav.handle(ui, &response);
-        let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+        let ev = if grabbed { NavEvents { hover: response.hover_pos(), ..Default::default() } } else { self.nav.handle(ui, &response) };
 
-        // Slices (a tool's left drag does not scroll): along the grid, or along an oblique
-        // plane's normal a pixel at a time.
+        // Slices (a tool's left drag does not scroll).
         if ev.slices != 0 && !tool_drag {
-            match state.frames {
-                Some(f) => {
-                    let g = ObliqueGrid::new(vol, f[index], state.cursor);
-                    let w = g.to_world.transform_point3(state.cursor) + f[index][2] * (g.px * ev.slices as f64);
-                    let v = g.to_voxel.transform_point3(w);
-                    state.cursor = DVec3::from([0, 1, 2].map(|a| v[a].clamp(0.0, vol.dims[a] as f64 - 1.0)));
-                }
-                None => {
-                    let k = nearest(state.cursor[axes.slice], n) as i64 + ev.slices as i64 * grid.step;
-                    state.cursor[axes.slice] = k.clamp(0, n as i64 - 1) as f64;
-                }
-            }
+            step_slices(vol, state, self.plane, ev.slices as i64);
         }
         if let Some(d) = ev.window {
             state.window = drag_window(state.window, d);
         }
-        let slice = nearest(state.cursor[axes.slice], n);
-        let oblique = state.frames.map(|f| ObliqueGrid::new(vol, f[index], state.cursor));
-        let (size, content) = match &oblique {
-            Some(g) => (g.size, Vec2::new((g.size[0] as f64 * g.px) as f32, (g.size[1] as f64 * g.px) as f32)),
-            None => (grid.size, grid.content()),
-        };
-        let img = self.nav.image_rect(rect, content);
-        let map = ViewMap { plane: self.plane, axes, slice, step: grid.step, rect, image: img, size, oblique };
         // ⌥ + left drag turns the other two planes about this one's normal, around the cursor
         // (the crosshair lines follow the pointer).
         if let Some((a, b)) = ev.rotate {
-            let c = map.project(state.cursor).0;
+            let c = self.map(vol, &grid, state, index, rect).project(state.cursor).0;
             let turn = (b - c).angle() - (a - c).angle();
-            let mut f = state.frames.unwrap_or(crate::PLANES.map(standard_frame));
-            let axis = f[index][2];
-            for (j, frame) in f.iter_mut().enumerate().filter(|(j, _)| *j != index) {
-                let _ = j;
-                *frame = rotated(*frame, axis, turn as f64);
-            }
-            state.frames = Some(f);
+            state.frames = Some(mpr::turned(state.frames.unwrap_or_else(|| grid_frames(vol)), index, turn as f64));
         }
+        let map = self.map(vol, &grid, state, index, rect);
         // Pointer → voxel coordinates (over the image only).
         let at = |p: Pos2| map.on_image(p).then(|| map.voxel_at(p));
         let clicked_voxel = ev.clicked.and_then(at);
         if let (Some(c), true) = (clicked_voxel, opts.left_drag_scrolls) {
-            state.cursor = c;
+            state.cursor = map.oblique.map_or_else(|| within(vol, c), |g| on_plane(vol, state.cursor, g.frame[2], c));
         }
         let hover_voxel = ev.hover.and_then(at);
         let left_drag_voxel = if tool_drag { response.interact_pointer_pos().and_then(at) } else { None };
         let tool_drag = ev.tool_drag.map(|d| (d, at(d.press)));
 
         self.update_texture(ui.ctx(), vol, &grid, &map, state, overlay, opts.smooth);
-        self.paint(ui, &map, vol, &grid, state, opts, ev.hover);
+        let scouts = if lines { mpr::scouts(&map, vol, state) } else { Vec::new() };
+        let hot = match (&self.grab, ev.hover) {
+            (Some(g), _) => Some(g.part),
+            (None, Some(p)) if !primary && !secondary => mpr::hit(&scouts, p, busy),
+            _ => None,
+        };
+        self.paint(ui, &map, vol, &grid, state, opts, ev.hover.filter(|_| hot.is_none()));
+        if state.mpr {
+            mpr::paint(ui, &map, &scouts, state, busy, hot, self.grab.as_ref(), ui.ctx().pointer_latest_pos());
+        }
         // Above the slice position in the bottom left corner.
         let key = (volume_id(vol), vol.range.0.to_bits(), vol.range.1.to_bits());
         histogram::show(ui, response.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.nav.windowing());
@@ -1017,7 +1273,7 @@ impl SliceView {
             painter.circle_stroke(p, (r * map.points_per_mm(vol.geometry.spacing)).max(1.5), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
         let axes = grid.axes;
-        if opts.crosshair {
+        if opts.crosshair && !state.mpr {
             match (&map.oblique, &state.frames) {
                 // Where the other planes cut this one: lines through the cursor.
                 (Some(g), Some(frames)) => {
@@ -1053,8 +1309,20 @@ impl SliceView {
         let font = FontId::proportional(12.0);
         let text = Color32::from_gray(200);
         let pad = 6.0;
-        let title = if map.oblique.is_some() { format!("{} (oblique)", self.plane.label()) } else { self.plane.label().to_string() };
-        painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), plane_colour(self.plane));
+        let title = match (&map.oblique, state.mpr) {
+            (Some(g), true) => {
+                let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+                match mpr::obliquity(vol, &g.frame, index) {
+                    d if d >= 0.05 => format!("{} MPR · turned {d:.0}°", self.plane.label()),
+                    _ => format!("{} MPR", self.plane.label()),
+                }
+            }
+            (None, true) => format!("{} MPR", self.plane.label()),
+            (Some(_), false) => format!("{} (oblique)", self.plane.label()),
+            (None, false) => self.plane.label().to_string(),
+        };
+        let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
+        painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), colour);
         // Patient directions at the edges.
         let [left, right, top, bottom] = match &map.oblique {
             Some(g) => [direction_letter(-g.frame[0]), direction_letter(g.frame[0]), direction_letter(-g.frame[1]), direction_letter(g.frame[1])],
@@ -1095,6 +1363,7 @@ impl SliceView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oblique::{rotated, standard_frame};
     use mm_volume::geometry::Geometry;
 
     /// A world-space test object sampled on a grid with the given voxel axes (unit vectors
@@ -1436,7 +1705,7 @@ mod tests {
     }
 
     /// A slice's colours as the views made them before the image colours were kept and
-    /// coloured a row at a time (verbatim), from the same values and labels.
+    /// coloured a row at a time, from the same values and labels (but black outside the volume).
     #[allow(clippy::too_many_arguments)]
     fn colours_as_before(values: &[f32], fusion_values: &[f32], labels: &[u8], size: [usize; 2], window: (f64, f64), invert: bool, colour_map: ColourMap, fusion: Option<&Fusion>, overlay: Option<(&[Color32], f32)>) -> Vec<Color32> {
         let level = |(c, w): (f64, f64), invert: bool| {
@@ -1451,6 +1720,7 @@ mod tests {
             }
         };
         let (grey, lut) = (level(window, invert), colour_map.lut());
+        let first = |x: f32| if x.is_nan() { Color32::BLACK } else { lut[grey(x) as usize] };
         let [w, h] = size;
         let base: Vec<Color32> = match fusion {
             Some(f) => {
@@ -1461,7 +1731,7 @@ mod tests {
                     .zip(fusion_values)
                     .enumerate()
                     .map(|(p, (&x, &y))| {
-                        let a = lut[grey(x) as usize];
+                        let a = first(x);
                         let b = if y.is_nan() { Color32::BLACK } else { flut[fgrey(y) as usize] };
                         match f.compare {
                             Compare::Blend => a.lerp_to_gamma(b, f.opacity.clamp(0.0, 1.0)),
@@ -1483,7 +1753,7 @@ mod tests {
                     })
                     .collect()
             }
-            None => values.iter().map(|&x| lut[grey(x) as usize]).collect(),
+            None => values.iter().map(|&x| first(x)).collect(),
         };
         match overlay {
             Some((colours, opacity)) => {

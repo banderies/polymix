@@ -206,6 +206,7 @@ impl Viewer {
                 state.window = vol.auto_window;
             }
             layers::display_controls(ui, "volume.viewer", state, vol);
+            layers::oblique_controls(ui, state);
             ui.menu_button("Compare with ▾", |ui| {
                 if choices.is_empty() {
                     ui.weak("No other image overlaps this one");

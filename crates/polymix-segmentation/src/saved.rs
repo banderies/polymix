@@ -204,6 +204,7 @@ impl ScanRef<'_> {
                 "tool": m.tool.key(),
                 "plane": m.plane.label(),
                 "slice": m.slice,
+                "frame": m.frame.map(|f| f.map(|v| v.to_array())),
                 "points": m.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "centerline": {
@@ -227,6 +228,7 @@ impl ScanRef<'_> {
         for m in &self.measure.items {
             (m.tool.key(), m.plane.label(), m.slice).hash(h);
             hash_points(&m.points, h);
+            hash_points(m.frame.as_ref().map_or(&[], |f| f.as_slice()), h);
         }
         hash_points(&self.vessels.ends, h);
     }
@@ -646,7 +648,12 @@ impl SegmentationWorkspace {
             let slice = m["slice"].as_u64().unwrap_or(0) as usize;
             let axis = mm_volume::slice::plane_axes(&r.volume.geometry, plane).slice;
             if points.len() == tool.points() && slice < r.volume.dims[axis] {
-                measure.items.push(polymix_imaging::measure::measure(&r.volume, tool, plane, slice, points));
+                // (On an oblique plane: its right, down and normal.)
+                let frame: Vec<DVec3> = m["frame"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
+                measure.items.push(match <[DVec3; 3]>::try_from(frame) {
+                    Ok(f) => polymix_imaging::measure::measure_oblique(&r.volume, tool, plane, f, points),
+                    Err(_) => polymix_imaging::measure::measure(&r.volume, tool, plane, slice, points),
+                });
             }
         }
         let mut vessels = read_vessels(&about["centerline"]);
@@ -772,6 +779,14 @@ mod tests {
         ws.state.as_mut().unwrap().cursor = DVec3::new(10.0, 20.0, 30.0);
         ws.state.as_mut().unwrap().window = (150.0, 333.0);
         ws.masking.area = EditableArea::InsideVisible;
+        // Measured on a slice, and on a plane turned from it.
+        let vol = ws.volume.clone().unwrap();
+        let (c, frame) = (DVec3::splat(20.0), polymix_imaging::mpr::turned(polymix_imaging::grid_frames(&vol), 1, 0.4)[0]);
+        let edge = vol.geometry.matrix().inverse().transform_point3(vol.geometry.world(c) + frame[1] * 4.0);
+        ws.measure.items = vec![
+            polymix_imaging::measure::measure(&vol, MeasureTool::Ruler, Plane::Axial, 20, vec![c, c + DVec3::X]),
+            polymix_imaging::measure::measure_oblique(&vol, MeasureTool::Region, Plane::Axial, frame, vec![c, edge]),
+        ];
         // Each change is another state.
         let version = ws.work_version().unwrap();
         ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
@@ -797,6 +812,7 @@ mod tests {
         let s = back.state.as_ref().unwrap();
         assert_eq!((s.cursor, s.window), (DVec3::new(10.0, 20.0, 30.0), (150.0, 333.0)));
         assert_eq!(back.masking.area, EditableArea::InsideVisible);
+        assert_eq!(back.measure.items, ws.measure.items);
         let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
         // Saved again, it is the same but for the moment (nothing is lost by a second round).

@@ -136,6 +136,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "colour_map": ws.state.as_ref().map(|s| s.colour_map.key()),
             "layout": ws.layout.key(),
             "oblique_planes": ws.state.as_ref().and_then(|s| s.frames).map(|f| f.iter().map(|fr| json!({"right": vec3(fr[0].to_array(), 3), "down": vec3(fr[1].to_array(), 3), "normal": vec3(fr[2].to_array(), 3)})).collect::<Vec<_>>()),
+            "mpr": ws.state.as_ref().map(|s| s.mpr || s.frames.is_some()),
             "slab": ws.state.as_ref().map(|s| json!({"mode": s.slab.mode.key(), "mm": s.slab.mm})),
         },
         "overlay": ws.state.as_ref().and_then(|s| s.fusion.as_ref()).map(|f| json!({
@@ -161,7 +162,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "segments_or_centerline_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version) || ws.vessels.result.as_ref().map(|x| x.label) != Some(r.label),
             "next": "segmentation_compare",
         })),
-        "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.slice, "result": m.text()})).collect::<Vec<_>>(),
+        "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.frame.is_none().then_some(m.slice), "turned_plane": m.frame.is_some(), "result": m.text()})).collect::<Vec<_>>(),
         "overlay_choices": ws.overlay_choices.iter().map(|(_, l)| polymix_workspace::guard::scrub_paths(l)).collect::<Vec<_>>(),
         "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Volume workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
         "running": ws.running.as_ref().map(|r| r.what.clone()),
@@ -543,7 +544,8 @@ pub fn actions() -> Vec<Action> {
                 "slab": arg::choice(&polymix_imaging::SlabMode::ALL.map(|m| m.key()), "Thick slabs in the slice views: max (MIP), min (MinIP), mean, or off"),
                 "slab_mm": arg::number("Slab thickness, mm"),
                 "layout": arg::choice(&polymix_imaging::Layout::ALL.map(|l| l.key()), "four_up (axial and 3D above, sagittal and coronal below), conventional (3D above the three planes), row (the three planes side by side)"),
-                "straighten": arg::boolean("Planes back along the voxel grid (after oblique planes)"),
+                "mpr": arg::boolean("true: MPR (the planes move and turn as one set, by lines and handles in the views); false: back to the stock 2D views (planes along the voxel grid, thin slices)"),
+                "straighten": arg::boolean("Planes back along the voxel grid (after oblique planes), still in MPR"),
                 "turn": {"type": "object", "description": "Turn the planes: {\"view\": axial | sagittal | coronal, \"degrees\": n} turns the other two about that view's normal (as ⌥ + drag does)"},
             }),
         ),
@@ -789,7 +791,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             let v = voxel(&vol, a.point("at")?, a.opt_bool("in_voxels") == Some(true))?;
             ws.effect = Some(Effect::Engrave);
             let (axes, _) = crate::sketch::slicing(&vol, plane);
-            ws.engrave(&vol, axes, v);
+            ws.engrave(&vol, axes, None, v);
             match &ws.message {
                 Some((m, true)) => Err(m.clone()),
                 Some((m, false)) => Ok(m.clone()),
@@ -1371,9 +1373,6 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
     if let Some(o) = a.opt_f64("opacity") {
         ws.opacity = o.clamp(0.0, 1.0) as f32;
     }
-    if let Some(c) = a.opt_bool("crosshair") {
-        ws.crosshair = c;
-    }
     if let Some(s) = a.opt_bool("smooth_slices") {
         ws.smooth = s;
     }
@@ -1387,19 +1386,24 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
         let (_, c, w) = polymix_imaging::layers::CT_PRESETS.into_iter().find(|x| x.0 == p).ok_or("unknown window preset")?;
         state.window = (c, w);
     }
+    // As the switch, the keys and the lines do it: a stroke or shape in progress ends.
+    if let Some(on) = a.opt_bool("mpr") {
+        ws.set_mpr(on);
+    }
+    if a.opt_bool("straighten") == Some(true) {
+        ws.straighten();
+    }
+    let state = ws.state.as_mut().ok_or("No volume")?;
     if let Some(m) = a.opt_str("slab") {
         state.slab.mode = polymix_imaging::SlabMode::ALL.into_iter().find(|x| x.key() == m).ok_or("slab is off, max, min or mean")?;
     }
     if let Some(mm) = a.opt_f64("slab_mm") {
         state.slab.mm = mm.clamp(0.1, 500.0);
     }
-    if a.opt_bool("straighten") == Some(true) {
-        state.frames = None;
-    }
     if let Some(t) = a.0.get("turn").filter(|t| t.is_object()) {
         let i = ["axial", "sagittal", "coronal"].iter().position(|n| Some(*n) == t.get("view").and_then(Value::as_str)).ok_or("turn.view is axial, sagittal or coronal")?;
         let deg = t.get("degrees").and_then(Value::as_f64).ok_or("turn.degrees is a number")?;
-        let mut f = state.frames.unwrap_or(polymix_imaging::PLANES.map(polymix_imaging::oblique::standard_frame));
+        let mut f = state.frames.unwrap_or_else(|| polymix_imaging::grid_frames(vol));
         let axis = f[i][2];
         for (j, frame) in f.iter_mut().enumerate() {
             if j != i {
@@ -1407,7 +1411,14 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
             }
         }
         state.frames = Some(f);
+        ws.set_mpr(true);
+        ws.planes_moved();
     }
+    // (After MPR, which shows its lines and puts the setting back.)
+    if let Some(c) = a.opt_bool("crosshair") {
+        ws.crosshair = c;
+    }
+    let state = ws.state.as_ref().ok_or("No volume")?;
     if let Some(l) = a.opt_str("layout") {
         ws.layout = polymix_imaging::Layout::ALL.into_iter().find(|x| x.key() == l).ok_or("layout is four_up, conventional or row")?;
         ws.maximized = None;
@@ -2080,6 +2091,41 @@ mod tests {
         assert!(run(&mut ws, &ctx, "measure", json!({"tool": "angle", "points": [[1, 1, 1]], "in_voxels": true})).is_err());
         run(&mut ws, &ctx, "measure", json!({"clear": true})).unwrap();
         assert!(ws.measure.items.is_empty());
+    }
+
+    #[test]
+    fn mpr_on_and_back_to_2d() {
+        let (mut ws, ctx) = loaded_ws();
+        let press = |ws: &mut SegmentationWorkspace, key| {
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let _ = ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| ws.keys(ui.ctx()));
+        };
+        ws.crosshair = false;
+        press(&mut ws, egui::Key::M);
+        assert!(ws.in_mpr() && ws.crosshair, "its lines are shown");
+        assert_eq!(state(&mut ws)["display"]["mpr"], true);
+        run(&mut ws, &ctx, "display", json!({"turn": {"view": "axial", "degrees": 30}, "slab": "max"})).unwrap();
+        // The slice keys follow the turned plane.
+        ws.hover = Some((Plane::Coronal, DVec3::splat(3.0)));
+        let (before, normal) = (ws.state.as_ref().unwrap().cursor, ws.state.as_ref().unwrap().frames.unwrap()[2][2]);
+        press(&mut ws, egui::Key::ArrowUp);
+        let by = ws.state.as_ref().unwrap().cursor - before;
+        assert!((by - normal).length() < 1e-9, "{by} along {normal}");
+        press(&mut ws, egui::Key::R);
+        let s = ws.state.as_ref().unwrap();
+        assert!(s.mpr && s.frames.is_none() && s.slab.mode == polymix_imaging::SlabMode::Max, "straight, still MPR");
+        run(&mut ws, &ctx, "display", json!({"turn": {"view": "axial", "degrees": 30}})).unwrap();
+        press(&mut ws, egui::Key::M);
+        let s = ws.state.as_ref().unwrap();
+        assert!(!s.mpr && s.frames.is_none() && s.slab.mode == polymix_imaging::SlabMode::Off, "stock");
+        run(&mut ws, &ctx, "display", json!({"mpr": true})).unwrap();
+        assert!(ws.in_mpr());
+        run(&mut ws, &ctx, "display", json!({"mpr": false})).unwrap();
+        assert!(!ws.in_mpr() && !ws.crosshair, "the crosshair as it was too");
+        run(&mut ws, &ctx, "display", json!({"mpr": true, "crosshair": false})).unwrap();
+        assert!(ws.in_mpr() && !ws.crosshair, "as asked for");
+        run(&mut ws, &ctx, "display", json!({"mpr": false, "crosshair": true})).unwrap();
+        assert!(!ws.in_mpr() && ws.crosshair);
     }
 
     #[test]

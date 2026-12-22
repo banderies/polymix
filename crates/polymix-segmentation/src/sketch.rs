@@ -12,9 +12,12 @@ use mm_segment::shapes::{circle, polygon_prism, trace_level};
 use mm_segment::Mask;
 use mm_volume::load::LoadedVolume;
 use mm_volume::slice::{plane_axes, Plane, PlaneAxes};
+use crate::planar;
+use polymix_imaging::oblique::ObliqueGrid;
 use polymix_imaging::{SliceResponse, ViewMap};
 
-/// A shape being drawn in one view, in voxel coordinates across and down its slice.
+/// A shape being drawn in one view, in positions across and down its slice or oblique plane
+/// ([`ViewMap::flat`]: voxels, or an oblique plane's pixels).
 #[derive(Clone, Debug)]
 pub(crate) struct Sketch {
     pub map: ViewMap,
@@ -29,9 +32,28 @@ impl Sketch {
         Self { map, points: Vec::new(), start: None, dragging: false }
     }
 
-    /// Still on the view and slice it was started in.
+    /// Still on the view and slice (or oblique plane) it was started in.
     fn on(&self, map: &ViewMap) -> bool {
-        self.map.plane == map.plane && self.map.slice == map.slice
+        self.map.same_plane(map)
+    }
+
+    /// Keep it on its plane as the planes turn: its points as positions on the plane as it is
+    /// shown now. False once its plane is another one (turned under it).
+    pub fn follow(&mut self, maps: &[ViewMap]) -> bool {
+        let Some(now) = maps.iter().find(|m| m.plane == self.map.plane) else { return true };
+        if self.map.same_positions(now) {
+            // (Another slice of the same stack: it waits on its own.)
+            let along = |m: &ViewMap| m.oblique.map(|g| g.frame);
+            return along(&self.map).zip(along(now)).is_none_or(|(a, b)| a.iter().zip(&b).all(|(a, b)| a.distance(*b) < 1e-9));
+        }
+        if !self.on(now) {
+            return false;
+        }
+        let to = |p: (f64, f64)| now.flat(self.map.unflat(p));
+        self.points = self.points.iter().map(|&p| to(p)).collect();
+        self.start = self.start.map(to);
+        self.map = *now;
+        true
     }
 }
 
@@ -39,6 +61,7 @@ impl Sketch {
 #[derive(Clone, Debug)]
 pub(crate) struct Traced {
     pub map: ViewMap,
+    /// (An oblique plane's: the pixel.)
     pub seed: [usize; 3],
     pub darker: bool,
     pub voxels: Vec<usize>,
@@ -97,7 +120,10 @@ pub(crate) fn outline(voxels: &[usize], dims: [usize; 3], axes: PlaneAxes) -> Ve
 pub(crate) struct LocalRegion {
     pub plane: Plane,
     pub slice: usize,
-    /// Its outline (box, circle) or ends (line), across and down the slice in voxels.
+    /// Drawn on this oblique plane rather than a slice.
+    pub on: Option<ObliqueGrid>,
+    /// Its outline (box, circle) or ends (line), across and down the slice in voxels (the
+    /// oblique plane, in its pixels).
     pub outline: Vec<(f64, f64)>,
     pub line: bool,
     pub values: Vec<f32>,
@@ -133,9 +159,30 @@ pub(crate) fn region_values(vol: &LoadedVolume, axes: PlaneAxes, slice: usize, o
     values
 }
 
-/// Across and down coordinates of a voxel position in a view.
-fn on_slice(map: &ViewMap, v: glam::DVec3) -> (f64, f64) {
-    (v[map.axes.across], v[map.axes.down])
+/// As [`region_values`], for a shape on an oblique plane: of the voxels the plane passes
+/// through inside the polygon, or along the line (sampled every half pixel).
+fn oblique_values(vol: &LoadedVolume, g: &ObliqueGrid, outline: &[(f64, f64)], line: bool) -> Vec<f32> {
+    let mut values: Vec<f32> = if line {
+        let (Some(&a), Some(&b)) = (outline.first(), outline.last()) else { return Vec::new() };
+        let n = ((b.0 - a.0).hypot(b.1 - a.1) * 2.0).ceil().max(1.0) as usize;
+        let mut voxels: Vec<usize> = (0..=n)
+            .filter_map(|k| {
+                let t = k as f64 / n as f64;
+                let v = g.to_voxel.transform_point3(g.world(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)).round();
+                (0..3).all(|a| v[a] >= 0.0 && v[a] < vol.dims[a] as f64).then(|| vol.index(v.x as usize, v.y as usize, v.z as usize))
+            })
+            .collect();
+        voxels.sort_unstable();
+        voxels.dedup();
+        voxels.into_iter().map(|i| vol.values[i]).collect()
+    } else if outline.len() >= 3 {
+        planar::fill(vol.dims, g, outline).data.iter().zip(&vol.values).filter(|(m, _)| **m != 0).map(|(_, &v)| v).collect()
+    } else {
+        Vec::new()
+    };
+    values.retain(|v| v.is_finite());
+    values.sort_by(f32::total_cmp);
+    values
 }
 
 const LINE: Color32 = Color32::from_rgb(255, 230, 120);
@@ -155,15 +202,13 @@ pub(crate) fn slicing(vol: &LoadedVolume, plane: Plane) -> (PlaneAxes, i64) {
 impl SegmentationWorkspace {
     /// The slice views' input for Draw, Level tracing and Scissors.
     pub(crate) fn sketch_input(&mut self, vol: &LoadedVolume, effect: Effect, responses: &[(Plane, SliceResponse)]) {
-        // Shapes are drawn on slices of the voxel grid (not on oblique planes).
-        let grid = |r: &&(Plane, SliceResponse)| r.1.map.oblique.is_none();
-        let drag = responses.iter().filter(grid).find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v)));
-        let click = responses.iter().filter(grid).find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v)));
-        let double = responses.iter().filter(grid).find(|(_, r)| r.double_clicked).map(|(_, r)| r.map);
+        let drag = responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v)));
+        let click = responses.iter().find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v)));
+        let double = responses.iter().find(|(_, r)| r.double_clicked).map(|(_, r)| r.map);
         match effect {
             Effect::Draw => {
                 if let Some((map, v)) = drag.or(click) {
-                    let p = on_slice(&map, v);
+                    let p = map.flat(v);
                     let sketch = match &mut self.sketch {
                         Some(s) if s.on(&map) => s,
                         _ => self.sketch.insert(Sketch::new(map)),
@@ -180,13 +225,31 @@ impl SegmentationWorkspace {
             }
             Effect::LevelTracing => {
                 let darker = self.settings.as_ref().is_some_and(|s| s.trace_darker);
-                let hover = responses.iter().filter(grid).find_map(|(_, r)| r.hover_voxel.map(|v| (r.map, v)));
+                let hover = responses.iter().find_map(|(_, r)| r.hover_voxel.map(|v| (r.map, v)));
                 match hover {
                     Some((map, v)) => {
-                        let seed = [0, 1, 2].map(|a| v[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize);
-                        if self.traced.as_ref().is_none_or(|t| t.seed != seed || t.darker != darker || t.map.plane != map.plane) {
-                            let voxels = trace_level(vol, [map.axes.across, map.axes.down, map.axes.slice], seed, darker);
-                            let outline = outline(&voxels, vol.dims, map.axes);
+                        let seed = match &map.oblique {
+                            Some(_) => {
+                                let (x, y) = map.flat(v);
+                                [x.max(0.0) as usize, y.max(0.0) as usize, 0]
+                            }
+                            None => [0, 1, 2].map(|a| v[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize),
+                        };
+                        if self.traced.as_ref().is_none_or(|t| t.seed != seed || t.darker != darker || !t.map.same_plane(&map) || !t.map.same_positions(&map)) {
+                            let (voxels, outline) = match &map.oblique {
+                                Some(g) => {
+                                    let (voxels, pixels) = planar::trace(vol, g, map.flat(v), darker);
+                                    // (Pixel n of the image covers n to n + 1, a voxel ± half.)
+                                    let image = PlaneAxes { across: 0, down: 1, slice: 2, flip_across: false, flip_down: false };
+                                    let lines = outline(&pixels, [g.size[0], g.size[1], 1], image);
+                                    (voxels, lines.into_iter().map(|l| l.map(|(a, d)| (a + 0.5, d + 0.5))).collect())
+                                }
+                                None => {
+                                    let voxels = trace_level(vol, [map.axes.across, map.axes.down, map.axes.slice], seed, darker);
+                                    let lines = outline(&voxels, vol.dims, map.axes);
+                                    (voxels, lines)
+                                }
+                            };
                             self.traced = Some(Traced { map, seed, darker, voxels, outline });
                         } else if let Some(t) = &mut self.traced {
                             t.map = map;
@@ -208,7 +271,7 @@ impl SegmentationWorkspace {
                 let Some(shape) = self.settings.as_ref().map(|s| s.local_shape) else { return };
                 match drag {
                     Some((map, v)) => {
-                        let p = on_slice(&map, v);
+                        let p = map.flat(v);
                         let sketch = match &mut self.sketch {
                             Some(s) if s.on(&map) && s.dragging => s,
                             _ => {
@@ -222,8 +285,7 @@ impl SegmentationWorkspace {
                         sketch.points = match shape {
                             LocalShape::Box => vec![a, (p.0, a.1), p, (a.0, p.1)],
                             LocalShape::Circle => {
-                                let s = vol.geometry.spacing;
-                                let (sa, sd) = (s[map.axes.across], s[map.axes.down]);
+                                let (sa, sd) = map.flat_mm(vol.geometry.spacing);
                                 circle(a, ((p.0 - a.0) * sa).hypot((p.1 - a.1) * sd) / sa, sa / sd, 72)
                             }
                             LocalShape::Line => vec![a, p],
@@ -232,7 +294,7 @@ impl SegmentationWorkspace {
                     None => {
                         if self.sketch.as_ref().is_some_and(|s| s.dragging) {
                             let s = self.sketch.take().expect("checked");
-                            self.set_local(vol, s.map.plane, s.map.axes, s.map.slice, s.points, shape == LocalShape::Line);
+                            self.set_local_on(vol, &s.map, s.points, shape == LocalShape::Line);
                         }
                     }
                 }
@@ -242,7 +304,7 @@ impl SegmentationWorkspace {
                 let shape = st.scissors_shape;
                 match drag {
                     Some((map, v)) => {
-                        let p = on_slice(&map, v);
+                        let p = map.flat(v);
                         let sketch = match &mut self.sketch {
                             Some(s) if s.on(&map) && s.dragging => s,
                             _ => {
@@ -262,8 +324,7 @@ impl SegmentationWorkspace {
                             ScissorsShape::Circle => {
                                 // Round in millimetres: the radius across, scaled down by the
                                 // pixels' aspect.
-                                let s = vol.geometry.spacing;
-                                let (sa, sd) = (s[map.axes.across], s[map.axes.down]);
+                                let (sa, sd) = map.flat_mm(vol.geometry.spacing);
                                 let r_mm = ((p.0 - a.0) * sa).hypot((p.1 - a.1) * sd);
                                 sketch.points = circle(a, r_mm / sa, sa / sd, 72);
                             }
@@ -273,7 +334,10 @@ impl SegmentationWorkspace {
                     None => {
                         if self.sketch.as_ref().is_some_and(|s| s.dragging) {
                             let s = self.sketch.take().expect("checked");
-                            self.cut(vol, s.map.axes, s.map.slice, s.map.step, &s.points);
+                            match &s.map.oblique {
+                                Some(g) => self.cut_oblique(vol, g, &s.points),
+                                None => self.cut(vol, s.map.axes, s.map.slice, s.map.step, &s.points),
+                            }
                         }
                     }
                 }
@@ -283,9 +347,9 @@ impl SegmentationWorkspace {
     }
 
     /// Engrave: the settings' text centred on `at` (voxel coordinates) in the slice of `axes`,
-    /// reading left to right on the screen, through the depth around the slice; cut from the
-    /// selected segment or raised from it.
-    pub(crate) fn engrave(&mut self, vol: &LoadedVolume, axes: PlaneAxes, at: glam::DVec3) {
+    /// or on the oblique plane `on`, reading left to right on the screen, through the depth
+    /// around it; cut from the selected segment or raised from it.
+    pub(crate) fn engrave(&mut self, vol: &LoadedVolume, axes: PlaneAxes, on: Option<&ObliqueGrid>, at: glam::DVec3) {
         let Some(st) = self.settings.as_ref() else { return };
         let shape = match mm_edit::text_stencil(&st.engrave_text) {
             Ok(s) => s,
@@ -307,8 +371,18 @@ impl SegmentationWorkspace {
         let mut mask = Mask::new(vol.dims);
         // Loops filled by the even-odd rule (holes in letters such as A, B, 8).
         for lp in &shape.loops {
-            let poly: Vec<(f64, f64)> = lp.iter().map(|p| (ca + sa * p.x * mm / sp[axes.across], cd - sd * p.y * mm / sp[axes.down])).collect();
-            let m = polygon_prism(vol.dims, order, &poly, from, to);
+            let m = match on {
+                Some(g) => {
+                    let (u, v, _) = g.pixel(g.to_world.transform_point3(at));
+                    let poly: Vec<(f64, f64)> = lp.iter().map(|p| (u + p.x * mm / g.px, v - p.y * mm / g.px)).collect();
+                    let half = (st.engrave_depth_mm as f64 * 0.5).max(planar::reach(planar::steps_along(g)));
+                    planar::prism(vol.dims, g, Some(&poly), -half, half)
+                }
+                None => {
+                    let poly: Vec<(f64, f64)> = lp.iter().map(|p| (ca + sa * p.x * mm / sp[axes.across], cd - sd * p.y * mm / sp[axes.down])).collect();
+                    polygon_prism(vol.dims, order, &poly, from, to)
+                }
+            };
             for (a, b) in mask.data.iter_mut().zip(&m.data) {
                 *a ^= *b;
             }
@@ -321,6 +395,21 @@ impl SegmentationWorkspace {
     /// Threshold's local histogram from a shape on a slice: the range is set from its values.
     pub(crate) fn set_local(&mut self, vol: &LoadedVolume, plane: Plane, axes: PlaneAxes, slice: usize, outline: Vec<(f64, f64)>, line: bool) {
         let values = region_values(vol, axes, slice, &outline, line);
+        self.take_local(plane, slice, None, outline, line, values);
+    }
+
+    /// As [`Self::set_local`], for a shape drawn in the view `map`.
+    fn set_local_on(&mut self, vol: &LoadedVolume, map: &ViewMap, outline: Vec<(f64, f64)>, line: bool) {
+        match map.oblique {
+            Some(g) => {
+                let values = oblique_values(vol, &g, &outline, line);
+                self.take_local(map.plane, map.slice, Some(g), outline, line, values);
+            }
+            None => self.set_local(vol, map.plane, map.axes, map.slice, outline, line),
+        }
+    }
+
+    fn take_local(&mut self, plane: Plane, slice: usize, on: Option<ObliqueGrid>, outline: Vec<(f64, f64)>, line: bool, values: Vec<f32>) {
         if values.is_empty() {
             self.local = None;
             return;
@@ -331,13 +420,19 @@ impl SegmentationWorkspace {
             }
         }
         let hist = Histogram::of_values(&values, 64);
-        self.local = Some(LocalRegion { plane, slice, outline, line, values, hist });
+        self.local = Some(LocalRegion { plane, slice, on, outline, line, values, hist });
     }
 
     /// Fill the drawn outline into the segment, in its slice.
     pub(crate) fn finish_draw(&mut self, vol: &LoadedVolume) {
         let Some(s) = self.sketch.take() else { return };
-        self.fill_outline(vol, s.map.axes, s.map.slice, &s.points);
+        match &s.map.oblique {
+            Some(g) if s.points.len() >= 3 => {
+                let mask = planar::fill(vol.dims, g, &s.points);
+                self.edit_now(vol, mask, Mode::Add, "Draw", true);
+            }
+            _ => self.fill_outline(vol, s.map.axes, s.map.slice, &s.points),
+        }
     }
 
     /// Fill `polygon` (across and down on slice `slice` of the plane cut along `axes`) into
@@ -383,6 +478,35 @@ impl SegmentationWorkspace {
         } else {
             inside
         };
+        self.apply_cut(vol, mask, op);
+    }
+
+    /// As [`Self::cut`], for a shape on an oblique plane: through the distances from it along
+    /// its normal that the range takes.
+    fn cut_oblique(&mut self, vol: &LoadedVolume, g: &ObliqueGrid, polygon: &[(f64, f64)]) {
+        let Some(st) = self.settings.as_ref() else { return };
+        if polygon.len() < 3 {
+            return;
+        }
+        let (op, range, half) = (st.scissors_op, st.scissors_range, st.scissors_mm as f64 * 0.5);
+        // (The plane's own voxels are always in it.)
+        let r = planar::reach(planar::steps_along(g));
+        let (from, to) = match range {
+            ScissorsRange::Unlimited => (f64::NEG_INFINITY, f64::INFINITY),
+            ScissorsRange::Positive => (-r, f64::INFINITY),
+            ScissorsRange::Negative => (f64::NEG_INFINITY, r),
+            ScissorsRange::Symmetric => (-half.max(r), half.max(r)),
+        };
+        let mut mask = planar::prism(vol.dims, g, Some(polygon), from, to);
+        if matches!(op, ScissorsOp::FillOutside | ScissorsOp::EraseOutside) {
+            let mut slab = planar::prism(vol.dims, g, None, from, to);
+            slab.subtract(&mask);
+            mask = slab;
+        }
+        self.apply_cut(vol, mask, op);
+    }
+
+    fn apply_cut(&mut self, vol: &LoadedVolume, mask: Mask, op: ScissorsOp) {
         let (mode, fill) = match op {
             ScissorsOp::FillInside | ScissorsOp::FillOutside => (Mode::Add, true),
             ScissorsOp::EraseInside | ScissorsOp::EraseOutside => (Mode::Remove, false),
@@ -442,7 +566,7 @@ impl SegmentationWorkspace {
         }
         // The local histogram's region, on its slice.
         if let (Some(l), Some(Effect::Threshold)) = (&self.local, self.effect) {
-            for m in maps.iter().filter(|m| m.oblique.is_none() && m.plane == l.plane && m.slice == l.slice) {
+            for m in maps.iter().filter(|m| m.plane == l.plane && l.on.zip(m.oblique).map_or(l.on.is_none() && m.oblique.is_none() && m.slice == l.slice, |(a, b)| a.same_plane(&b))) {
                 let pts: Vec<Pos2> = l.outline.iter().map(|&(a, d)| m.screen(a, d)).collect();
                 let stroke = Stroke::new(1.5, LINE.gamma_multiply(0.8));
                 let painter = ui.painter_at(m.rect);

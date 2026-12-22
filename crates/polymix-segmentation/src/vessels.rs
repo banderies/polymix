@@ -229,6 +229,7 @@ impl SegmentationWorkspace {
         st.cursor = vol.geometry.matrix().inverse().transform_point3(ras);
         if self.vessels.align {
             st.frames = Some(polymix_imaging::oblique::along_vessel(tangent).0);
+            st.mpr = true;
         }
     }
 

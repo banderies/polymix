@@ -428,9 +428,8 @@ impl Layout {
     }
 }
 
-/// The display controls the image tabs share: window presets, colour map and slab.
-pub fn display_controls(ui: &mut egui::Ui, id: &str, state: &mut crate::ViewState, vol: &LoadedVolume) {
-    ui.menu_button("Window ▾", |ui| {
+/// The windows to choose from: automatic, the file's, the full range and the CT presets.
+pub fn window_menu(ui: &mut egui::Ui, state: &mut crate::ViewState, vol: &LoadedVolume) {
         if ui.button("Auto").on_hover_text("1st–99th percentile of the volume").clicked() {
             state.window = vol.auto_window;
             ui.close();
@@ -453,7 +452,11 @@ pub fn display_controls(ui: &mut egui::Ui, id: &str, state: &mut crate::ViewStat
                 ui.close();
             }
         }
-    });
+}
+
+/// The display controls the image tabs share: window presets, colour map and slab.
+pub fn display_controls(ui: &mut egui::Ui, id: &str, state: &mut crate::ViewState, vol: &LoadedVolume) {
+    ui.menu_button("Window ▾", |ui| window_menu(ui, state, vol));
     egui::ComboBox::from_id_salt((id, "colour_map")).selected_text(state.colour_map.label()).width(70.0).show_ui(ui, |ui| {
         for m in ColourMap::ALL {
             ui.selectable_value(&mut state.colour_map, m, m.label());
@@ -469,6 +472,10 @@ pub fn display_controls(ui: &mut egui::Ui, id: &str, state: &mut crate::ViewStat
     if state.slab.mode != SlabMode::Off {
         ui.add(egui::DragValue::new(&mut state.slab.mm).range(0.5..=200.0).speed(0.2).suffix(" mm"));
     }
+}
+
+/// Oblique planes without MPR's lines: how to turn them, or the button that puts them back.
+pub fn oblique_controls(ui: &mut egui::Ui, state: &mut crate::ViewState) {
     if state.frames.is_some() {
         if ui.button("Straighten").on_hover_text("Back to planes along the voxel grid").clicked() {
             state.frames = None;

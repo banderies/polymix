@@ -265,6 +265,9 @@ Lives in the Segmentation tab, which shows the volume selected in Volume. Views 
 - [x] **M14.5 Viewer in the Volume tab**: *Viewer* shows the selected image in three planes
       under the browser, with the same controls and *Compare with* (derived images first:
       before and after N4, denoising, registration).
+- [x] **M14.7 MPR as in Visage 7** (Segmentation): scout lines with handles to move, turn and
+      thicken the three planes, coloured view frames, a bar of viewer controls under each view,
+      and *2D* to go back to the stock views; the slice tools and measurements on turned planes.
 - [x] **M14.6 Image slices in the Mesh 3D view**: the Segmentation tab's image as three
       planes among the meshes (through its crosshair, LPS like meshes made from segments, or
       RAS), depth-tested, see-through, outlined in Slicer's colours (View → Image slices).

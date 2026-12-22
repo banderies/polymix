@@ -326,6 +326,16 @@ pub(crate) fn pose_of_params(p: &[f64; 12], c: DVec3) -> DMat4 {
     mm_image::affine_from_params(&x, c)
 }
 
+/// A plane's frame as `m` places it: turned as `m` turns, without its scale or shear (an affine
+/// registration's), so that planes stay at right angles.
+fn carried(f: polymix_imaging::oblique::Frame, m: &DMat4) -> polymix_imaging::oblique::Frame {
+    let x = m.transform_vector3(DVec3::X).normalize_or(DVec3::X);
+    let y = m.transform_vector3(DVec3::Y);
+    let y = (y - x * y.dot(x)).normalize_or(x.any_orthonormal_vector());
+    let z = x.cross(y);
+    f.map(|v| (x * v.x + y * v.y + z * v.z).normalize())
+}
+
 impl SegmentationWorkspace {
     /// The scan in the views' world → the Mesh tab's: scan 1's when two scans are open and
     /// scan 2's meshes are placed on it ([`Scans::meshes_on_first`]); its own otherwise.
@@ -518,6 +528,8 @@ impl SegmentationWorkspace {
             (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),
             _ => None,
         };
+        // MPR stays on, its planes through the same anatomy.
+        let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
         self.drop_ours();
         let pending = self.pending.take();
         self.exchange(&mut other);
@@ -546,6 +558,16 @@ impl SegmentationWorkspace {
             let ijk = v.geometry.matrix().inverse().transform_point3(p);
             if (0..3).all(|a| ijk[a] >= -0.5 && ijk[a] <= v.dims[a] as f64 - 0.5) {
                 s.cursor = DVec3::from_array([0, 1, 2].map(|a| ijk[a].clamp(0.0, v.dims[a] as f64 - 1.0)));
+            }
+        }
+        if let (Some(s), Some((mpr, slab, frames))) = (&mut self.state, planes) {
+            if s.mpr && !mpr {
+                // (Left in MPR when it was last in the views.)
+                s.to_2d();
+            }
+            (s.mpr, s.frames) = (mpr, frames);
+            if mpr {
+                s.slab = slab;
             }
         }
         let n = if self.scans.editing_second { 2 } else { 1 };
@@ -1467,6 +1489,19 @@ pub(crate) mod tests {
         assert_eq!(ws.seg.as_ref().unwrap().dims, [72, 72, 60]);
         let there = ws.volume.as_ref().unwrap().geometry.world(ws.state.as_ref().unwrap().cursor);
         assert!((there - cursor_world).length() < 0.5, "crosshair {there} vs {cursor_world}");
+        // MPR's planes go with it, and 2D ends it.
+        ws.set_mpr(true);
+        let turned = polymix_imaging::mpr::turned(polymix_imaging::grid_frames(ws.volume.as_ref().unwrap()), 0, 0.3);
+        ws.state.as_mut().unwrap().frames = Some(turned);
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
+        let s = ws.state.as_ref().unwrap();
+        assert!(s.mpr && s.frames.unwrap().iter().flatten().zip(turned.iter().flatten()).all(|(a, b)| a.abs_diff_eq(*b, 1e-9)), "(placed where their scanners put them)");
+        ws.set_mpr(false);
+        // (Scan 2 was left in MPR, as a slab.)
+        ws.scans.other.as_mut().unwrap().state.as_mut().unwrap().slab.mode = polymix_imaging::SlabMode::Max;
+        act(&mut ws, &ctx, "two_scans", json!({"switch_to": 2})).unwrap();
+        let s = ws.state.as_ref().unwrap();
+        assert!(!s.mpr && s.frames.is_none() && s.slab.mode == polymix_imaging::SlabMode::Off);
         segment_vessels(&mut ws);
         act(&mut ws, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
         assert_eq!(ws.source.as_ref().unwrap().label, "mri");
@@ -1691,6 +1726,22 @@ pub(crate) mod tests {
         // Nor is scan 2 replaced under a registration.
         ws.running = Some(Running { what: "Registering".into(), job: Job::spawn("Registering", ctx.clone(), |_| anyhow::bail!("done")), bypass: false });
         assert!(ws.open_second(&v, "other", None, &ctx).is_err());
+    }
+
+    #[test]
+    fn planes_carried_by_an_affine_stay_at_right_angles() {
+        let m = DMat4::from_cols_array_2d(&[[1.2, 0.1, 0.0, 0.0], [0.3, 0.9, -0.2, 0.0], [0.0, 0.25, 1.1, 0.0], [5.0, -3.0, 2.0, 1.0]]);
+        let frames = polymix_imaging::PLANES.map(polymix_imaging::oblique::standard_frame);
+        let out = frames.map(|f| carried(f, &m));
+        for (f, g) in frames.iter().flatten().zip(out.iter().flatten()) {
+            assert!((g.length() - 1.0).abs() < 1e-12 && f.dot(*g) > 0.9);
+        }
+        for a in 0..9 {
+            for b in 0..9 {
+                let (f, g) = (|n: usize| frames[n / 3][n % 3], |n: usize| out[n / 3][n % 3]);
+                assert!((f(a).dot(f(b)) - g(a).dot(g(b))).abs() < 1e-12, "angles kept");
+            }
+        }
     }
 
     #[test]

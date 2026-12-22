@@ -102,6 +102,12 @@ impl ObliqueGrid {
         Self { frame, origin, px, size: [n, n], to_world, to_voxel }
     }
 
+    /// Whether `o` is the same plane with the same pixels, but for rounding (the cursor moving
+    /// within the plane leaves it where it is).
+    pub fn same_plane(&self, o: &ObliqueGrid) -> bool {
+        self.size == o.size && self.px == o.px && self.origin.distance(o.origin) < self.px * 1e-3 && self.frame.iter().zip(&o.frame).all(|(a, b)| a.distance(*b) < 1e-9)
+    }
+
     /// RAS position of pixel coordinates (continuous: the pixel's centre is at + 0.5).
     pub fn world(&self, u: f64, v: f64) -> DVec3 {
         self.origin + self.frame[0] * (u * self.px) + self.frame[1] * (v * self.px)
@@ -114,7 +120,8 @@ impl ObliqueGrid {
     }
 
     /// The image's values, row by row: trilinear (`smooth`) or nearest, over a slab of
-    /// `half_mm` on each side combined as `mode`; 0 outside the volume.
+    /// `half_mm` on each side combined as `mode`. A slab takes its samples inside the volume; NaN
+    /// where there are none.
     pub fn sample(&self, vol: &LoadedVolume, values: &[f32], smooth: bool, half_mm: f64, mode: SlabMode) -> Vec<f32> {
         let [w, h] = self.size;
         let steps = self.slab_steps(half_mm, mode);
@@ -126,21 +133,25 @@ impl ObliqueGrid {
                     let v = self.to_voxel.transform_point3(base + self.frame[2] * (s as f64 * self.px));
                     if smooth { trilinear(vol.dims, values, v) } else { nearest(vol.dims, values, v) }
                 };
-                let mut acc = at(0);
-                for s in (-steps..=steps).filter(|&s| s != 0) {
-                    let x = at(s);
-                    acc = match mode {
-                        SlabMode::Max => acc.max(x),
-                        SlabMode::Min => acc.min(x),
-                        _ => acc + x,
-                    };
-                }
-                if mode == SlabMode::Mean && steps > 0 {
-                    acc /= (2 * steps + 1) as f32;
-                }
-                acc
+                combine((-steps..=steps).map(at), mode)
             })
             .collect()
+    }
+
+    /// The (interpolated) values at the pixels whose centres (in pixel coordinates) `within`
+    /// takes, those inside the volume, in no particular shape.
+    pub(crate) fn sample_masked(&self, vol: &LoadedVolume, within: impl Fn(f64, f64) -> bool) -> Vec<f32> {
+        let [w, h] = self.size;
+        let inside = |v: DVec3| (0..3).all(|a| v[a] >= -0.5 && v[a] <= vol.dims[a] as f64 - 0.5);
+        let pixels = (0..w * h).map(|p| ((p % w) as f64 + 0.5, (p / w) as f64 + 0.5)).filter(|&(u, v)| within(u, v));
+        pixels.map(|(u, v)| self.to_voxel.transform_point3(self.world(u, v))).filter(|&v| inside(v)).map(|v| trilinear(vol.dims, &vol.values, v)).filter(|x| x.is_finite()).collect()
+    }
+
+    /// The image's (interpolated) values, NaN outside the volume, as [`Self::sample`] lays them
+    /// out.
+    pub fn sample_or_nan(&self, vol: &LoadedVolume) -> Vec<f32> {
+        let [w, h] = self.size;
+        (0..w * h).into_par_iter().map(|p| placed_value(vol, self.to_voxel.transform_point3(self.world((p % w) as f64 + 0.5, (p / w) as f64 + 0.5)), true)).collect()
     }
 
     /// A placed second image's values at the pixels, as [`Self::sample`] gives the first
@@ -234,17 +245,19 @@ pub(crate) fn combine(samples: impl Iterator<Item = f32>, mode: SlabMode) -> f32
     }
 }
 
+/// The nearest voxel's value; NaN outside the volume.
 fn nearest(dims: [usize; 3], values: &[f32], v: DVec3) -> f32 {
     let i = [0, 1, 2].map(|a| v[a].round());
     if (0..3).any(|a| i[a] < 0.0 || i[a] >= dims[a] as f64) {
-        return 0.0;
+        return f32::NAN;
     }
     values[(i[2] as usize * dims[1] + i[1] as usize) * dims[0] + i[0] as usize]
 }
 
+/// The value between the voxels; NaN outside the volume.
 fn trilinear(dims: [usize; 3], values: &[f32], v: DVec3) -> f32 {
     if (0..3).any(|a| v[a] < -0.5 || v[a] > dims[a] as f64 - 0.5) {
-        return 0.0;
+        return f32::NAN;
     }
     let c = [0, 1, 2].map(|a| v[a].clamp(0.0, (dims[a] - 1) as f64));
     let i0 = c.map(|x| x.floor() as usize);
@@ -333,8 +346,15 @@ mod tests {
         // Right on the screen is the patient's left (−x): values fall to the right.
         let row = w.floor() as usize * g.size[0];
         assert!(img[row + u.floor() as usize + 2] < img[row + u.floor() as usize]);
-        // Outside the volume: 0.
-        assert_eq!(img[0], 0.0);
+        // Outside the volume: nothing.
+        assert!(img[0].is_nan());
+        // A slab reaching past the first slice combines the slices there are.
+        let below = LoadedVolume::from_values("t", [10; 3], vec![-1000.0; 1000], v.geometry.clone());
+        let g = ObliqueGrid::new(&below, standard_frame(Plane::Axial), DVec3::new(4.0, 4.0, 0.0));
+        for mode in [SlabMode::Max, SlabMode::Min, SlabMode::Mean] {
+            let img = g.sample(&below, &below.values, true, 3.0, mode);
+            assert_eq!(img[(w.floor() as usize) * g.size[0] + u.floor() as usize], -1000.0, "{mode:?}");
+        }
     }
 
     #[test]

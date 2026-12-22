@@ -104,8 +104,17 @@ mesh comes back as a segment from Mesh (right-click an object → *Send to Segme
 The image tabs share their display: window presets (CT and automatic), colour maps, thick
 slabs (MIP, MinIP, mean), layouts (four-up, 3D over the planes, planes in a row), *Overlay*
 (another image over this one), rulers, angles and regions (area and statistics), and oblique
-planes (**⌥ + drag** in a view turns the other two; *Straighten* puts them back). In the Mesh
-tab, View → *Image slices* shows the Segmentation tab's image as three planes among the
+planes (**⌥ + drag** in a view turns the other two; *Straighten* puts them back).
+
+*MPR* in the Segmentation tab (the toolbar, the bar under each view, or **M**) works as in
+Visage: each view has a coloured frame and shows the other two planes as lines in their colours.
+Drag where the lines cross to move both planes, a line to move its plane, a **dot** to turn them,
+or a **triangle** to open a slab (MIP, MinIP or average). Every segmentation tool works on the
+turned planes; while one has the left button only the dots and triangles are handles. **2D** (or
+M again) puts the stock views back, with the zoom and pan from before; ⟲ (or **R**) only
+straightens the planes. The bar under each view also sets the window, slab thickness and zoom.
+
+In the Mesh tab, View → *Image slices* shows the Segmentation tab's image as three planes among the
 meshes, to check a surface against the image.
 
 Every image view uses the same mouse: **left drag** scrolls through slices, **right drag**

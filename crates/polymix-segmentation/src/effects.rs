@@ -850,6 +850,8 @@ impl Settings {
         match e {
             Effect::Paint | Effect::Erase | Effect::FloodFill | Effect::Draw | Effect::LevelTracing | Effect::Scissors | Effect::DrawTube | Effect::SurfaceCut | Effect::GuidedVessel | Effect::Engrave | Effect::ThresholdGrow | Effect::SelectPart => true,
             Effect::Islands => self.islands.by_click(),
+            // (Its local histogram's shapes are dragged in the views.)
+            Effect::Threshold => self.local_histogram,
             _ => false,
         }
     }
@@ -940,9 +942,39 @@ impl Histogram {
 
 // ---------------------------------------------------------------------- brush
 
-/// The voxels of a brush dab of radius `r` mm centred on `c` (voxel coordinates): a ball, or
-/// with `disc_axis` a disc in the slice across that voxel axis.
-pub fn dab(dims: [usize; 3], spacing: [f64; 3], c: DVec3, r: f64, disc_axis: Option<usize>, out: &mut Vec<usize>) {
+/// A brush's shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tip {
+    Ball,
+    /// A disc in the slice across this voxel axis.
+    Slice(usize),
+    /// A disc on an oblique plane: the voxels the plane passes through. How far (mm) a step
+    /// along each voxel axis goes towards its normal.
+    Plane(DVec3),
+}
+
+/// A disc in the slice across a voxel axis, or a ball.
+impl From<Option<usize>> for Tip {
+    fn from(disc_axis: Option<usize>) -> Self {
+        disc_axis.map_or(Tip::Ball, Tip::Slice)
+    }
+}
+
+/// The voxels of a brush dab of radius `r` mm centred on `c` (voxel coordinates).
+pub fn dab(dims: [usize; 3], spacing: [f64; 3], c: DVec3, r: f64, tip: impl Into<Tip>, out: &mut Vec<usize>) {
+    let tip = tip.into();
+    let disc_axis = if let Tip::Slice(a) = tip { Some(a) } else { None };
+    let r2 = r * r;
+    // Within the brush, given the distance² (mm) from its middle: a disc's is measured along
+    // the plane, whose voxels' centres lie up to `reach` off it.
+    let reach = if let Tip::Plane(steps) = tip { crate::planar::reach(steps) } else { 0.0 };
+    let within = |d2: f64, i: usize, j: usize, k: usize| match tip {
+        Tip::Plane(steps) => {
+            let off = (DVec3::new(i as f64, j as f64, k as f64) - c).dot(steps);
+            off >= -reach && off < reach && d2 - off * off <= r2
+        }
+        _ => d2 <= r2,
+    };
     let mut lo = [0usize; 3];
     let mut hi = [0usize; 3];
     for a in 0..3 {
@@ -950,25 +982,25 @@ pub fn dab(dims: [usize; 3], spacing: [f64; 3], c: DVec3, r: f64, disc_axis: Opt
             let k = c[a].round().clamp(0.0, dims[a] as f64 - 1.0) as usize;
             (lo[a], hi[a]) = (k, k);
         } else {
-            let e = (r / spacing[a]).ceil();
+            let e = ((r + reach) / spacing[a]).ceil();
             lo[a] = (c[a] - e).round().max(0.0) as usize;
             hi[a] = ((c[a] + e).round() as usize).min(dims[a] - 1);
         }
     }
-    let r2 = r * r;
     let start = out.len();
     for k in lo[2]..=hi[2] {
         for j in lo[1]..=hi[1] {
             for i in lo[0]..=hi[0] {
                 let d = |a: usize, x: usize| if disc_axis == Some(a) { 0.0 } else { (x as f64 - c[a]) * spacing[a] };
-                if d(0, i).powi(2) + d(1, j).powi(2) + d(2, k).powi(2) <= r2 {
+                if within(d(0, i).powi(2) + d(1, j).powi(2) + d(2, k).powi(2), i, j, k) {
                     out.push((k * dims[1] + j) * dims[0] + i);
                 }
             }
         }
     }
-    // A brush smaller than a voxel still marks the voxel under it.
-    if out.len() == start {
+    // A brush smaller than a voxel still marks the voxel under it (none outside the volume).
+    // (A point picked in 3D on the volume's face lies there up to rounding.)
+    if out.len() == start && (0..3).all(|a| c[a] >= -0.5 - 1e-6 && c[a] <= dims[a] as f64 - 0.5 + 1e-6) {
         let v = [0, 1, 2].map(|a| c[a].round().clamp(0.0, dims[a] as f64 - 1.0) as usize);
         out.push((v[2] * dims[1] + v[1]) * dims[0] + v[0]);
     }
@@ -979,11 +1011,12 @@ pub fn dab(dims: [usize; 3], spacing: [f64; 3], c: DVec3, r: f64, disc_axis: Opt
 /// nothing changed since). Where dabs overlap, voxels are listed again (in no order):
 /// painting a voxel twice changes nothing, and sorting a large ball's voxels took longer
 /// than painting them.
-pub fn stroke(dims: [usize; 3], spacing: [f64; 3], a: DVec3, b: DVec3, r: f64, disc_axis: Option<usize>, a_painted: bool) -> Vec<usize> {
+pub fn stroke(dims: [usize; 3], spacing: [f64; 3], a: DVec3, b: DVec3, r: f64, tip: impl Into<Tip>, a_painted: bool) -> Vec<usize> {
+    let tip = tip.into();
     let mut out = Vec::new();
     if a == b {
         if !a_painted {
-            dab(dims, spacing, a, r, disc_axis, &mut out);
+            dab(dims, spacing, a, r, tip, &mut out);
         }
         return out;
     }
@@ -991,7 +1024,7 @@ pub fn stroke(dims: [usize; 3], spacing: [f64; 3], a: DVec3, b: DVec3, r: f64, d
     let step = (r * 0.5).max(spacing.iter().cloned().fold(f64::INFINITY, f64::min) * 0.5);
     let n = (mm / step).ceil().max(1.0) as usize;
     for s in (a_painted as usize)..=n {
-        dab(dims, spacing, a.lerp(b, s as f64 / n as f64), r, disc_axis, &mut out);
+        dab(dims, spacing, a.lerp(b, s as f64 / n as f64), r, tip, &mut out);
     }
     out
 }
@@ -1381,6 +1414,51 @@ mod tests {
         listed.sort_by_key(|e| Effect::ALL.iter().position(|x| x == e));
         assert_eq!(listed, Effect::ALL);
         assert!(Effect::ALL.iter().all(|e| !e.summary().is_empty() && e.summary().ends_with('.')));
+    }
+
+    #[test]
+    fn a_disc_on_a_plane_is_round_on_it_whatever_the_slices_thickness() {
+        let (dims, spacing) = ([40, 40, 12], [0.5, 0.5, 5.0]);
+        let mm = |v: DVec3| v * DVec3::from(spacing);
+        for normal in [DVec3::Z, DVec3::new(0.0, 0.5, 1.0), DVec3::new(0.7, -0.2, 0.4), DVec3::X] {
+            let normal = normal.normalize();
+            let steps = normal * DVec3::from(spacing);
+            let reach = crate::planar::reach(steps);
+            let c = DVec3::new(20.3, 18.8, 6.2);
+            for r in [0.4, 2.0, 4.0] {
+                let mut got = Vec::new();
+                dab(dims, spacing, c, r, Tip::Plane(steps), &mut got);
+                let want: Vec<usize> = (0..40 * 40 * 12)
+                    .filter(|n| {
+                        let d = mm(DVec3::new((n % 40) as f64, (n / 40 % 40) as f64, (n / 1600) as f64) - c);
+                        let off = d.dot(normal);
+                        off >= -reach && off < reach && (d - normal * off).length() <= r
+                    })
+                    .collect();
+                if !want.is_empty() {
+                    assert_eq!(got, want, "normal {normal}, radius {r}");
+                }
+                assert!(!got.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_brush_outside_the_volume_paints_nothing() {
+        let (dims, spacing) = ([10, 10, 10], [1.0; 3]);
+        for tip in [Tip::Ball, Tip::Slice(2), Tip::Plane(DVec3::new(0.6, 0.0, 0.8))] {
+            let paint = |c: DVec3, r: f64| {
+                let mut out = Vec::new();
+                dab(dims, spacing, c, r, tip, &mut out);
+                out
+            };
+            for r in [0.0, 1.0] {
+                assert!(paint(DVec3::new(-4.0, 5.0, 5.0), r).is_empty() && paint(DVec3::new(5.0, 14.0, 5.0), r).is_empty(), "{tip:?}");
+                for x in [-0.4, -0.500000000001, 9.500000000001] {
+                    assert!(!paint(DVec3::new(x, 5.0, 5.0), r).is_empty(), "its edge voxels reach half a voxel out: {x}");
+                }
+            }
+        }
     }
 
     #[test]
