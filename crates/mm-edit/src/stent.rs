@@ -38,6 +38,7 @@
 use crate::bridge::{aligned_loops, commit, quad_band, strip_with, AlignedLoops};
 use crate::cut::{local_plane_cut_with, CutFill, KeepSide, LocalCutResult, PlaneCutParams, Side};
 use crate::loft::{blend_join, EndContinuity};
+use crate::stent_struts::{StentTexture, StrutField};
 use crate::util::smoothstep;
 use crate::{EditError, EditResult};
 use mm_core::hash::{FastMap, FastSet};
@@ -98,6 +99,29 @@ pub struct StentParams {
     pub remesh: bool,
     /// Edge length for the remesh (default: the region's mean before reshaping).
     pub edge_length: Option<f64>,
+    /// Bare stent: how it opens the vessel (join its tube to the lumen, or deform the wall).
+    pub wall: StentWall,
+    /// [`StentWall::Deform`]: how far the stent's push carries into the wall beside what it
+    /// touches, mm. The wall is a thin elastic shell on the tissue around it, and its
+    /// deflection dies away over about this length (a cylindrical shell's bending length,
+    /// about √(radius × wall thickness)). 0: only the wall the stent touches moves.
+    pub spread: f64,
+    /// Struts on the lumen ([`StentTexture`]); `None`: a smooth lumen.
+    pub texture: Option<StentTexture>,
+}
+
+/// How a bare stent opens the vessel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StentWall {
+    /// The lumen is joined with the stent's tube (a mesh union): wall the stent opens takes the
+    /// tube's surface; the wall around it is left as it was.
+    #[default]
+    Join,
+    /// The wall is deformed: wall the stent touches is pushed onto it, and the wall next to it
+    /// follows as an elastic shell on the tissue around it (see [`StentParams::spread`]). The
+    /// wall keeps its vertices (until the stretched part is remeshed).
+    Deform,
 }
 
 impl Default for StentParams {
@@ -112,6 +136,9 @@ impl Default for StentParams {
             covered: false,
             remesh: true,
             edge_length: None,
+            wall: StentWall::Join,
+            spread: 1.5,
+            texture: None,
         }
     }
 }
@@ -121,6 +148,12 @@ fn check(params: &StentParams) -> EditResult<()> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(params.diameter) || !positive(params.length) || !unit(params.straightness) || !unit(params.stiffness) || !params.end_blend.iter().all(|&b| b >= 0.0 && b.is_finite()) || params.edge_length.is_some_and(|h| !positive(h)) {
         return Err(EditError::InvalidParameter("the stent needs a positive diameter and length, straightness and stiffness in 0..1 and end blends of 0 or more".into()));
+    }
+    if !(params.spread.is_finite() && params.spread >= 0.0) {
+        return Err(EditError::InvalidParameter("the wall's spread must be 0 or more".into()));
+    }
+    if let Some(problem) = params.texture.and_then(|t| t.problem()) {
+        return Err(EditError::InvalidParameter(problem.into()));
     }
     Ok(())
 }
@@ -194,6 +227,37 @@ impl StentPlacement {
                 Some(&[x0, t0, u0, _]) => reflect_frame(x0, t0, u0, x, t),
             };
             out.push([x, t, u, t.cross(u)]);
+        }
+        out
+    }
+
+    /// The struts of `tex` drawn on the stent's nominal surface (for previews), as line pieces
+    /// at most about half a millimetre long.
+    pub fn strut_lines(&self, tex: &StentTexture) -> Vec<[DVec3; 2]> {
+        let segments = crate::stent_struts::strut_segments(tex, self.length, self.radius);
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let count = ((self.length / 0.25).ceil() as usize).max(2);
+        let frames = self.frames(count);
+        let at = |s: f64, phi: f64| {
+            let x = (s / self.length).clamp(0.0, 1.0) * count as f64;
+            let j = (x.floor() as usize).min(count - 1);
+            let f = x - j as f64;
+            let (a, b) = (frames[j], frames[j + 1]);
+            let t = a[1].lerp(b[1], f).normalize_or(a[1]);
+            let u = a[2].lerp(b[2], f);
+            let u = (u - t * u.dot(t)).normalize_or(a[2]);
+            a[0].lerp(b[0], f) + (u * phi.cos() + t.cross(u) * phi.sin()) * self.radius
+        };
+        let mut out = Vec::new();
+        for sg in segments {
+            let n = ((sg.b[0] - sg.a[0]).hypot(self.radius * (sg.b[1] - sg.a[1])) / 0.5).ceil().max(1.0) as usize;
+            let point = |i: usize| {
+                let f = i as f64 / n as f64;
+                at(sg.a[0] + (sg.b[0] - sg.a[0]) * f, sg.a[1] + (sg.b[1] - sg.a[1]) * f)
+            };
+            out.extend((0..n).map(|i| [point(i), point(i + 1)]));
         }
         out
     }
@@ -729,6 +793,31 @@ pub struct StentReport {
     pub landing: [f64; 2],
     /// The remesh of the stretched wall was undone: it made the wall run into itself.
     pub remesh_undone: bool,
+    /// [`StentWall::Deform`]: the wall was deformed (not joined to the stent's tube).
+    pub deformed: bool,
+    /// [`StentWall::Deform`]: why the wall could not be deformed, and was joined to the stent's
+    /// tube instead.
+    pub deform_fallback: Option<String>,
+    /// [`StentWall::Deform`]: some wall could not be pushed onto the stent without folding it
+    /// (e.g. a shelf where the vessel turns at the stent's end): there the stent's tube was
+    /// joined to the lumen.
+    pub joined_where_folded: bool,
+    /// The struts, when the stent has a texture.
+    pub struts: Option<StrutReport>,
+}
+
+/// What the struts did to the lumen ([`StentParams::texture`]).
+#[derive(Clone, Debug, Default)]
+pub struct StrutReport {
+    /// The share (0..1) of the struts' length lying on the wall. The rest floats in a lumen wider
+    /// than the stent (malapposed), which a surface of the lumen cannot show: it is left out.
+    pub apposed: f64,
+    /// The struts' total length on the deployed stent, mm.
+    pub length: f64,
+    /// Vertices raised into struts (or fabric over them).
+    pub raised: usize,
+    /// Triangles the refinement along the struts added.
+    pub added_triangles: usize,
 }
 
 fn tangents(pts: &[DVec3]) -> Vec<DVec3> {
@@ -790,32 +879,60 @@ pub fn apply_stent_with(mesh: &mut Mesh, pl: &StentPlacement, params: &StentPara
     };
     let all = Progress { f: progress.map(|_| &report_up as &dyn Fn(f32) -> bool), from: 0.0, to: 1.0 };
     all.check(0.0)?;
+    let Some(tex) = params.texture else {
+        return shape_wall(mesh, pl, params, owner, all).map(|x| x.0);
+    };
+    let (mut report, profile) = shape_wall(mesh, pl, params, owner, all.part(0.0, 0.7))?;
+    all.check(0.7)?;
+    let profile = match profile {
+        Some(p) => p,
+        None => Profile::measure(mesh, pl, params.stiffness, params.edge_length.unwrap_or_else(|| edge_near_stent(mesh, pl)), [0.0; 2]),
+    };
+    let (struts, textured) = texture_struts(mesh, pl, params, &profile, &tex, all.part(0.72, 1.0))?;
+    report.triangles.extend(textured);
+    report.triangles.retain(|&t| mesh.is_triangle(t));
+    report.triangles.sort_unstable();
+    report.triangles.dedup();
+    report.struts = Some(struts);
+    Ok(report)
+}
+
+/// The vessel reshaped around the stent (without struts), and the stent's lumen measured on
+/// the straightened vessel, where it was.
+fn shape_wall(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, owner: Option<&[bool]>, all: Progress) -> EditResult<(StentReport, Option<Profile>)> {
     if params.stiffness <= 0.0 && !params.covered {
-        return reshape(mesh, pl, params, owner, true, None, all);
+        return Ok((reshape(mesh, pl, params, owner, true, None, all)?, None));
     }
     if params.covered {
         // The tube's rings from the native lumen, measured on the straightened vessel.
         let mut carried = mesh.clone();
         reshape(&mut carried, pl, &StentParams { covered: false, remesh: false, ..*params }, owner, false, None, all.part(0.0, 0.2))?;
         let h = params.edge_length.unwrap_or_else(|| carried.average_edge_length());
-        let frames = pl.frames(((pl.length / h).round() as usize).max(3));
-        let rings = stent_rings(&carried, &frames, pl.radius, params.stiffness, h);
+        let profile = Profile::measure(&carried, pl, params.stiffness, h, [0.0; 2]);
         drop(carried);
         all.check(0.25)?;
-        let s = (0..frames.len()).map(|j| pl.length * j as f64 / (frames.len() - 1) as f64).collect();
-        let profile = Profile { s, frames, rings };
         let mut report = reshape(mesh, pl, params, owner, true, Some(&profile), all.part(0.25, 1.0))?;
         // The lumen along a covered stent is its tube (the 10th percentile around each ring).
         report.narrowest[1] = profile.rings.iter().filter_map(|ring| percentile(&mut ring.radii.clone(), 0.1)).fold(f64::INFINITY, f64::min);
-        return Ok(report);
+        return Ok((report, Some(profile)));
+    }
+    let mut fallback = None;
+    if params.wall == StentWall::Deform {
+        match deform(mesh, pl, params, owner, all) {
+            Ok(done) => return Ok(done),
+            Err(e) if is_cancelled(&e) => return Err(e),
+            Err(e) => fallback = Some(e.to_string()),
+        }
     }
     // Straightened only, then opened by the stent's tube.
     let mut carried = mesh.clone();
     let mut report = reshape(&mut carried, pl, params, owner, false, None, all.part(0.0, 0.25))?;
-    match open_with_tube(&mut carried, pl, params, all.part(0.25, 1.0)) {
+    report.deform_fallback = fallback;
+    let profile = params.texture.is_some().then(|| Profile::measure(&carried, pl, params.stiffness, params.edge_length.unwrap_or_else(|| edge_near_stent(&carried, pl)), [0.0; 2]));
+    match open_with_tube(&mut carried, pl, params, None, all.part(0.25, 1.0)) {
         Ok(None) => {
             *mesh = carried;
-            Ok(report)
+            Ok((report, profile))
         }
         Ok(Some(opened)) => {
             // The input's triangles near the tube (by place: ids changed where the
@@ -831,15 +948,17 @@ pub fn apply_stent_with(mesh: &mut Mesh, pl: &StentPlacement, params: &StentPara
             report.narrowest[1] = opened.narrowest[1].max(report.narrowest[0]);
             report.max_shift = report.max_shift.max(opened.widened);
             report.triangles = opened.triangles;
-            Ok(report)
+            Ok((report, profile))
         }
         // A cancelled union is not a failed one: nothing is pushed out instead.
         Err(e) if is_cancelled(&e) || !all.at(0.5) => Err(cancelled()),
         Err(e) => {
             drop(carried);
+            let fallback = report.deform_fallback.take();
             let mut report = reshape(mesh, pl, params, owner, true, None, all.part(0.25, 1.0))?;
             report.pushed = Some(e.to_string());
-            Ok(report)
+            report.deform_fallback = fallback;
+            Ok((report, profile))
         }
     }
 }
@@ -980,12 +1099,98 @@ fn stent_rings(mesh: &Mesh, frames: &[[DVec3; 4]], r: f64, st: f64, h: f64) -> V
 /// The stent's lumen as a function of where along the stent and which way across: [`Ring`]s
 /// measured at frames, read in any frame (a covered stent's tube has its own).
 struct Profile {
+    /// Along the stent (`0..length`): where each ring is, its frame and its radii.
     s: Vec<f64>,
     frames: Vec<[DVec3; 4]>,
     rings: Vec<Ring>,
+    /// The axis the wall lies about, with its frames: the stent's, and past each end the path
+    /// the vessel returns along (as far as asked).
+    path_s: Vec<f64>,
+    path: Vec<[DVec3; 4]>,
 }
 
 impl Profile {
+    /// The stent's lumen measured on `mesh` (the vessel straightened with the stent): rings
+    /// about every `h` along the stent, with *stiffness* `st`; and the axis followed `past`
+    /// each end (start, end) along the vessel's return.
+    fn measure(mesh: &Mesh, pl: &StentPlacement, st: f64, h: f64, past: [f64; 2]) -> Self {
+        let frames = pl.frames(((pl.length / h).round() as usize).max(3));
+        let rings = stent_rings(mesh, &frames, pl.radius, st, h);
+        let n = frames.len();
+        let s: Vec<f64> = (0..n).map(|j| pl.length * j as f64 / (n - 1) as f64).collect();
+        // Past each end: as far as asked and the placement reaches, about every `h`, the
+        // frames carried on from the stent's end frame.
+        let (first, last) = (pl.s[0], pl.s[pl.s.len() - 1]);
+        let reach = [past[0].min(-first).max(0.0), past[1].min(last - pl.length).max(0.0)];
+        let beyond = |e: usize| {
+            let count = (reach[e] / h).ceil() as usize;
+            let mut out: Vec<(f64, [DVec3; 4])> = Vec::with_capacity(count);
+            let [mut x0, mut t0, mut u0, _] = frames[if e == 0 { 0 } else { n - 1 }];
+            for i in 1..=count {
+                let d = reach[e] * i as f64 / count as f64;
+                let at = if e == 0 { -d } else { pl.length + d };
+                let (x, t) = (pl.point(at), pl.tangent(at));
+                let u = reflect_frame(x0, t0, u0, x, t);
+                out.push((at, [x, t, u, t.cross(u)]));
+                (x0, t0, u0) = (x, t, u);
+            }
+            out
+        };
+        let (before, after) = (beyond(0), beyond(1));
+        let path_s = before.iter().rev().map(|x| x.0).chain(s.iter().copied()).chain(after.iter().map(|x| x.0)).collect();
+        let path = before.iter().rev().map(|x| x.1).chain(frames.iter().copied()).chain(after.iter().map(|x| x.1)).collect();
+        Profile { s, frames, rings, path_s, path }
+    }
+
+    /// The frame at `s` along the axis (point, tangent and two directions across); past the
+    /// path's ends its end frame carried on along its tangent.
+    fn frame_at(&self, s: f64) -> [DVec3; 4] {
+        let n = self.path_s.len();
+        let (s0, s1) = (self.path_s[0], self.path_s[n - 1]);
+        if s <= s0 || s >= s1 {
+            let [x, t, u, v] = if s <= s0 { self.path[0] } else { self.path[n - 1] };
+            return [x + t * (s - if s <= s0 { s0 } else { s1 }), t, u, v];
+        }
+        let j = self.path_s.partition_point(|&x| x <= s).clamp(1, n - 1) - 1;
+        let f = (s - self.path_s[j]) / (self.path_s[j + 1] - self.path_s[j]).max(1e-300);
+        let (a, b) = (self.path[j], self.path[j + 1]);
+        let t = a[1].lerp(b[1], f).normalize_or(a[1]);
+        let u = a[2].lerp(b[2], f);
+        let u = (u - t * u.dot(t)).normalize_or(t.any_orthonormal_vector());
+        [a[0].lerp(b[0], f), t, u, t.cross(u)]
+    }
+
+    /// Where `p` lies about the stent: how far along it (negative before its start, beyond its
+    /// length past its end: along the vessel's return as far as measured, then along its
+    /// tangent), the unit direction across the axis towards it, its angle around the axis in
+    /// the frame, and its distance from the axis.
+    fn locate(&self, p: DVec3) -> (f64, DVec3, f64, f64) {
+        let n = self.path.len();
+        let (s0, s1) = (self.path_s[0], self.path_s[n - 1]);
+        let mut best = (f64::INFINITY, 0.0);
+        for j in 0..n - 1 {
+            let (a, ab) = (self.path[j][0], self.path[j + 1][0] - self.path[j][0]);
+            let f = ((p - a).dot(ab) / ab.length_squared().max(1e-300)).clamp(0.0, 1.0);
+            let d = p.distance_squared(a + ab * f);
+            if d < best.0 {
+                best = (d, self.path_s[j] + (self.path_s[j + 1] - self.path_s[j]) * f);
+            }
+        }
+        let s = if best.1 <= s0 {
+            s0 + (p - self.path[0][0]).dot(self.path[0][1]).min(0.0)
+        } else if best.1 >= s1 {
+            s1 + (p - self.path[n - 1][0]).dot(self.path[n - 1][1]).max(0.0)
+        } else {
+            best.1
+        };
+        let [x, t, u, v] = self.frame_at(s);
+        let off = p - x;
+        let perp = off - t * off.dot(t);
+        let rho = perp.length();
+        let dir = if rho > 0.0 { perp / rho } else { u };
+        (s, dir, dir.dot(v).atan2(dir.dot(u)), rho)
+    }
+
     /// The ring's radius at `s` along the stent in direction `dir` (across the axis).
     fn radius(&self, s: f64, dir: DVec3) -> f64 {
         let at = |j: usize| {
@@ -1028,7 +1233,9 @@ struct TubeOpening {
 /// The mesh's open ends are capped for the union and opened again after. `None`: the tube
 /// lies inside the lumen everywhere (nothing to open). Errors where the union fails or the
 /// tube reaches an open end. Cancelled through `p` between its steps.
-fn open_with_tube(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, p: Progress) -> EditResult<Option<TubeOpening>> {
+/// `target`: the stent's lumen measured before (rather than *stiffness* applied to the wall as
+/// it is now, which a deformed wall has already followed).
+fn open_with_tube(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, target: Option<&Profile>, p: Progress) -> EditResult<Option<TubeOpening>> {
     // (Checked between the steps over the whole mesh, a few tens of ms each on a big one.)
     p.check(0.0)?;
     let (r, length, st) = (pl.radius, pl.length, params.stiffness);
@@ -1059,7 +1266,10 @@ fn open_with_tube(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, p:
     };
     let xs: Vec<f64> = (0..=rings).map(|i| pl.s[lo] + total * i as f64 / rings as f64).collect();
     let mut centre: Vec<DVec3> = xs.iter().map(|&x| at(x)).collect();
-    limit_bend(&mut centre, MAX_BEND / r);
+    // (A lumen measured before was measured about the stent's own axis.)
+    if target.is_none() {
+        limit_bend(&mut centre, MAX_BEND / r);
+    }
     // Only wall near the tube, within the stent and its end blend, can change: the union is
     // taken there only (elsewhere it could also change where the mesh already ran into
     // itself), and only that is remeshed. Past the end blend is where the carry stops too:
@@ -1131,18 +1341,38 @@ fn open_with_tube(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, p:
         };
         frames.push([c, t, u, t.cross(u)]);
     }
-    let lumen = stent_rings(mesh, &frames, r, st, h);
+    let mut lumen = stent_rings(mesh, &frames, r, st, h);
     let around = lumen[0].walls.len();
+    if let Some(target) = target {
+        for ((ring, &[_, _, u, v]), &x) in lumen.iter_mut().zip(&frames).zip(&xs) {
+            for (j, rad) in ring.radii.iter_mut().enumerate() {
+                let a = ring_angle(j, around);
+                *rad = target.radius(x.clamp(0.0, length), u * a.cos() + v * a.sin());
+            }
+        }
+    }
     // Wall this close to a ring counts as at it: half a percent of the radius, or twice the
-    // sag of the wall's own facets (a faceted tube of the stent's size is not narrower).
-    let margin = (0.005 * r).max(0.25 * h * h / r);
+    // sag of the wall's own facets (a faceted tube of the stent's size is not narrower). After
+    // a deformed wall (a lumen measured before), two percent: it lies on the stent's lumen but
+    // where a push was held back so as not to fold it, which leaves it a hair inside.
+    let margin = (if target.is_some() { 0.02 } else { 0.005 } * r).max(0.25 * h * h / r);
     let mut pos: Vec<DVec3> = Vec::with_capacity((rings + 1) * around + 2);
     let (mut narrowest_before, mut narrowest, mut widened, mut opens) = (f64::INFINITY, f64::INFINITY, 0.0_f64, false);
     for ((&[c, _, u, v], &x), ring) in frames.iter().zip(&xs).zip(&lumen) {
         // The ring's shape along the stent, easing past each end to a round ring just inside
         // the nearest wall.
         let inside = ring.native().min(r) - margin;
-        let w = if x < 0.0 { 1.0 - smoother(-x / blend[0]) } else if x > length { 1.0 - smoother((x - length) / blend[1]) } else { 1.0 };
+        // (With a lumen measured before, the wall past the stent's ends has followed it already:
+        // the tube opens nothing there.)
+        let w = if target.is_some() && !(0.0..=length).contains(&x) {
+            0.0
+        } else if x < 0.0 {
+            1.0 - smoother(-x / blend[0])
+        } else if x > length {
+            1.0 - smoother((x - length) / blend[1])
+        } else {
+            1.0
+        };
         // In each direction: where the ring opens the wall by more than the margin, the ring;
         // elsewhere just inside the wall, so the two surfaces never run along one another (a
         // union cannot join them) and nothing changes there.
@@ -1648,6 +1878,492 @@ fn reshape(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, owner: Op
     mesh.bump_shape_version();
     report.triangles = region;
     Ok(report)
+}
+
+/// The mean edge length of the wall near the stent (in the box around its axis, padded by
+/// twice its radius).
+fn edge_near_stent(mesh: &Mesh, pl: &StentPlacement) -> f64 {
+    let pad = DVec3::splat(2.0 * pl.radius);
+    let (lo, hi) = pl.s.iter().zip(&pl.axis).filter(|(s, _)| (0.0..=pl.length).contains(*s)).fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), (_, &p)| (a.min(p), b.max(p)));
+    let (lo, hi) = (lo - pad, hi + pad);
+    let tris = live_triangles_where(mesh, |t| mesh.tri_positions(t).iter().any(|p| p.cmpge(lo).all() && p.cmple(hi).all()));
+    if tris.is_empty() {
+        return mesh.average_edge_length();
+    }
+    tris.iter().flat_map(|&t| mesh.tri_edges(t)).map(|e| mesh.edge_length(e)).sum::<f64>() / (3 * tris.len()) as f64
+}
+
+/// The vertices within `limit` of `seeds` along the surface's edges, reached only through
+/// vertices `allowed` admits (the seeds included, in id order).
+fn within_along_surface(m: &Mesh, seeds: &[u32], limit: f64, mut allowed: impl FnMut(u32) -> bool) -> Vec<u32> {
+    let mut dist: FastMap<u32, f64> = seeds.iter().map(|&v| (v, 0.0)).collect();
+    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = seeds.iter().map(|&v| Reverse((0u64, v))).collect();
+    while let Some(Reverse((bits, u))) = heap.pop() {
+        let d = f64::from_bits(bits);
+        if d > dist[&u] {
+            continue;
+        }
+        let pu = m.vertex(u);
+        for w in m.vertex_neighbors(u) {
+            let nd = d + pu.distance(m.vertex(w));
+            if nd < limit && dist.get(&w).is_none_or(|&o| nd < o) && allowed(w) {
+                dist.insert(w, nd);
+                heap.push(Reverse((nd.to_bits(), w)));
+            }
+        }
+    }
+    let mut out: Vec<u32> = dist.into_keys().collect();
+    out.sort_unstable();
+    out
+}
+
+/// What [`deform_wall`] did.
+struct Deformed {
+    /// Vertices the stent touches (held on its lumen).
+    contact: usize,
+    /// The narrowest lumen along the stent after (the 10th percentile of the wall's distance
+    /// from the axis around each ring).
+    narrowest: f64,
+}
+
+/// Deform the wall onto the stent ([`StentWall::Deform`]), keeping its vertices.
+///
+/// Wall of the stented vessel (`owner`) inside the stent's lumen (`profile`), between the
+/// stent's ends, is pushed out onto it, radially from the axis (layers of wall keep their
+/// order within a thin band, as the push does). The wall around it follows as a thin elastic
+/// plate on an elastic foundation (the tissue around the vessel): its displacement minimises
+/// bending plus `4 / spread⁴` × its square, so it dies away over about `spread` from the wall
+/// the stent holds, smoothly (no crease where contact ends), and just past the stent's ends a
+/// shell's slight dip and return. Wall the solution leaves inside the stent is held on it too
+/// (a few rounds). Only wall within five spreads of the held wall, along the surface, and not
+/// past the end blend moves.
+fn deform_wall(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, profile: &Profile, owner: Option<&[bool]>, p: Progress) -> EditResult<Deformed> {
+    let (r, length, spread, blend) = (pl.radius, pl.length, params.spread, params.end_blend);
+    let mine = |v: u32| owner.is_none_or(|o| o.get(v as usize).copied().unwrap_or(false));
+    // How much of the stent's push a point gets: all of it along the stent, easing out past each
+    // end over its end blend (as the joined tube does), about the path the vessel returns along.
+    let ease = |s: f64| {
+        let (beyond, b) = if s < 0.0 { (-s, blend[0]) } else { (s - length, blend[1]) };
+        if beyond <= 0.0 {
+            1.0
+        } else if b <= 0.0 {
+            0.0
+        } else {
+            1.0 - smoother(beyond / b)
+        }
+    };
+    // How a point inside the stent's lumen moves onto it: the direction (out from the axis) and
+    // how far; past the ends, that share of the way (None outside it, or past the end blend).
+    let band = 0.005 * r;
+    let need = |x: DVec3| -> Option<(DVec3, f64)> {
+        let (s, dir, _, rho) = profile.locate(x);
+        let w = ease(s);
+        if w <= 0.0 || rho < 1e-9 * r {
+            return None;
+        }
+        let ring = profile.radius(s, dir);
+        (rho < ring).then(|| (dir, w * (ring + band * (rho / ring) - rho)))
+    };
+    let onto = |x: DVec3| need(x).map(|(dir, d)| dir * d);
+    let pad = DVec3::splat(1.25 * r + 1e-9);
+    let (lo, hi) = profile.path.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), f| (a.min(f[0]), b.max(f[0])));
+    let (lo, hi) = (lo - pad, hi + pad);
+    let m: &Mesh = mesh;
+    let near: Vec<u32> = (0..m.max_vid() as u32).into_par_iter().filter(|&v| m.is_vertex(v) && m.vertex(v).cmpge(lo).all() && m.vertex(v).cmple(hi).all()).collect();
+    let held: Vec<(u32, DVec3)> = near.par_iter().filter(|&&v| mine(v)).filter_map(|&v| onto(m.vertex(v)).map(|d| (v, d))).collect();
+    // A push that would fold the wall over or crush a triangle (a shelf of wall running across
+    // the axis, e.g. where the vessel turns at the stent's end, would land on itself) is not
+    // made: that wall follows elastically, and the stent's tube is joined to the lumen where it
+    // is left inside (see [`deform`]).
+    let mut fixed: FastMap<u32, DVec3> = held.into_iter().collect();
+    let mut released: FastSet<u32> = FastSet::default();
+    let folds = |t: u32, fixed: &FastMap<u32, DVec3>| {
+        let tv = m.triangle(t);
+        let p = tv.map(|v| m.vertex(v));
+        let q = [0, 1, 2].map(|i| p[i] + fixed.get(&tv[i]).copied().unwrap_or(DVec3::ZERO));
+        let (n0, n1) = ((p[1] - p[0]).cross(p[2] - p[0]), (q[1] - q[0]).cross(q[2] - q[0]));
+        // Turned past 80°, turned past 60° while shrinking (wall tipped over and crushed, not
+        // tilted up and stretched as at the stent's edge), or crushed to under 30 %.
+        let (a0, a1) = (n0.length(), n1.length());
+        let turn = n1.dot(n0);
+        turn < 0.17 * a0 * a1 || (turn < 0.5 * a0 * a1 && a1 < a0) || a1 < 0.3 * a0
+    };
+    for _ in 0..8 {
+        let mut tris: Vec<u32> = fixed.keys().flat_map(|&v| m.vertex_triangles(v)).collect();
+        tris.sort_unstable();
+        tris.dedup();
+        let mut bad: Vec<u32> = tris.par_iter().filter(|&&t| folds(t, &fixed)).flat_map_iter(|&t| m.triangle(t)).filter(|v| fixed.contains_key(v)).collect();
+        if bad.is_empty() {
+            break;
+        }
+        bad.sort_unstable();
+        bad.dedup();
+        for v in bad {
+            fixed.remove(&v);
+            released.insert(v);
+        }
+    }
+    p.check(0.1)?;
+    let mut free_moves: Vec<(u32, DVec3)> = Vec::new();
+    if spread > 0.0 && !fixed.is_empty() {
+        // (Past the end blend, once per vertex: 1 inside it, 2 past.)
+        let mut past = vec![0u8; m.max_vid()];
+        let foundation = 4.0 / spread.powi(4);
+        let pcg = mm_repair::PcgParams { tolerance: 1e-7, max_iterations: 4000 };
+        for round in 0..4 {
+            p.check(0.1 + 0.2 * round as f32)?;
+            let mut seeds: Vec<u32> = fixed.keys().copied().collect();
+            seeds.sort_unstable();
+            let region = within_along_surface(m, &seeds, 5.0 * spread, |v| {
+                if past[v as usize] == 0 {
+                    past[v as usize] = if past_end(pl, params.end_blend, m.vertex(v)) { 2 } else { 1 };
+                }
+                past[v as usize] == 1
+            });
+            let free: Vec<u32> = region.into_iter().filter(|v| !fixed.contains_key(v)).collect();
+            if free.is_empty() {
+                break;
+            }
+            let failed = |e: mm_repair::RepairError| EditError::Failed(format!("deforming the wall: {e}"));
+            let solver = mm_repair::laplacian::FairSolver::with_foundation(m, &free, 2, mm_repair::LaplacianWeights::Cotangent, &|v| m.vertex(v), foundation).map_err(failed)?;
+            let (u, _) = solver.solve(&|v| fixed.get(&v).copied().unwrap_or(DVec3::ZERO), &pcg).map_err(failed)?;
+            free_moves = solver.free().iter().copied().zip(u).collect();
+            // Wall the solution leaves inside the stent is held on it too (unless it would fold);
+            // past its ends, wall left short of its share of the push.
+            let more: Vec<(u32, DVec3)> = free_moves
+                .par_iter()
+                .filter(|m| mine(m.0) && !released.contains(&m.0))
+                .filter_map(|&(v, d)| {
+                    let (x, y) = (m.vertex(v), m.vertex(v) + d);
+                    if (0.0..=length).contains(&profile.locate(y).0) {
+                        onto(y).filter(|e| e.length() > 0.002 * r).map(|e| (v, d + e))
+                    } else {
+                        let (dir, want) = need(x)?;
+                        let short = want - d.dot(dir);
+                        (short > 0.002 * r).then(|| (v, d + dir * short))
+                    }
+                })
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            fixed.extend(more);
+        }
+    }
+    p.check(0.9)?;
+    let contact = fixed.len();
+    let mut moves: Vec<(u32, DVec3)> = free_moves.into_iter().filter(|(v, _)| !fixed.contains_key(v)).collect();
+    moves.extend(fixed);
+    moves.sort_unstable_by_key(|x| x.0);
+    // The wall must not fold over anywhere (a triangle turned more than a right angle).
+    let all: FastMap<u32, DVec3> = moves.iter().copied().collect();
+    let mut touched: Vec<u32> = moves.iter().flat_map(|&(v, _)| m.vertex_triangles(v)).collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let flipped = touched.par_iter().any(|&t| {
+        let tv = m.triangle(t);
+        let p = tv.map(|v| m.vertex(v));
+        let q = [0, 1, 2].map(|i| p[i] + all.get(&tv[i]).copied().unwrap_or(DVec3::ZERO));
+        (q[1] - q[0]).cross(q[2] - q[0]).dot((p[1] - p[0]).cross(p[2] - p[0])) <= 0.0
+    });
+    if flipped {
+        return Err(EditError::Failed("the deformed wall would fold over".into()));
+    }
+    let pos = mesh.positions_mut();
+    for (v, d) in moves {
+        pos[v as usize] += d;
+    }
+    mesh.bump_shape_version();
+    // The narrowest lumen after: around each ring, the 10th percentile of the stented vessel's
+    // wall's distance from the axis.
+    let m: &Mesh = mesh;
+    let placed: Vec<(usize, f64)> = near
+        .par_iter()
+        .filter(|&&v| mine(v))
+        .filter_map(|&v| {
+            let (s, _, _, rho) = profile.locate(m.vertex(v));
+            let j = profile.s.partition_point(|&x| x < s);
+            ((0.0..=length).contains(&s) && rho < 1.25 * r).then_some((j.min(profile.s.len() - 1), rho))
+        })
+        .collect();
+    let mut bins: Vec<Vec<f64>> = vec![Vec::new(); profile.s.len()];
+    for (j, rho) in placed {
+        bins[j].push(rho);
+    }
+    let narrowest = bins.iter_mut().filter_map(|b| percentile(b, 0.1)).fold(f64::INFINITY, f64::min);
+    Ok(Deformed { contact, narrowest })
+}
+
+/// [`StentWall::Deform`]: straighten the vessel with the stent, deform its wall onto the
+/// stent's lumen ([`deform_wall`]) and remesh where the wall was stretched. Errors (for the
+/// caller to join the stent's tube instead) where the deformed wall runs into itself.
+fn deform(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, owner: Option<&[bool]>, all: Progress) -> EditResult<(StentReport, Option<Profile>)> {
+    // Carried only, not remeshed: vertex ids still match `mesh` and `owner`.
+    let mut carried = mesh.clone();
+    let mut report = reshape(&mut carried, pl, &StentParams { remesh: false, ..*params }, owner, false, None, all.part(0.0, 0.2))?;
+    let h = params.edge_length.unwrap_or_else(|| edge_near_stent(&carried, pl));
+    let profile = Profile::measure(&carried, pl, params.stiffness, h, params.end_blend);
+    all.check(0.25)?;
+    let deformed = deform_wall(&mut carried, pl, params, &profile, owner, all.part(0.25, 0.5))?;
+    all.check(0.5)?;
+    // Moved by the carry or the deformation: by anything (the wall that may be remeshed) and
+    // by more than a hair (whose triangles were reshaped).
+    let tiny = (0.01 * h).max(0.006 * pl.radius);
+    let shifts: Vec<(u32, f64)> = (0..carried.max_vid() as u32)
+        .into_par_iter()
+        .filter(|&v| carried.is_vertex(v))
+        .filter_map(|v| {
+            let d = carried.vertex(v).distance(mesh.vertex(v));
+            (d > 0.0).then_some((v, d))
+        })
+        .collect();
+    let within: FastSet<u32> = shifts.iter().map(|x| x.0).collect();
+    let moved: FastSet<u32> = shifts.iter().filter(|x| x.1 > tiny).map(|x| x.0).collect();
+    let mut region: Vec<u32> = moved.iter().flat_map(|&v| carried.vertex_triangles(v)).collect();
+    region.sort_unstable();
+    region.dedup();
+    all.check(0.52)?;
+    if runs_into_wall(&carried, &region) && !runs_into_wall(mesh, &region) {
+        return Err(EditError::Failed("the deformed wall ran into itself".into()));
+    }
+    report.moved = moved.len();
+    report.max_shift = shifts.iter().map(|x| x.1).fold(0.0, f64::max);
+    report.narrowest[1] = deformed.narrowest;
+    report.moved_openings = mm_core::topology::boundary_loops(&carried).iter().filter(|l| l.vertices.iter().any(|v| moved.contains(v))).count();
+    report.deformed = deformed.contact > 0;
+    if params.remesh {
+        let (tris, undone) = remesh_stretched(&mut carried, mesh, region.clone(), &within, h, all.part(0.55, 0.8))?;
+        report.source_triangles = region;
+        region = tris;
+        report.remesh_undone = undone;
+    } else {
+        report.source_triangles = region.clone();
+    }
+    // Wall left inside the stent (where pushing it out would have folded it) gives way to the
+    // stent's tube, with the same lumen; usually there is none.
+    match open_with_tube(&mut carried, pl, params, Some(&profile), all.part(0.8, 1.0)) {
+        Ok(Some(opened)) => {
+            report.joined_where_folded = true;
+            report.narrowest[1] = report.narrowest[1].max(opened.narrowest[1]);
+            report.max_shift = report.max_shift.max(opened.widened);
+            region.retain(|&t| carried.is_triangle(t));
+            region.extend(opened.triangles);
+            region.sort_unstable();
+            region.dedup();
+            // The input's triangles near the tube (by place: as the joined stent reports them).
+            let pad = DVec3::splat(opened.reach);
+            let (lo, hi) = opened.centre.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| (a.min(p - pad), b.max(p + pad)));
+            let near = |p: DVec3| p.cmpge(lo).all() && p.cmple(hi).all() && opened.centre.windows(2).any(|w| point_segment_distance(p, w[0], w[1]) < opened.reach);
+            report.source_triangles.extend(live_triangles_where(mesh, |t| mesh.tri_positions(t).iter().any(|&p| near(p))));
+            report.source_triangles.sort_unstable();
+            report.source_triangles.dedup();
+        }
+        Ok(None) => {}
+        Err(e) if is_cancelled(&e) => return Err(e),
+        Err(_) => report.joined_where_folded = false,
+    }
+    carried.bump_shape_version();
+    report.triangles = region;
+    *mesh = carried;
+    Ok((report, Some(profile)))
+}
+
+/// Remesh where the wall was stretched or squeezed: triangles of `region` with an edge over
+/// 10 % longer or shorter than in `before` (the same mesh before the moves, with the same
+/// ids), and two rings of triangles around them, all of whose corners are `within` (moved:
+/// a region's border stays put). A remesh that makes the wall run into itself, where it did
+/// not before, is undone. Returns the region's triangles after, and whether it was undone.
+fn remesh_stretched(mesh: &mut Mesh, before: &Mesh, mut region: Vec<u32>, within: &FastSet<u32>, h: f64, p: Progress) -> EditResult<(Vec<u32>, bool)> {
+    let stretched = |t: u32| {
+        mesh.tri_edges(t).iter().any(|&e| {
+            let [a, b] = mesh.edge_vertices(e);
+            let l0 = before.vertex(a).distance(before.vertex(b));
+            (mesh.edge_length(e) / l0.max(1e-300) - 1.0).abs() > 0.1
+        })
+    };
+    let mut distorted: FastSet<u32> = region.iter().copied().filter(|&t| stretched(t)).collect();
+    for _ in 0..2 {
+        let ring: Vec<u32> = distorted.iter().flat_map(|&t| mesh.triangle(t)).flat_map(|v| mesh.vertex_triangles(v)).collect();
+        distorted.extend(ring);
+    }
+    distorted.retain(|&t| mesh.triangle(t).iter().all(|v| within.contains(v)));
+    if distorted.is_empty() {
+        return Ok((region, false));
+    }
+    let mut part: Vec<u32> = distorted.iter().copied().collect();
+    part.sort_unstable();
+    // (Creases kept as they are: remeshed across, they come out sharper, e.g. where a vessel
+    // straightened hard turns back at the stent's end.)
+    let rp = mm_remesh::RemeshParams { target_edge_length: h, iterations: 8, region: Some(part.clone()), preserve_sharp_edges: Some(25.0), ..mm_remesh::RemeshParams::with_target(h) };
+    let unremeshed = mesh.clone();
+    let crossed_before = runs_into_wall(mesh, &part);
+    p.check(0.05)?;
+    let remeshed = remesh_within(mesh, &rp, p.part(0.05, 0.9)).ok_or_else(cancelled)?;
+    if let Ok(Some(tris)) = remeshed.map(|x| x.region_triangles) {
+        p.check(0.92)?;
+        if !crossed_before && runs_into_wall(mesh, &tris) {
+            *mesh = unremeshed;
+            return Ok((region, true));
+        }
+        region.retain(|t| !distorted.contains(t) && mesh.is_triangle(*t));
+        region.extend(tris);
+        region.sort_unstable();
+        region.dedup();
+    }
+    Ok((region, false))
+}
+
+/// Raise the stent's struts on the lumen ([`StentParams::texture`]): the wall lying on the
+/// stent (`profile`: within a strut's thickness outside its lumen) is refined along the
+/// struts, remeshed to edges graded from the struts' fine edge, and moved in towards the
+/// axis by the struts' height (bare: their thickness less what is pressed into the wall;
+/// covered: their thickness, or the fabric draped over them). Wall farther out (struts
+/// floating in a wider lumen) is left alone. Nothing past the end blend changes. Returns
+/// what was done and the textured region's triangles.
+fn texture_struts(mesh: &mut Mesh, pl: &StentPlacement, params: &StentParams, profile: &Profile, tex: &StentTexture, p: Progress) -> EditResult<(StrutReport, Vec<u32>)> {
+    let (r, length) = (pl.radius, pl.length);
+    let field = StrutField::new(tex, length, r);
+    let t = tex.strut_thickness;
+    let drape = params.covered && tex.outside_fabric;
+    let rise = if params.covered { t } else { (1.0 - tex.embedding) * t };
+    let reach = field.reach();
+    // How far the wall at `x` lies outside the stent's lumen, and where on the stent it is.
+    let place = |x: DVec3| {
+        let (s, dir, phi, rho) = profile.locate(x);
+        (s, phi, rho, dir, rho - profile.radius(s.clamp(0.0, length), dir))
+    };
+    // The struts lie on wall within a thickness of the stent's lumen, and let go of it by two.
+    let on_wall = |gap: f64| if gap < -2.0 * t { 0.0 } else { 1.0 - smoothstep((gap - t) / t) };
+    let pad = DVec3::splat(r + 3.0 * t + reach);
+    let (lo, hi) = profile.frames.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), f| (a.min(f[0]), b.max(f[0])));
+    let (lo, hi) = (lo - pad, hi + pad);
+    let boxed: Vec<u32> = (0..mesh.max_vid() as u32).into_par_iter().filter(|&v| mesh.is_vertex(v) && mesh.vertex(v).cmpge(lo).all() && mesh.vertex(v).cmple(hi).all()).collect();
+    let zone: Vec<u32> = boxed
+        .par_iter()
+        .copied()
+        .filter(|&v| {
+            let x = mesh.vertex(v);
+            let (s, _, _, _, gap) = place(x);
+            (-reach..=length + reach).contains(&s) && on_wall(gap) > 0.0 && !past_end(pl, params.end_blend, x)
+        })
+        .collect();
+    p.check(0.05)?;
+    // How much of the struts' length lies on the wall, sampled about every 0.2 mm along them
+    // (raycast from the axis: the wall the strut would meet).
+    let near_tris = live_triangles_where(mesh, |t| mesh.tri_positions(t).iter().any(|p| p.cmpge(lo).all() && p.cmple(hi).all()));
+    let (apposed, total) = {
+        let bvh = Bvh::build_subset(mesh, &near_tris);
+        field
+            .segments()
+            .par_iter()
+            .map(|sg| {
+                let n = ((sg.b[0] - sg.a[0]).hypot(r * (sg.b[1] - sg.a[1])) / 0.2).ceil().max(1.0) as usize;
+                let mut acc = (0.0, 0.0);
+                for i in 0..n {
+                    let f = (i as f64 + 0.5) / n as f64;
+                    let (s, phi) = (sg.a[0] + (sg.b[0] - sg.a[0]) * f, sg.a[1] + (sg.b[1] - sg.a[1]) * f);
+                    let [x, _, u, v] = profile.frame_at(s);
+                    let dir = u * phi.cos() + v * phi.sin();
+                    let ring = profile.radius(s.clamp(0.0, length), dir);
+                    let piece = (sg.b[0] - sg.a[0]).hypot(ring * (sg.b[1] - sg.a[1])) / n as f64;
+                    let on = bvh.raycast(mesh, &Ray::new(x, dir)).is_some_and(|hit| hit.t - ring <= t);
+                    acc.0 += if on { piece } else { 0.0 };
+                    acc.1 += piece;
+                }
+                acc
+            })
+            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+    };
+    let mut report = StrutReport { apposed: if total > 0.0 { apposed / total } else { 0.0 }, length: total, ..Default::default() };
+    if zone.is_empty() {
+        return Ok((report, Vec::new()));
+    }
+    p.check(0.1)?;
+    // Refined along the struts: edges longer than the wall wants there are split, longest
+    // first, until none is.
+    let triangles_before = mesh.triangle_count();
+    let mut inzone = vec![false; mesh.max_vid()];
+    for &v in &zone {
+        inzone[v as usize] = true;
+    }
+    let coarse = {
+        let ztris = live_triangles_where(mesh, |t| mesh.triangle(t).iter().all(|&v| inzone[v as usize]));
+        if ztris.is_empty() { edge_near_stent(mesh, pl) } else { ztris.iter().flat_map(|&t| mesh.tri_edges(t)).map(|e| mesh.edge_length(e)).sum::<f64>() / (3 * ztris.len()) as f64 }
+    };
+    let wants = |x: DVec3| {
+        let (s, phi, rho, _, _) = place(x);
+        field.edge_at(field.distance(s, phi, rho), coarse)
+    };
+    // (At most about 6 million triangles more: a finer texture needs a coarser edge.)
+    let budget = triangles_before + 6_000_000;
+    for pass in 0..16 {
+        p.check(0.1 + 0.03 * pass as f32)?;
+        let m: &Mesh = mesh;
+        let mut long: Vec<(u32, f64)> = (0..m.max_eid() as u32)
+            .into_par_iter()
+            .filter_map(|e| {
+                if !m.is_edge(e) {
+                    return None;
+                }
+                let [a, b] = m.edge_vertices(e);
+                if !(inzone[a as usize] && inzone[b as usize]) {
+                    return None;
+                }
+                let (pa, pb) = (m.vertex(a), m.vertex(b));
+                let l = pa.distance(pb);
+                (l > 1.3 * wants((pa + pb) * 0.5)).then_some((e, l))
+            })
+            .collect();
+        if long.is_empty() {
+            break;
+        }
+        long.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (e, _) in long {
+            if !mesh.is_edge(e) {
+                continue;
+            }
+            let split = mesh.split_edge(e).map_err(|err| EditError::Failed(format!("refining the wall along the struts: {err:?}")))?;
+            if inzone.len() <= split.v_new as usize {
+                inzone.resize(split.v_new as usize + 1, false);
+            }
+            inzone[split.v_new as usize] = true;
+        }
+        if mesh.triangle_count() > budget {
+            return Err(EditError::Failed(format!("the struts need too fine a mesh (over {} million triangles more): make them wider or give a coarser edge length", (budget - triangles_before) / 1_000_000)));
+        }
+    }
+    p.check(0.6)?;
+    // Remeshed to even triangles graded from the struts.
+    let mut region = live_triangles_where(mesh, |t| mesh.triangle(t).iter().all(|&v| inzone.get(v as usize).copied().unwrap_or(false)));
+    let sizes: Vec<f64> = (0..mesh.max_vid() as u32).into_par_iter().map(|v| if mesh.is_vertex(v) && inzone.get(v as usize).copied().unwrap_or(false) { wants(mesh.vertex(v)) } else { coarse }).collect();
+    let rp = mm_remesh::RemeshParams { target_edge_length: tex.fine_edge(), iterations: 4, vertex_sizes: Some(sizes), region: Some(region.clone()), ..mm_remesh::RemeshParams::with_target(tex.fine_edge()) };
+    if let Some(Ok(Some(tris))) = remesh_within(mesh, &rp, p.part(0.6, 0.9)).map(|r| r.map(|x| x.region_triangles)) {
+        region = tris;
+    } else {
+        p.check(0.9)?;
+    }
+    // Raised: each vertex moved in towards the axis by the struts' height there.
+    let mut verts: Vec<u32> = region.iter().flat_map(|&t| mesh.triangle(t)).collect();
+    verts.sort_unstable();
+    verts.dedup();
+    let m: &Mesh = mesh;
+    let moves: Vec<(u32, DVec3)> = verts
+        .par_iter()
+        .filter_map(|&v| {
+            let x = m.vertex(v);
+            let (s, phi, rho, dir, gap) = place(x);
+            let h = field.height(s, phi, rho, drape) * rise * on_wall(gap);
+            (h > 1e-6 * t).then(|| (v, x - dir * h))
+        })
+        .collect();
+    report.raised = moves.len();
+    let pos = mesh.positions_mut();
+    for (v, x) in moves {
+        pos[v as usize] = x;
+    }
+    mesh.bump_shape_version();
+    report.added_triangles = mesh.triangle_count().saturating_sub(triangles_before);
+    Ok((report, region))
 }
 
 /// Whether any of `tris` crosses another triangle of `m` (one it shares no corner with).

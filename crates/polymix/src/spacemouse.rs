@@ -1,9 +1,13 @@
 //! 3D mouse (3Dconnexion SpaceMouse) navigation.
 //!
 //! macOS: the 3DxWare driver's client framework is loaded at run time, so Polymix builds and
-//! runs without it. The app registers as a client for its own process name and receives the
-//! cap's six axes and its buttons while it is the frontmost application. Other platforms
-//! report `Unsupported` for now (spacenavd / raw HID would slot in behind the same type).
+//! runs without it. Polymix takes the device from the driver while its window has the
+//! keyboard focus and gives it back when the window loses it (see [`Claim`]), so the cap and
+//! its buttons go to whichever app is in use, Fusion 360 included. Other platforms report
+//! `Unsupported` for now (spacenavd / raw HID would slot in behind the same type).
+//!
+//! `POLYMIX_DEBUG_3D=1` prints what the driver sends and when Polymix takes and gives back
+//! the device; `POLYMIX_3D_CLAIM=frontmost` goes back to the driver choosing by app name.
 //!
 //! Motion follows the usual "object mode": push the cap the way you want the model to move.
 
@@ -408,6 +412,50 @@ pub fn with_held_keys(events: &mut Vec<egui::Event>, keyboard: &mut egui::Modifi
     }
 }
 
+/// When Polymix has the device (macOS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// While its window has the keyboard focus: Polymix tells the driver itself when it gains
+    /// and loses the focus (see [`set_focused`]). The driver's own choice of the frontmost app
+    /// by name sent Polymix the cap but not the buttons while Fusion 360 was open behind it.
+    Focus,
+    /// While it is the frontmost app, as the driver judges it by the app's name (how Polymix
+    /// registered until 2026-12; `POLYMIX_3D_CLAIM=frontmost`).
+    Frontmost,
+    /// Always, in front or not (`polymix --probe-3dmouse`).
+    Always,
+}
+
+impl Claim {
+    /// The claim to use: [`Claim::Focus`] unless `POLYMIX_3D_CLAIM=frontmost`.
+    pub fn from_env() -> Self {
+        match std::env::var("POLYMIX_3D_CLAIM").as_deref() {
+            Ok("frontmost") => Claim::Frontmost,
+            _ => Claim::Focus,
+        }
+    }
+}
+
+/// Whether Polymix's window has the keyboard focus, as the app's input hook sees it every
+/// frame (eframe runs that hook even while the window is covered). With [`Claim::Focus`] the
+/// device is taken from the driver as the window gains the focus and given back as it loses it.
+pub fn set_focused(focused: bool) {
+    #[cfg(target_os = "macos")]
+    mac::set_focused(focused);
+    #[cfg(not(target_os = "macos"))]
+    let _ = focused;
+}
+
+/// `POLYMIX_DEBUG_3D`: print what the driver sends, and the device being taken and given back.
+fn debug_3d(message: impl FnOnce() -> String) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("POLYMIX_DEBUG_3D").is_some()) {
+        let t = START.get_or_init(Instant::now).elapsed().as_secs_f64();
+        eprintln!("[3d {t:9.3}] {}", message());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// No 3D mouse support on this platform yet.
@@ -481,16 +529,15 @@ pub struct SpaceMouse {
 
 impl SpaceMouse {
     pub fn start(ctx: &egui::Context) -> Self {
-        Self::start_with(ctx, false)
+        Self::start_with(ctx, Claim::from_env())
     }
 
-    /// `background`: receive input even when this process is not the frontmost app
-    /// (diagnostics); normally the driver only reports to the app in front.
-    pub fn start_with(ctx: &egui::Context, background: bool) -> Self {
+    /// Register with the driver, holding the device as `claim` says.
+    pub fn start_with(ctx: &egui::Context, claim: Claim) -> Self {
         let _ = REPAINT.set(ctx.clone());
         #[cfg(target_os = "macos")]
         {
-            match mac::Client::register(background) {
+            match mac::Client::register(claim) {
                 Ok(client) => Self { status: Status::Ready { device: client.device() }, _client: Some(client), last_check: Instant::now() },
                 Err(mac::Error::DriverMissing) => Self { status: Status::DriverMissing, _client: None, last_check: Instant::now() },
                 Err(mac::Error::Failed(e)) => {
@@ -501,7 +548,7 @@ impl SpaceMouse {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = background;
+            let _ = claim;
             Self { status: Status::Unsupported, last_check: Instant::now() }
         }
     }
@@ -585,16 +632,21 @@ pub fn apply(camera: &mut Camera, m: Motion, s: &Settings, dt: f64, viewport_h: 
 mod mac {
     //! Minimal bindings to the 3DxWare client framework (own declarations; the framework
     //! is loaded with `dlopen` so it stays optional).
-    use super::{on_axis, on_buttons};
+    use super::{debug_3d, on_axis, on_buttons, Claim};
     use libloading::{Library, Symbol};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     const FRAMEWORK: &str = "/Library/Frameworks/3DconnexionClient.framework/3DconnexionClient";
     /// Match the client by application name rather than by a four-char signature.
     const SIGNATURE_WILDCARD: u32 = 0x2A2A_2A2A;
     /// A client that is activated explicitly instead of by being the frontmost app.
     const SIGNATURE_MANUAL: u32 = 0x2B2B_2B2B;
+    /// Take the device for a manual client ("as if the client app entered foreground"), and
+    /// give it back ("as if it exited foreground").
     const CTL_ACTIVATE_CLIENT: u32 = u32::from_be_bytes(*b"3dac");
+    const CTL_DEACTIVATE_CLIENT: u32 = u32::from_be_bytes(*b"3ddc");
     /// Receive all axes and buttons; the driver does not run its own assignments.
     const MODE_TAKE_OVER: u16 = 1;
     const MASK_ALL_AXES_AND_BUTTONS: u32 = 0x3FFF;
@@ -638,10 +690,10 @@ mod mac {
         }
         // SAFETY: for device-state messages the driver passes a pointer to its report struct.
         let s = unsafe { std::ptr::read_unaligned(arg as *const DeviceState) };
-        if std::env::var_os("POLYMIX_DEBUG_3D").is_some() {
-            let (command, param, value, buttons, b8) = (s.command, s.param, s.value, s.buttons, s.buttons8);
-            eprintln!("[3d] command {command} param {param} value {value} buttons {buttons:#x} buttons8 {b8:#x} axis {:?}", { s.axis });
-        }
+        debug_3d(|| {
+            let (client, command, param, value, buttons, b8) = (s.client, s.command, s.param, s.value, s.buttons, s.buttons8);
+            format!("client {client} command {command} param {param} value {value} buttons {buttons:#x} buttons8 {b8:#x} axis {:?}", { s.axis })
+        });
         match s.command {
             CMD_AXIS => on_axis(s.axis),
             CMD_BUTTONS => on_buttons(s.buttons),
@@ -665,8 +717,44 @@ mod mac {
         id: u16,
     }
 
+    /// The client that follows the window's focus ([`Claim::Focus`]), and whether it holds
+    /// the device now. `control` is the framework's `ConnexionClientControl`, valid while the
+    /// [`Client`] that set it lives: it takes it out before the library goes.
+    struct FocusClient {
+        control: ClientControlFn,
+        id: u16,
+        active: bool,
+    }
+
+    static FOCUS_CLIENT: Mutex<Option<FocusClient>> = Mutex::new(None);
+    static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_focused(focused: bool) {
+        FOCUSED.store(focused, Ordering::Relaxed);
+        follow_focus();
+    }
+
+    /// Take the device as the window gains the focus, give it back as it loses it.
+    fn follow_focus() {
+        let Ok(mut guard) = FOCUS_CLIENT.lock() else { return };
+        let Some(c) = guard.as_mut() else { return };
+        let want = FOCUSED.load(Ordering::Relaxed);
+        if c.active == want {
+            return;
+        }
+        // Once per change, even if the driver refuses: asking again every frame would not help.
+        c.active = want;
+        let mut result = 0;
+        // SAFETY: `control` is the framework's ConnexionClientControl, loaded (see FocusClient).
+        let err = unsafe { (c.control)(c.id, if want { CTL_ACTIVATE_CLIENT } else { CTL_DEACTIVATE_CLIENT }, 0, &mut result) };
+        debug_3d(|| format!("client {} {} (error {err})", c.id, if want { "takes the device: window focused" } else { "gives the device back: window lost the focus" }));
+        if err != 0 {
+            log::warn!("3D mouse: the driver refused to {} Polymix (error {err})", if want { "activate" } else { "deactivate" });
+        }
+    }
+
     impl Client {
-        pub fn register(background: bool) -> Result<Self, Error> {
+        pub fn register(claim: Claim) -> Result<Self, Error> {
             if !std::path::Path::new(FRAMEWORK).exists() {
                 return Err(Error::DriverMissing);
             }
@@ -686,20 +774,32 @@ mod mac {
                 let set: Symbol<SetHandlersFn> = lib.get(b"SetConnexionHandlers\0").map_err(|e| Error::Failed(e.to_string()))?;
                 let register: Symbol<RegisterFn> = lib.get(b"RegisterConnexionClient\0").map_err(|e| Error::Failed(e.to_string()))?;
                 let button_mask: Symbol<ButtonMaskFn> = lib.get(b"SetConnexionClientButtonMask\0").map_err(|e| Error::Failed(e.to_string()))?;
+                let control: ClientControlFn = *lib.get::<ClientControlFn>(b"ConnexionClientControl\0").map_err(|e| Error::Failed(e.to_string()))?;
                 let err = set(message, added, removed, true);
                 if err != 0 {
                     return Err(Error::Failed(format!("SetConnexionHandlers returned {err}")));
                 }
-                let signature = if background { SIGNATURE_MANUAL } else { SIGNATURE_WILDCARD };
+                // A manual client gets the device only when it asks for it; the wildcard one
+                // whenever the driver finds the frontmost app by its name.
+                let signature = if claim == Claim::Frontmost { SIGNATURE_WILDCARD } else { SIGNATURE_MANUAL };
                 let id = register(signature, pname.as_ptr(), MODE_TAKE_OVER, MASK_ALL_AXES_AND_BUTTONS);
                 if id == 0 {
                     return Err(Error::Failed("RegisterConnexionClient failed".into()));
                 }
                 button_mask(id, MASK_ALL_BUTTONS);
-                if background {
-                    let control: Symbol<ClientControlFn> = lib.get(b"ConnexionClientControl\0").map_err(|e| Error::Failed(e.to_string()))?;
-                    let mut result = 0;
-                    control(id, CTL_ACTIVATE_CLIENT, 0, &mut result);
+                debug_3d(|| format!("registered client {id} as {name:?}, claim {claim:?}"));
+                match claim {
+                    Claim::Always => {
+                        let mut result = 0;
+                        control(id, CTL_ACTIVATE_CLIENT, 0, &mut result);
+                    }
+                    Claim::Focus => {
+                        if let Ok(mut guard) = FOCUS_CLIENT.lock() {
+                            *guard = Some(FocusClient { control, id, active: false });
+                        }
+                        follow_focus();
+                    }
+                    Claim::Frontmost => {}
                 }
                 Ok(Self { lib, id })
             }
@@ -721,6 +821,13 @@ mod mac {
 
     impl Drop for Client {
         fn drop(&mut self) {
+            // Give the device back first, and leave no pointer into the library behind.
+            let focus = FOCUS_CLIENT.lock().ok().and_then(|mut g| if g.as_ref().is_some_and(|c| c.id == self.id) { g.take() } else { None });
+            if let Some(c) = focus.filter(|c| c.active) {
+                let mut result = 0;
+                // SAFETY: the library is still loaded (self.lib).
+                unsafe { (c.control)(c.id, CTL_DEACTIVATE_CLIENT, 0, &mut result) };
+            }
             // SAFETY: same symbols as above; unregistering stops callbacks before the
             // library is unloaded.
             unsafe {

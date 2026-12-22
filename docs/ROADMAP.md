@@ -331,8 +331,21 @@ venous sinus stenosis with bare self-expanding stents.
 - [x] **M16.4 Tool**: live preview with the stent as a wireframe, readouts (lengths,
       overhangs, narrowest lumen before → after) and warnings (axis outside the vessel, new
       crossings, sharp return, moved open ends); edit in place or as a copy.
-- [ ] **M16.5** Covered-stent refinements, braided foreshortening, struts, mechanics, device
-      catalogue, several stents: see [virtual_stenting.md § Future work](virtual_stenting.md#future-work).
+- [x] **M16.6 Deformed wall** (branch `stent-deform-texture`, first pass): instead of joining
+      the stent's tube, the wall the stent touches is pushed onto it (past each end, easing
+      out over the end blend) and the wall next to it bends with it as a thin elastic plate on
+      an elastic foundation (bending + `4 / spread⁴` × the displacement²,
+      `FairSolver::with_foundation`), rounding off the edge of contact over *Wall spread*;
+      pushes that would crush or fold the wall are held back and the tube is joined there
+      instead.
+- [x] **M16.7 Strut texture** (same branch): laser-cut rings (crowns, ring length, gap,
+      bridges for closed / open cells) or a braid (wires, braid angle, crossings twice as
+      high), raised on the lumen as a heightfield after refining the wall along the struts
+      (edges a third of a strut's width): bare struts stand off the wall by their unembedded
+      thickness, covered ones on or under the fabric; the share of strut length on the wall
+      is reported (malapposed struts left out).
+- [ ] **M16.5** Covered-stent refinements, braided foreshortening, malapposed struts, mechanics,
+      device catalogue, several stents: see [virtual_stenting.md § Future work](virtual_stenting.md#future-work).
 
 ## M18 — Printed models
 
@@ -383,6 +396,31 @@ Hollow vessel models for printing and benchtop flow.
       square pad on a tube (joins its crown only, 90° its whole width), a torus's inner rim
       (rests on the line's ends), branches over and beside, the tool's click, end and centre
       drags, settings and accept.
+- [x] **M18.5 Text Label** (`mm_edit::label`; Sculpt → Text Label, Edit → Text Label): text
+      raised on (or cut into) a flat face on the surface, to label a printed model. The text
+      is the label font (capitals, digits, `- . + / :`; lower case as capitals), in centred
+      lines 1.5 letter heights apart. The face is the text's box plus a margin, in the plane
+      through the clicked point square to the surface's mean normal there (`LabelPose`: the
+      text's angle about the normal, two tilts up to ±60° — about the text's line and across
+      it — and an offset along the normal, all 0 by default). The face is extruded into the
+      wall: inside its outline the surface becomes the face — filled up to it where the
+      surface is below (a plate, straight sides, its underside 60% of the way into the wall
+      at most; straight down past the surface where the face overhangs), cut down to it
+      where the surface rises above (tilted or sunk), refused when the cut goes more than 60%
+      of the way through the wall — so the inside of a hollow model is never touched. The
+      letters are prisms (ear-clipped caps, holes in letters kept) raised on the face or cut
+      into it (refused past 60% of the wall); face groups label_N (face and plate) and
+      label_N_text (letters, for a second colour). `apply_label` does it with booleans on the
+      whole object (30–60 ms on a 43k-triangle vessel), in the background as the label
+      changes, the result shown when ready and used by Accept; the plan and the label on its
+      own follow every edit (a few ms). A click places it reading upright in the view, along
+      the vessel where the surface runs one way; dragging the text line's ends turns it;
+      flip, upright, along-the-vessel and through-the-point buttons. Tests: text layout, the
+      face through the clicked point filling down to a vessel, a face sunk into the wall cut
+      flat (and refused too deep), a tilted face filled on one side and cut on the other, one
+      wider than the vessel, engraved (floors at depth, too deep refused), the lumen kept in
+      every case; the tool's click, end and centre drags, the background result shown and
+      accepted, Accept waiting for it, blocked placements, settings.
 
 ## M19 — The rest of Meshmixer parity
 

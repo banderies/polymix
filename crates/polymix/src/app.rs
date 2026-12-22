@@ -722,6 +722,7 @@ pub(crate) fn make_tool(name: &str, cx: &mut ToolCx) -> Option<Box<dyn Tool>> {
         "addtube" => Box::new(tools::add_tube::AddTubeTool::new(cx)),
         "stand" => Box::new(tools::stand::StandTool::new(cx)),
         "micpad" => Box::new(tools::mic_pad::MicPadTool::new(cx)),
+        "label" => Box::new(tools::label::LabelTool::new(cx)),
         "units" => Box::new(tools::units::UnitsTool::new(cx)),
         "measure" => Box::new(tools::measure::MeasureTool::new(cx)),
         "meshquery" => Box::new(tools::mesh_query::MeshQueryTool::new(cx)),
@@ -3076,6 +3077,9 @@ impl MeshWorkspace {
                     if ui.button("Mic Pad").on_hover_text("A flat-topped pad standing off the surface, joined to it along a line (to hold a contact microphone)").clicked() {
                         open = Some("micpad");
                     }
+                    if ui.button("Text Label").on_hover_text("Text raised on (or cut into) a flat face through the clicked point, filled and cut into the surface without changing the inside").clicked() {
+                        open = Some("label");
+                    }
                     if ui.button("Close Cracks").on_hover_text("Zip open boundaries that lie on top of each other").clicked() {
                         open = Some("closecracks");
                     }
@@ -3233,6 +3237,9 @@ impl MeshWorkspace {
                     }
                     if ui.button("Stamp  (4)").on_hover_text("Cut a stencil shape into the surface as a face group or hole").clicked() {
                         open = Some("stamp");
+                    }
+                    if ui.button("Text Label").on_hover_text("Text raised on (or cut into) a flat face through the clicked point, filled and cut into the surface without changing the inside").clicked() {
+                        open = Some("label");
                     }
                 });
             }

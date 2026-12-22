@@ -145,6 +145,13 @@ impl Reach {
         }
     }
 
+    /// Set the reach (mm along the region from the nearest seed) and bring the region to it:
+    /// what a drag does, for agents. A reach of 0 holds the seeds themselves.
+    pub fn reach_to(&mut self, mm: f64, vol: &LoadedVolume, seg: &Segmentation) {
+        self.mm = mm.max(1e-6);
+        self.follow(vol, seg);
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag_from.is_some()
     }

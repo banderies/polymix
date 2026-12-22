@@ -14,7 +14,7 @@ use super::*;
 use crate::centerline::{self, Anchor, Centerline, LumenEnd, LumenInput, LumenParams};
 use crate::jobs::{Job, ProgressFn};
 use crate::ui_util;
-use mm_edit::EndContinuity;
+use mm_edit::{EndContinuity, StentWall, StrutPattern};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,11 +73,111 @@ struct StentUi {
     covered: bool,
     /// Even triangles over the reshaped region (recommended for CFD).
     remesh: bool,
+    /// Bare stent: `deform` pushes the wall the stent touches onto it and lets the wall next
+    /// to it follow as an elastic shell on the tissue around it (dying away over `spread`);
+    /// `join` joins the stent's tube to the lumen (wall it opens takes the tube's surface, the
+    /// wall around it stays as it was).
+    wall: StentWall,
+    /// Deformed wall: how far the stent's push carries into the wall beside what it touches, mm
+    /// (0..10). Its deflection dies away over about this length (a shell's bending length,
+    /// about √(radius × wall thickness): 1–2 mm for a dural sinus). 0: only wall the stent
+    /// touches moves.
+    spread: f64,
+    /// The stent's struts as a texture on the lumen.
+    struts: StrutsUi,
 }
 
 impl Default for StentUi {
     fn default() -> Self {
-        Self { diameter: 8.0, length: 40.0, straightness: 50.0, continuity: EndContinuity::G1, stiffness: 100.0, end_blend: [2.0; 2], covered: false, remesh: true }
+        Self { diameter: 8.0, length: 40.0, straightness: 50.0, continuity: EndContinuity::G1, stiffness: 100.0, end_blend: [2.0; 2], covered: false, remesh: true, wall: StentWall::Deform, spread: 1.5, struts: StrutsUi::default() }
+    }
+}
+
+/// The stent's struts as a texture on the lumen (see [`mm_edit::StentTexture`]).
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct StrutsUi {
+    /// Raise the struts on the lumen. The wall is refined along them (edges a third of a
+    /// strut's width): slower, and many more triangles.
+    on: bool,
+    /// `rings`: laser-cut, rings of zigzag struts joined by bridges; `braided`: wires winding
+    /// both ways, crossing over one another.
+    pattern: StrutPattern,
+    /// A strut's width across the wall (braided: the wire's diameter), mm (0.03..1).
+    width: f64,
+    /// Rings: a strut's thickness off the wall, mm (0.02..1). (Braided: the wire's diameter.)
+    thickness: f64,
+    /// Rings: crowns (peaks) around each ring (2..60).
+    crowns: u32,
+    /// Rings: each ring's length along the stent, valley to peak, mm (0.3..10).
+    ring_length: f64,
+    /// Rings: the gap between rings (each bridge's length), mm (0..5).
+    ring_gap: f64,
+    /// Rings: a bridge at every this many crowns (1..12; 1: closed cells, more: open cells).
+    bridges_every: u32,
+    /// Braided: wires winding each way (2..64).
+    wires: u32,
+    /// Braided: the wires' angle to the stent's axis, degrees (10..80).
+    braid_angle: f64,
+    /// Bare: 0..100 % of a strut's thickness pressed into the wall (the rest stands off it).
+    embedded: f64,
+    /// Covered: struts outside the fabric (it drapes over them in low ridges) rather than
+    /// inside it (struts stand their whole thickness off it).
+    outside_fabric: bool,
+}
+
+impl Default for StrutsUi {
+    fn default() -> Self {
+        let t = mm_edit::StentTexture::default();
+        Self {
+            on: false,
+            pattern: t.pattern,
+            width: t.strut_width,
+            thickness: t.strut_thickness,
+            crowns: t.crowns,
+            ring_length: t.ring_length,
+            ring_gap: t.ring_gap,
+            bridges_every: t.bridges_every,
+            wires: t.wires,
+            braid_angle: t.braid_angle,
+            embedded: 100.0 * t.embedding,
+            outside_fabric: t.outside_fabric,
+        }
+    }
+}
+
+impl StrutsUi {
+    fn texture(&self) -> Option<mm_edit::StentTexture> {
+        self.on.then_some(mm_edit::StentTexture {
+            pattern: self.pattern,
+            strut_width: self.width,
+            // (A braided stent's wires are as thick as they are wide.)
+            strut_thickness: if self.pattern == StrutPattern::Braided { self.width } else { self.thickness },
+            crowns: self.crowns,
+            ring_length: self.ring_length,
+            ring_gap: self.ring_gap,
+            bridges_every: self.bridges_every,
+            wires: self.wires,
+            braid_angle: self.braid_angle,
+            embedding: self.embedded / 100.0,
+            outside_fabric: self.outside_fabric,
+            edge_length: None,
+        })
+    }
+
+    /// Within the ranges the panel offers.
+    fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(0.03, 1.0),
+            thickness: self.thickness.clamp(0.02, 1.0),
+            crowns: self.crowns.clamp(2, 60),
+            ring_length: self.ring_length.clamp(0.3, 10.0),
+            ring_gap: self.ring_gap.clamp(0.0, 5.0),
+            bridges_every: self.bridges_every.clamp(1, 12),
+            wires: self.wires.clamp(2, 64),
+            braid_angle: self.braid_angle.clamp(10.0, 80.0),
+            embedded: self.embedded.clamp(0.0, 100.0),
+            ..self
+        }
     }
 }
 
@@ -93,6 +193,9 @@ impl StentUi {
             covered: self.covered,
             remesh: self.remesh,
             edge_length: None,
+            wall: self.wall,
+            spread: self.spread,
+            texture: self.struts.texture(),
         }
     }
 }
@@ -166,6 +269,8 @@ struct StentOut {
     placement: mm_edit::StentPlacement,
     report: mm_edit::StentReport,
     crossings: usize,
+    /// The struts on the stent's nominal surface, for the overlay.
+    struts: Vec<[DVec3; 2]>,
 }
 
 const SETTLE: Duration = Duration::from_millis(150);
@@ -394,7 +499,8 @@ impl StentTool {
             key,
             Job::spawn("Stent", cx.egui.clone(), move |progress| {
                 let (mesh, placement, report, crossings) = Self::build_with(&source, &trace, sections, &key, Some(progress))?;
-                Ok(StentOut { source, mesh, placement, report, crossings })
+                let struts = key.ui.struts.texture().map(|t| placement.strut_lines(&t)).unwrap_or_default();
+                Ok(StentOut { source, mesh, placement, report, crossings, struts })
             }),
         ));
     }
@@ -505,6 +611,49 @@ impl StentTool {
 }
 
 /// What the preview warns about.
+/// The strut texture's settings (`covered`: the stent is covered).
+fn struts_panel(ui: &mut egui::Ui, s: &mut StrutsUi, covered: bool) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut s.pattern, StrutPattern::Rings, "Laser-cut rings").on_hover_text("Rings of zigzag struts joined by short bridges (nitinol venous and peripheral stents)");
+        ui.selectable_value(&mut s.pattern, StrutPattern::Braided, "Braided").on_hover_text("Wires winding both ways as helices, crossing over one another (Wallstent-type)");
+    });
+    egui::Grid::new("stent_struts_grid").num_columns(2).show(ui, |ui| {
+        let braided = s.pattern == StrutPattern::Braided;
+        ui.label(if braided { "Wire ⌀" } else { "Strut width" });
+        ui.add(egui::DragValue::new(&mut s.width).speed(0.005).range(0.03..=1.0).max_decimals(3).suffix(" mm")).on_hover_text("Across the wall. The wall is refined to a third of this along the struts");
+        ui.end_row();
+        if !braided {
+            ui.label("Thickness");
+            ui.add(egui::DragValue::new(&mut s.thickness).speed(0.005).range(0.02..=1.0).max_decimals(3).suffix(" mm")).on_hover_text("How far a strut stands off the surface it lies on");
+            ui.end_row();
+            ui.label("Crowns around");
+            ui.add(egui::DragValue::new(&mut s.crowns).range(2..=60)).on_hover_text("Peaks of the zigzag around each ring");
+            ui.end_row();
+            ui.label("Ring length");
+            ui.add(egui::DragValue::new(&mut s.ring_length).speed(0.05).range(0.3..=10.0).max_decimals(2).suffix(" mm")).on_hover_text("Each ring's length along the stent, valley to peak (adjusted so whole rings fill the stent)");
+            ui.end_row();
+            ui.label("Ring gap");
+            ui.add(egui::DragValue::new(&mut s.ring_gap).speed(0.02).range(0.0..=5.0).max_decimals(2).suffix(" mm")).on_hover_text("Between neighbouring rings, crown to crown: each bridge's length");
+            ui.end_row();
+            ui.label("Bridge every");
+            ui.add(egui::DragValue::new(&mut s.bridges_every).range(1..=12).suffix(" crowns")).on_hover_text("1: every crown is bridged (closed cells); more: open cells");
+            ui.end_row();
+        } else {
+            ui.label("Wires each way");
+            ui.add(egui::DragValue::new(&mut s.wires).range(2..=64));
+            ui.end_row();
+            ui.label("Braid angle");
+            ui.add(egui::DragValue::new(&mut s.braid_angle).speed(0.5).range(10.0..=80.0).max_decimals(1).suffix("°")).on_hover_text("The wires' angle to the stent's axis at its nominal diameter");
+            ui.end_row();
+        }
+    });
+    if covered {
+        ui.checkbox(&mut s.outside_fabric, "Struts outside the fabric").on_hover_text("The fabric lines the lumen and drapes over the struts in low, smooth ridges; otherwise the struts lie on the fabric and stand their whole thickness off it");
+    } else {
+        ui.add(egui::Slider::new(&mut s.embedded, 0.0..=100.0).suffix("%").text("Embedded")).on_hover_text("How much of a strut's thickness is pressed into the wall; the rest stands off it into the lumen");
+    }
+}
+
 fn warnings(out: &StentOut) -> Vec<String> {
     let pl = &out.placement;
     let mut w = Vec::new();
@@ -527,8 +676,14 @@ fn warnings(out: &StentOut) -> Vec<String> {
             w.push(format!("End {} of the covered stent lands in a lumen {wide:.1}× its width, where its flare to the wall can fold (a real graft would leave a gap there): shorten the stent or move that end into vessel about the stent's size.", e + 1));
         }
     }
+    if let Some(why) = &out.report.deform_fallback {
+        w.push(format!("The wall could not be deformed onto the stent ({why}), so the stent's tube was joined to the lumen instead."));
+    }
     if let Some(why) = &out.report.pushed {
         w.push(format!("The wall was pushed out to the stent rather than joined to its tube ({why}), so it may be uneven where it was narrowest."));
+    }
+    if let Some(st) = out.report.struts.as_ref().filter(|st| st.apposed < 0.98) {
+        w.push(format!("{:.0} % of the struts' length floats in a lumen wider than the stent (malapposed): those struts are left out of the lumen's surface.", 100.0 * (1.0 - st.apposed)));
     }
     w
 }
@@ -1069,7 +1224,8 @@ impl Tool for StentTool {
     fn script(&mut self, cmd: &str, cx: &mut ToolCx) {
         // `end:x,y,z` (the nearest wall point), `clear`, `apply`, and the settings:
         // `diameter`, `length`, `straightness` / `stiffness` (%), `ends:g0|g1|g2`, `blend` (both
-        // ends) / `blend1` / `blend2`, `covered:on|off`, `remesh:on|off`, `inplace:on|off`, and
+        // ends) / `blend1` / `blend2`, `covered:on|off`, `remesh:on|off`, `inplace:on|off`,
+        // `wall:deform|join`, `spread` (mm), `struts:on|off`, `pattern:rings|braided`, and
         // `way:x,y,z` (follow the way on at a fork nearest the point).
         let (key, val) = cmd.split_once(':').unwrap_or((cmd, ""));
         let num = val.parse::<f64>().ok();
@@ -1127,6 +1283,10 @@ impl Tool for StentTool {
             }
             "covered" => self.ui.covered = on,
             "remesh" => self.ui.remesh = on,
+            "wall" => self.ui.wall = if val == "join" { StentWall::Join } else { StentWall::Deform },
+            "spread" => self.ui.spread = num.unwrap_or(self.ui.spread).clamp(0.0, 10.0),
+            "struts" => self.ui.struts.on = on,
+            "pattern" => self.ui.struts.pattern = if val == "braided" { StrutPattern::Braided } else { StrutPattern::Rings },
             "inplace" => self.in_place = on,
             _ => {}
         }
@@ -1184,7 +1344,16 @@ impl Tool for StentTool {
         // Typed sizes stop following the ends, as in the panel.
         self.sized[0] |= changes.get("diameter").is_some();
         self.sized[1] |= changes.get("length").is_some();
-        self.ui = StentUi { diameter: ui.diameter.clamp(0.5, 60.0), length: ui.length.clamp(1.0, 400.0), straightness: ui.straightness.clamp(0.0, 100.0), stiffness: ui.stiffness.clamp(0.0, 100.0), end_blend: ui.end_blend.map(|b| b.clamp(0.0, 40.0)), ..ui };
+        self.ui = StentUi {
+            diameter: ui.diameter.clamp(0.5, 60.0),
+            length: ui.length.clamp(1.0, 400.0),
+            straightness: ui.straightness.clamp(0.0, 100.0),
+            stiffness: ui.stiffness.clamp(0.0, 100.0),
+            end_blend: ui.end_blend.map(|b| b.clamp(0.0, 40.0)),
+            spread: ui.spread.clamp(0.0, 10.0),
+            struts: ui.struts.clamped(),
+            ..ui
+        };
         self.update(cx);
         Ok(())
     }
@@ -1231,6 +1400,13 @@ impl Tool for StentTool {
                     "narrowest_lumen_mm": {"before": round(2.0 * out.report.narrowest[0], 3), "after": round(2.0 * out.report.narrowest[1], 3)},
                     "sealed_openings": out.report.sealed_openings,
                     "removed_triangles": out.report.removed_triangles,
+                    "wall": if out.report.deformed { "deformed" } else if self.ui.covered { "covered" } else { "joined to the stent's tube" },
+                    "struts": out.report.struts.as_ref().map(|st| json!({
+                        "on_the_wall_percent": round(100.0 * st.apposed, 1),
+                        "length_mm": round(st.length, 1),
+                        "raised_vertices": st.raised,
+                        "added_triangles": st.added_triangles,
+                    })),
                     "new_crossings": out.crossings,
                     "warnings": warnings(out),
                 })
@@ -1351,6 +1527,24 @@ impl Tool for StentTool {
         }
         ui.checkbox(&mut self.ui.covered, "Covered (stent graft)")
             .on_hover_text("The lumen along the stent becomes the stent's tube: wider wall (an aneurysm, a dilated stretch) is narrowed to the stent's diameter, and side branches opening along it are sealed off and removed");
+        if !self.ui.covered {
+            ui.horizontal(|ui| {
+                ui.label("Wall");
+                ui.selectable_value(&mut self.ui.wall, StentWall::Deform, "Deform")
+                    .on_hover_text("The wall the stent touches is pushed onto it, past each end easing out over the end blend, and the wall next to it bends with it as an elastic shell on the tissue around it (see Wall spread). The wall keeps its vertices where it is not remeshed");
+                ui.selectable_value(&mut self.ui.wall, StentWall::Join, "Join the tube")
+                    .on_hover_text("The stent's tube is joined to the lumen (a mesh union): wall the stent opens takes the tube's surface, and the wall around it stays exactly as it was");
+            });
+            if self.ui.wall == StentWall::Deform {
+                ui.add(egui::Slider::new(&mut self.ui.spread, 0.0..=10.0).suffix(" mm").text("Wall spread"))
+                    .on_hover_text("How far the wall beside what the stent pushes bends with it (a shell's bending length, about √(radius × wall thickness): 1–2 mm for a stiff dural sinus, more for a compliant vein): where the stent stops touching the wall (a flat sinus's wings, a bulge, a branch's mouth) the wall rounds off smoothly instead of creasing, dipping slightly inside its old place just beyond, as a shell does. How far past the ends the push reaches is the end blend. 0: only wall the stent pushes moves");
+            }
+        }
+        ui.checkbox(&mut self.ui.struts.on, "Strut texture")
+            .on_hover_text("Raise the stent's struts on the lumen, for flow near the wall. The wall is refined along the struts (edges a third of a strut's width): slower, and many more triangles. Struts floating in a lumen wider than the stent are left out (the readout says how much)");
+        if self.ui.struts.on {
+            ui.indent("stent_struts", |ui| struts_panel(ui, &mut self.ui.struts, self.ui.covered));
+        }
         ui.checkbox(&mut self.ui.remesh, "Remesh the reshaped wall").on_hover_text("Even triangles over the reshaped region (recommended for CFD)");
         ui.checkbox(&mut self.in_place, "Edit in place").on_hover_text("Reshape this object itself; otherwise the result is a new object (this one is hidden)");
         self.update(cx);
@@ -1364,6 +1558,10 @@ impl Tool for StentTool {
             ui.label(format!("Stent axis between the ends: {:.1} mm (centerline {:.1} mm)", pl.path_length, pl.centerline_length));
             ui.label(format!("Reaches {} end 1 and {} end 2", past(a), past(b)));
             ui.label(format!("Narrowest lumen ⌀ {:.2} → {:.2} mm", 2.0 * out.report.narrowest[0], 2.0 * out.report.narrowest[1]));
+            if let Some(st) = &out.report.struts {
+                ui.label(format!("Struts: {:.0} mm, {:.0} % on the wall; {} triangles added", st.length, 100.0 * st.apposed, st.added_triangles))
+                    .on_hover_text("How much of the struts' length lies on the wall: the rest floats in a lumen wider than the stent (malapposed), which the lumen's surface cannot show");
+            }
             let sealed = sealed_text(&out.report);
             if !sealed.is_empty() {
                 ui.label(sealed.trim_start_matches("; "));
@@ -1433,15 +1631,24 @@ impl Tool for StentTool {
         let count = ((pl.length / (0.75 * pl.radius).max(0.25)).round() as usize).clamp(4, 200);
         let rings = pl.rings(24, count);
         for (j, ring) in rings.iter().enumerate() {
+            // With struts drawn, only the stent's ends.
+            if !out.struts.is_empty() && j != 0 && j != count {
+                continue;
+            }
             let c = if j == 0 || j == count { Vec4::new(1.0, 0.75, 0.3, 1.0) } else { colour };
             for i in 0..ring.len() {
                 ov.line(ring[i], ring[(i + 1) % ring.len()], c);
             }
         }
-        for i in (0..24).step_by(3) {
-            for w in rings.windows(2) {
-                ov.line(w[0][i], w[1][i], colour);
+        if out.struts.is_empty() {
+            for i in (0..24).step_by(3) {
+                for w in rings.windows(2) {
+                    ov.line(w[0][i], w[1][i], colour);
+                }
             }
+        }
+        for l in &out.struts {
+            ov.line(l[0], l[1], colour);
         }
         let axis: Vec<DVec3> = (0..pl.s.len()).filter(|&i| (0.0..=pl.length).contains(&pl.s[i])).map(|i| pl.axis[i]).collect();
         for w in axis.windows(2) {
@@ -1555,10 +1762,15 @@ mod tests {
         assert!((trace.span - (b0 - a0)).abs() < 0.6, "span {} vs {}", trace.span, b0 - a0);
         // Straightened across the bend, the vessel turns back onto its course within the end
         // blend: a longer one for a smooth wall.
-        for (ui, label) in [
-            (StentUi { length: 30.0, ..Default::default() }, "bare, half straight"),
-            (StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, end_blend: [8.0; 2], ..Default::default() }, "bare, straight"),
-            (StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, covered: true, stiffness: 50.0, end_blend: [16.0; 2], ..Default::default() }, "covered, straight"),
+        // (Deformed, a vessel straightened hard across the bend keeps the crease the
+        // straightening leaves at the stent's ends, where it turns back, and the remesh
+        // sharpens it: some 60–70° here, but no fold. Joined, the tube's flare covers it.)
+        for (ui, label, crease) in [
+            (StentUi { length: 30.0, ..Default::default() }, "bare, half straight", 30.0),
+            (StentUi { length: 30.0, wall: StentWall::Join, ..Default::default() }, "bare, half straight, joined", 30.0),
+            (StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, end_blend: [8.0; 2], wall: StentWall::Join, ..Default::default() }, "bare, straight, joined", 30.0),
+            (StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, end_blend: [8.0; 2], ..Default::default() }, "bare, straight", 80.0),
+            (StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, covered: true, stiffness: 50.0, end_blend: [16.0; 2], ..Default::default() }, "covered, straight", 30.0),
         ] {
             let key = StentKey { sections: 1, ui };
             let (out, pl, rep, crossings) = StentTool::build(&m, &trace, [sections[0].stent(), sections[1].stent()], &key).unwrap();
@@ -1568,7 +1780,7 @@ mod tests {
             let [a, b] = pl.overhang();
             assert!((a - b).abs() < 1e-6 && a > 0.0, "{label}: centred ({a:.3} / {b:.3})");
             assert_eq!(crossings, 0, "{label}");
-            assert!(bend < 30.0, "{label}: {bend:.1}°");
+            assert!(bend < crease, "{label}: {bend:.1}°");
             let want = 4.0 + (ui.stiffness / 100.0) * 4.0;
             assert!(2.0 * rep.narrowest[1] > want - 0.3, "{label}: {:?}", rep.narrowest);
             assert_eq!(mm_core::topology::boundary_loops(&out).len(), 2, "{label}");
@@ -1580,7 +1792,7 @@ mod tests {
         let ui = StentUi { length: 30.0, straightness: 100.0, continuity: EndContinuity::G0, ..Default::default() };
         let (mesh, placement, report, crossings) = StentTool::build(&m, &trace, [sections[0].stent(), sections[1].stent()], &StentKey { sections: 1, ui }).unwrap();
         assert_eq!(changed_past_the_end_blend(&m, &mesh, &placement).0, 0);
-        let out = StentOut { source: Arc::new(m.clone()), mesh, placement, report, crossings };
+        let out = StentOut { source: Arc::new(m.clone()), mesh, placement, report, crossings, struts: Vec::new() };
         assert!(warnings(&out).iter().any(|w| w.contains("lengthen that end's blend")), "{:?}", warnings(&out));
     }
 
@@ -2219,6 +2431,7 @@ mod tests {
     /// what changed, and how far past the end blend (counts and distances only).
     /// POLYMIX_STENT_BIN=<objects/N.bin>, POLYMIX_STENT_CASE="x,y,z,nx,ny,nz,d;x,y,z,nx,ny,nz,d;
     /// diameter,length,straightness,continuity(0/1/2),stiffness,end_blend[,remesh 0/1[,covered 0/1]]"
+    /// (and POLYMIX_STENT_WALL=join for the tube joined rather than the wall deformed).
     #[test]
     #[ignore]
     fn stent_moves_on_a_real_mesh() {
@@ -2233,7 +2446,7 @@ mod tests {
         let sections = [sec(&parts[0]), sec(&parts[1])];
         let s = &parts[2];
         let continuity = match s[3] as i32 { 0 => EndContinuity::G0, 2 => EndContinuity::G2, _ => EndContinuity::G1 };
-        let ui = StentUi { diameter: s[0], length: s[1], straightness: s[2], continuity, stiffness: s[4], end_blend: [s[5]; 2], remesh: s.get(6).is_none_or(|&x| x != 0.0), covered: s.get(7).is_some_and(|&x| x != 0.0) };
+        let ui = StentUi { diameter: s[0], length: s[1], straightness: s[2], continuity, stiffness: s[4], end_blend: [s[5]; 2], remesh: s.get(6).is_none_or(|&x| x != 0.0), covered: s.get(7).is_some_and(|&x| x != 0.0), wall: if std::env::var("POLYMIX_STENT_WALL").is_ok_and(|w| w == "join") { StentWall::Join } else { StentWall::Deform }, ..Default::default() };
         let t0 = Instant::now();
         let trace = trace_vessel(&m, &sections).unwrap();
         eprintln!("traced in {:.1} s: span {:.1} mm, {} path points, {} owner vertices", t0.elapsed().as_secs_f64(), trace.span, trace.path.points.len(), trace.owner.iter().filter(|&&o| o).count());
