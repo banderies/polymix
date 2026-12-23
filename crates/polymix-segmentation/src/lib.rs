@@ -2161,16 +2161,21 @@ impl SegmentationWorkspace {
         let full = ui.available_rect_before_wrap();
         // The vessel's pane has its part of the area first, the views the rest.
         let (views, pane) = self.pane_split(full);
-        let Some(pane) = pane else { return self.views_in(ui, render_state) };
-        ui.scope_builder(egui::UiBuilder::new().max_rect(views).id_salt("segmentation.views"), |ui| self.views_in(ui, render_state));
-        self.pane_ui(ui, pane, full);
+        if let Some(pane) = pane {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(views).id_salt("segmentation.views"), |ui| self.views_in(ui, render_state));
+            self.pane_ui(ui, pane, full);
+        } else {
+            self.views_in(ui, render_state);
+        }
+        if self.volume.is_some() && self.state.is_some() {
+            self.drive_pictures(ui.ctx());
+        }
     }
 
     /// The slice and 3D views in the space of `ui`.
     fn views_in(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
         if self.side_by_side() {
-            self.pair_ui(ui, render_state);
-            return self.drive_pictures(ui.ctx());
+            return self.pair_ui(ui, render_state);
         }
         let full = ui.available_rect_before_wrap();
         // Axial, 3D, sagittal and coronal as the layout places them; or one of them filling
@@ -2206,7 +2211,6 @@ impl SegmentationWorkspace {
         if let Some(at) = toggle {
             self.maximized = if self.maximized.is_some() { None } else { Some(at) };
         }
-        self.drive_pictures(ui.ctx());
     }
 
     /// The Move tool has the slice views' left button.

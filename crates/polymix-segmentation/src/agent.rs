@@ -798,7 +798,7 @@ pub fn actions() -> Vec<Action> {
             "Save or copy a picture of the views as they are on the screen, without the buttons over them. Only with Hide identifiers on. Taken in the next frames: app_wait, then segmentation_state last_picture gives the file's name and size, or why there is none",
             {
                 let mut args = polymix_workspace::pictures::agent_args();
-                args["view"] = arg::choice(&["axial", "sagittal", "coronal", "3d", "all"], "Which view (default all, as they are laid out)");
+                args["view"] = arg::choice(&["axial", "sagittal", "coronal", "3d", "vessel", "all"], "Which view (default all, as they are laid out); vessel: the vessel straightened, its course and its diameters, while vessel_view shows them");
                 args["scan"] = arg::integer("Side by side: the view of scan 1 or 2 (default: the one in use)");
                 args
             },
