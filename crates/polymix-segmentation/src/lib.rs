@@ -1965,10 +1965,10 @@ impl SegmentationWorkspace {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(if moving && !over_3d {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
-                } else if over_3d {
-                    "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if let Some(m) = self.points.mouse_hint() {
                     m
+                } else if over_3d {
+                    "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if self.vessels.placing {
                     "Click: place an end of the centerline · Drag one: move it · Right-click it: delete · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
                 } else if let Some(m) = self.measure.mouse_hint().filter(|_| !over_3d) {

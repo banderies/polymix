@@ -25,9 +25,7 @@ pub(crate) enum Set {
 /// How near the pointer has to be (screen points), and how near the slice (in slices): one that
 /// shows faintly from another slice does not keep a new one from being placed over it.
 const NEAR: f32 = 8.0;
-const ON_SLICE: f64 = 0.5;
-/// (No click places a matched point: each is to be had wherever it is drawn.)
-pub(crate) const MATCH_ON_SLICE: f64 = 1.5;
+pub(crate) const ON_SLICE: f64 = 0.5;
 /// A press that moves less than this is a click.
 const STILL: f32 = 4.0;
 
@@ -61,6 +59,8 @@ pub(crate) struct Points {
     /// The measurement selected last: one selected since takes the selection from the points.
     measured: Option<usize>,
     held: Option<Held>,
+    /// The pointer is on the other scan's landmark (a ring).
+    ring: bool,
     /// The right click this frame was a point's.
     pub took_right_click: bool,
 }
@@ -77,7 +77,9 @@ impl Points {
     }
 
     pub fn mouse_hint(&self) -> Option<&'static str> {
-        let set = self.held.as_ref().map(|h| h.set).or(self.hot.map(|h| h.0))?;
+        let Some(set) = self.held.as_ref().map(|h| h.set).or(self.hot.map(|h| h.0)) else {
+            return self.ring.then_some("The other scan's point · Click: put the crosshair here, to mark its match · Right-click: delete it in both scans");
+        };
         Some(match set {
             Set::Markers | Set::Ends => "Click: select the point (Backspace deletes it) · Drag: move it · Right-click: delete it",
             Set::Matches => "Click: select the point · Drag: move it in this scan · Right-click or, once selected, Backspace: delete it in both scans",
@@ -112,10 +114,6 @@ pub(crate) fn ring(painter: &egui::Painter, at: Pos2, r: f32, out: f32) {
         painter.circle_stroke(at, r + 2.5, egui::Stroke::new(3.0, egui::Color32::from_black_alpha((140.0 * out) as u8)));
         painter.circle_stroke(at, r + 2.5, egui::Stroke::new(1.5, egui::Color32::from_white_alpha((255.0 * out) as u8)));
     }
-}
-
-fn on_slice(set: Set) -> f64 {
-    if set == Set::Matches { MATCH_ON_SLICE } else { ON_SLICE }
 }
 
 impl SegmentationWorkspace {
@@ -198,7 +196,7 @@ impl SegmentationWorkspace {
             let near = move |(k, v): (usize, DVec3)| {
                 let (at, off) = map.project(v);
                 let d = at.distance(p);
-                (off.abs() <= on_slice(set) && d <= NEAR).then_some(((set, k), d))
+                (off.abs() <= ON_SLICE && d <= NEAR).then_some(((set, k), d))
             };
             self.points_of(set).into_iter().enumerate().filter_map(near)
         };
@@ -213,6 +211,23 @@ impl SegmentationWorkspace {
         }
         let near = |(k, v): (usize, DVec3)| project(v).map(|at| (k, at.distance(p))).filter(|n| n.1 <= NEAR);
         self.match_points(!self.scans.editing_second as usize).into_iter().enumerate().filter_map(near).min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
+    }
+
+    fn ring_on(&self, map: &ViewMap, p: Pos2) -> Option<usize> {
+        self.ring_at(p, |v| Some(map.project(v)).filter(|n| n.1.abs() <= ON_SLICE).map(|n| n.0))
+    }
+
+    /// `p` is on the handle that moves the MPR planes' centre, which goes before a point that is
+    /// only there to be moved: a landmark just added lies right under it.
+    fn on_centre(&self, map: &ViewMap, p: Pos2) -> bool {
+        let Some(s) = self.state.as_ref().filter(|s| s.mpr && self.crosshair && self.info) else { return false };
+        let placing = self.vessels.placing || self.effect.is_some_and(|e| e.takes_points());
+        !placing && map.project(s.cursor).0.distance(p) <= polymix_imaging::mpr::NEAR_CENTRE
+    }
+
+    /// The matched points can be moved in the views now: no tool has the mouse, and they show.
+    pub(crate) fn matches_free(&self) -> bool {
+        self.point_sets().contains(&Set::Matches)
     }
 
     /// The point drawn nearest to `p` in the 3D view in `rect`.
@@ -254,7 +269,8 @@ impl SegmentationWorkspace {
         if self.points.held.is_none() && ctx.input(|i| !i.pointer.any_down() || i.pointer.any_pressed()) {
             let p = ctx.pointer_hover_pos().filter(|_| !ctx.input(|i| i.modifiers.any()));
             let over = self.points.over.zip(p).filter(|(m, p)| m.rect.contains(*p));
-            self.points.hot = over.and_then(|(m, p)| self.point_at(&m, p));
+            self.points.hot = over.and_then(|(m, p)| self.point_at(&m, p).filter(|_| !self.on_centre(&m, p)));
+            self.points.ring = self.points.hot.is_none() && !self.measure.on_one() && over.is_some_and(|(m, p)| self.ring_on(&m, p).is_some());
             self.points.hot_3d = false;
             if let Some(p) = p.filter(|p| self.points.over_3d && rect_3d.contains(*p)) {
                 self.points.hot = self.point_at_3d(rect_3d, p).map(|n| n.0);
@@ -277,7 +293,8 @@ impl SegmentationWorkspace {
         let Some(ctx) = responses.first().map(|(_, r)| r.response.ctx.clone()).filter(|_| !self.point_sets().is_empty()) else { return };
         let right = responses.iter().filter(|(_, r)| r.response.secondary_clicked()).find_map(|(_, r)| Some((r.map, r.response.interact_pointer_pos()?)));
         if let Some((m, p)) = right {
-            let ring = || self.ring_at(p, |v| Some(m.project(v)).filter(|n| n.1.abs() <= MATCH_ON_SLICE).map(|n| n.0)).map(|k| (Set::Matches, k));
+            // (A measurement there is what the pointer is on: the click is its menu's.)
+            let ring = || self.ring_on(&m, p).filter(|_| !self.measure.on_one()).map(|k| (Set::Matches, k));
             if let Some((set, k)) = self.point_at(&m, p).or_else(ring) {
                 self.delete_point(set, k);
                 self.points.took_right_click = true;
@@ -315,7 +332,7 @@ impl SegmentationWorkspace {
             }
         }
         let maps: Vec<ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
-        self.points.seen |= self.points.selected.is_some_and(|(set, k)| self.points_of(set).get(k).is_some_and(|&v| maps.iter().any(|m| m.project(v).1.abs() <= on_slice(set))));
+        self.points.seen |= self.points.selected.is_some_and(|(set, k)| self.points_of(set).get(k).is_some_and(|&v| maps.iter().any(|m| m.project(v).1.abs() <= ON_SLICE)));
         if self.points.busy() && self.points.over.is_some() {
             ctx.set_cursor_icon(if self.points.held.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
@@ -360,6 +377,9 @@ impl SegmentationWorkspace {
             self.points.hot = self.points.hot.filter(|_| self.points.hot_3d);
             self.hold(None, p, beside);
         }
+        if self.points.in_3d() && self.points.held.is_none() && r.hovered() {
+            r.ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
         let Some(h) = self.points.held.as_mut().filter(|h| h.map.is_none()) else { return false };
         if others {
             self.points.held = None;
@@ -390,7 +410,7 @@ impl SegmentationWorkspace {
         if self.info {
             self.paint_matches(|v, draw| {
                 if let Some(at) = project(v) {
-                    draw(&painter, at);
+                    draw(&painter, at, true);
                 }
             });
         }
