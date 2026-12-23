@@ -7,6 +7,7 @@
 //! workspace, so the two cannot break each other.
 
 mod agent;
+mod picture;
 mod prepare;
 mod preview;
 mod viewer;
@@ -121,7 +122,7 @@ pub struct VolumeWorkspace {
     show: Show,
     search: String,
     hide_ids: bool,
-    privacy: Privacy,
+    privacy: Arc<Privacy>,
     /// Always hiding: what agents get, whatever the window shows.
     agent_privacy: Arc<Privacy>,
     preview: Option<Preview>,
@@ -156,7 +157,7 @@ impl VolumeWorkspace {
             show: Show { images: true, labels: true, other: false },
             search: String::new(),
             hide_ids,
-            privacy: Privacy::new(hide_ids, None),
+            privacy: Arc::new(Privacy::new(hide_ids, None)),
             agent_privacy: Arc::new(Privacy::new(true, None)),
             preview: None,
             script: VecDeque::new(),
@@ -222,7 +223,7 @@ impl VolumeWorkspace {
                 });
                 self.viewer.catalog_changed_with(&index);
                 self.selection = keep.map_or(Selection::None, Selection::Volume);
-                self.privacy = Privacy::new(self.hide_ids, Some(&c)).and(&self.privacy);
+                self.privacy = Arc::new(Privacy::new(self.hide_ids, Some(&c)).and(&self.privacy));
                 self.agent_privacy = Arc::new(Privacy::new(true, Some(&c)).and(&self.agent_privacy));
                 self.catalog = Some(Arc::new(c));
             }
@@ -372,9 +373,15 @@ impl VolumeWorkspace {
         Arc::new(move |s: &str| p.path(s))
     }
 
+    /// Masks patients' names and IDs in texts shown in the window, as *Hide identifiers* is set.
+    pub fn shown_mask(&self) -> Arc<dyn Fn(&str) -> String + Send + Sync> {
+        let p = self.privacy.clone();
+        Arc::new(move |s: &str| p.path(s))
+    }
+
     fn set_hide(&mut self, hide: bool) {
         self.hide_ids = hide;
-        self.privacy = Privacy::new(hide, self.catalog.as_deref()).and(&self.privacy);
+        self.privacy = Arc::new(Privacy::new(hide, self.catalog.as_deref()).and(&self.privacy));
     }
 
     fn kind_shown(&self, k: Kind) -> bool {
@@ -429,6 +436,12 @@ impl VolumeWorkspace {
                 }
             }
             "vol.viewer" => self.viewer.open = arg != "off",
+            "vol.picture" => {
+                let label = self.privacy.path(self.viewer.name());
+                if let Err(e) = self.viewer.picture_step(arg, &label) {
+                    log::warn!("vol.picture: {e}");
+                }
+            }
             "vol.search" => self.search = arg.to_string(),
             // vol.prepare:op=resample,spacing=1 (vol.n4:… is op=n4) — on the previewed volume.
             "vol.prepare" | "vol.n4" => {
@@ -848,6 +861,7 @@ impl VolumeWorkspace {
             let key = ChoicesKey { catalog: Arc::downgrade(&c), volume: k, hide_ids: self.hide_ids };
             self.viewer_choices = (Some(key), self.overlay_choices(&c.volumes[k]));
         }
+        self.viewer.pictures.home = self.viewer.shown_index().and_then(|k| self.derived_dir_for(c.volumes.get(k)?));
         // Its errors name files, whose paths may hold patients' names.
         if let Some(pick) = self.viewer.ui_with(ui, &label, &self.viewer_choices.1, &|e| self.privacy.path(e)) {
             let (v, l) = self.viewer_choices.1[pick].clone();
@@ -1066,6 +1080,7 @@ impl Workspace for VolumeWorkspace {
 
     fn tick(&mut self, ctx: &egui::Context, active: bool) {
         self.viewer.tick();
+        self.viewer.pictures.tick(ctx);
         if self.scan_soon && self.scan.is_none() {
             self.start_scan(ctx);
         }
@@ -1148,7 +1163,7 @@ impl Workspace for VolumeWorkspace {
     }
 
     fn script_idle(&self) -> bool {
-        self.script.is_empty() && self.scan.is_none() && !self.scan_soon && !self.preview.as_ref().is_some_and(|p| p.busy()) && !self.prepare.busy() && !self.viewer.busy()
+        self.script.is_empty() && self.scan.is_none() && !self.scan_soon && !self.preview.as_ref().is_some_and(|p| p.busy()) && !self.prepare.busy() && !self.viewer.busy() && !self.viewer.pictures.snaps.busy()
     }
 
     fn agent_tools() -> Vec<polymix_workspace::agent::AgentTool> {

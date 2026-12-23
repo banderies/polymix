@@ -145,6 +145,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "mesh_all_visible": st.mesh_all_visible,
         })),
         "undo": ws.seg.as_ref().map(|s| json!({"can_undo": s.can_undo(), "can_redo": s.can_redo()})),
+        "last_picture": ws.picture_state(),
         "display": {
             "opacity": round(ws.opacity as f64, 2),
             "crosshair": ws.crosshair,
@@ -785,6 +786,17 @@ pub fn actions() -> Vec<Action> {
             json!({"path": arg::text("Absolute path")}),
         )
         .required(&["path"]),
+        Action::new(
+            "picture",
+            "Save or copy a picture of the views as they are on the screen, without the buttons over them. Only with Hide identifiers on. Taken in the next frames: app_wait, then segmentation_state last_picture gives the file's name and size",
+            {
+                let mut args = polymix_workspace::pictures::agent_args();
+                args["view"] = arg::choice(&["axial", "sagittal", "coronal", "3d", "all"], "Which view (default all, as they are laid out)");
+                args["scan"] = arg::integer("Side by side: the view of scan 1 or 2 (default: the one in use)");
+                args
+            },
+        )
+        .destructive(),
         Action::new("go_to", "Move the crosshair, and so the slices shown, to a point", json!({"at": arg::point("RAS mm, or a voxel with in_voxels"), "in_voxels": in_voxels()})).required(&["at"]),
         Action::new(
             "display",
@@ -960,6 +972,9 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     }
     if action == "go_to" || action == "display" {
         return view(ws, action, a, &vol);
+    }
+    if action == "picture" {
+        return ws.picture_act(a, ctx);
     }
     if action == "view_3d" {
         return ws.view3d_act(a);

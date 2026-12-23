@@ -95,14 +95,18 @@ impl SegmentationWorkspace {
         // (Side by side there is one under each scan's: their menus stay their own.)
         let side = self.side_by_side().then_some(self.scans.editing_second);
         let of_both = side.map(|_| self.pair_zoom(k));
-        let (Some(vol), Some(state)) = (self.volume.clone(), &mut self.state) else { return };
+        if self.state.is_none() {
+            return;
+        }
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(52, 53, 57));
+        let inner = self.picture_button(ui, k, rect);
+        let (Some(vol), Some(state)) = (self.volume.clone(), &mut self.state) else { return };
+        let inner = inner.shrink2(egui::vec2(4.0, 1.0));
         let mut pick = None;
         let zoom = of_both.unwrap_or(self.views[k].nav.zoom);
         let slice_mm = vol.geometry.spacing[plane_axes(&vol.geometry, PLANES[k]).slice];
         let (mpr, turned, slab) = (state.mpr, state.frames.is_some(), state.slab);
         let text = |s: String| RichText::new(s).size(12.0).color(Color32::from_gray(225));
-        let inner = rect.shrink2(egui::vec2(4.0, 1.0));
         let place = side.map_or_else(|| egui::UiBuilder::new().id_salt(("segmentation.viewer_bar", k)), |n| egui::UiBuilder::new().scope_id(egui::Id::unique(("segmentation.viewer_bar", n, k))));
         ui.scope_builder(place.max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));

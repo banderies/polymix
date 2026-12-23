@@ -13,6 +13,7 @@ glam.workspace = true
 rayon.workspace = true
 log.workspace = true
 bytemuck = { version = "1.25", features = ["derive"] }
+png = "0.18"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

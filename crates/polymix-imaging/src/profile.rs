@@ -740,7 +740,7 @@ mod tests {
                 self.map = Some(r.map);
                 self.m.input(&self.vol, &[(Plane::Axial, r)]);
                 let maps = [self.map.unwrap()];
-                self.m.paint(ui, &self.vol, &maps, ui.ctx().pointer_hover_pos());
+                self.m.paint(ui, &self.vol, &maps, ui.ctx().pointer_hover_pos(), &str::to_string);
                 self.went = self.went.or(self.m.profile_ui(ui, &self.vol, &maps, &self.images));
             });
             self.texts.clear();

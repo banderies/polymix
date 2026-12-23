@@ -442,6 +442,11 @@ impl Measurement {
 
     /// What it measured, in words.
     pub fn text(&self) -> String {
+        self.text_with(&self.note)
+    }
+
+    /// [`Self::text`] with `note` for the text typed at it (identifiers in it masked).
+    fn text_with(&self, note: &str) -> String {
         let second = self.second.unwrap_or(0.0);
         let result = match self.tool {
             MeasureTool::Ruler | MeasureTool::Vertical => format!("{:.2} mm", self.value),
@@ -459,10 +464,10 @@ impl Measurement {
                 }
             },
         };
-        match (self.note.is_empty(), result.is_empty()) {
+        match (note.is_empty(), result.is_empty()) {
             (true, _) => result,
-            (false, true) => self.note.clone(),
-            (false, false) => format!("{}: {result}", self.note),
+            (false, true) => note.to_string(),
+            (false, false) => format!("{note}: {result}"),
         }
     }
 
@@ -473,8 +478,8 @@ impl Measurement {
         }
     }
 
-    /// As [`Self::text`], in the lines written beside it in the view.
-    fn lines(&self) -> String {
+    /// As [`Self::text_with`], in the lines written beside it in the view.
+    fn lines(&self, note: &str) -> String {
         let second = self.second.unwrap_or(0.0);
         let result = match (self.tool, &self.stats) {
             (MeasureTool::Ratio, _) => format!("{}\n{:.2} / {second:.2} mm", self.ratio(), self.value),
@@ -483,9 +488,9 @@ impl Measurement {
                 let size = s.volume_mm3.map_or_else(|| format!("{:.1} mm²", s.area_mm2), volume_text);
                 format!("{size}\nMean {} ± {}\nMin {}  Max {}", num(s.mean), num(s.sd), num(s.min as f64), num(s.max as f64))
             }
-            _ => return self.text(),
+            _ => return self.text_with(note),
         };
-        if self.note.is_empty() { result } else { format!("{}\n{result}", self.note) }
+        if note.is_empty() { result } else { format!("{note}\n{result}") }
     }
 
     /// Where it was made, in words.
@@ -1302,15 +1307,16 @@ impl Measurements {
     }
 
     /// Draw the measurements on the views showing their slices, and the one being made; and
-    /// the menu and the text field of the one they are open for.
-    pub fn paint(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], pointer: Option<Pos2>) {
+    /// the menu and the text field of the one they are open for. `mask` takes patients' names
+    /// out of the texts typed (*Hide identifiers*). Without a `pointer` nothing is lit up under it.
+    pub fn paint(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], pointer: Option<Pos2>, mask: &dyn Fn(&str) -> String) {
         self.seen = false;
         self.texts.clear();
         if self.hidden {
             (self.menu, self.hot) = (None, None);
             return;
         }
-        let hot = self.grab.as_ref().map(|g| (g.item, g.part)).or(self.hot);
+        let hot = self.grab.as_ref().map(|g| (g.item, g.part)).or(self.hot).filter(|_| pointer.is_some());
         for m in maps {
             let painter = ui.painter_at(m.rect);
             // On their slice in full; fainter within two slices of it.
@@ -1320,7 +1326,7 @@ impl Measurements {
                 let selected = self.selected == Some(k);
                 self.seen |= selected;
                 let colour = if hot.is_some() || selected { HOT } else { COLOUR };
-                let text = if self.typing.as_ref().is_some_and(|t| t.item == k) { String::new() } else { item.lines() };
+                let text = if self.typing.as_ref().is_some_and(|t| t.item == k) { String::new() } else { item.lines(&mask(&item.note)) };
                 let at = d.paint(&painter, &text, if off <= 0.5 { colour } else { colour.gamma_multiply(0.4) }, if selected { SELECTED_WIDTH } else { 1.5 }, hot.and_then(|h| h.1));
                 self.texts.extend(at.filter(|_| off <= 0.5).map(|r| (m.plane, k, r)));
             }
@@ -1333,7 +1339,7 @@ impl Measurements {
         } else if self.tool.is_some() && self.over.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        self.menu_ui(ui.ctx());
+        self.menu_ui(ui.ctx(), mask);
         self.typing_ui(ui.ctx());
     }
 
@@ -1375,7 +1381,7 @@ impl Measurements {
             if let Some((d, _)) = draft.shape(vol, m) {
                 let text = match tool {
                     MeasureTool::Sphere => format!("⌀ {:.1} mm", 2.0 * draft.value),
-                    _ => draft.lines(),
+                    _ => draft.lines(""),
                 };
                 d.paint(painter, &text, HOT, 1.5, None);
             }
@@ -1391,7 +1397,7 @@ impl Measurements {
     }
 
     /// The right-click menu.
-    fn menu_ui(&mut self, ctx: &egui::Context) {
+    fn menu_ui(&mut self, ctx: &egui::Context, mask: &dyn Fn(&str) -> String) {
         let Some((k, at, since)) = self.menu else { return };
         let Some(m) = self.items.get_mut(k) else {
             self.menu = None;
@@ -1419,7 +1425,7 @@ impl Measurements {
                 }
                 write = ui.button(if m.note.is_empty() { "Add a text…" } else { "Edit the text…" }).clicked();
                 if ui.button("Copy").on_hover_text("Its result, as text").clicked() {
-                    ui.ctx().copy_text(format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text()));
+                    ui.ctx().copy_text(format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text_with(&mask(&m.note))));
                     close = true;
                 }
                 delete = ui.button("Delete").on_hover_text("Or Backspace, while it is selected").clicked();
@@ -1539,8 +1545,8 @@ impl Measurements {
 
     /// The list of measurements, each with a button to remove it; Copy puts them on the
     /// clipboard as text. Returns where to go to see the one clicked (voxel coordinates, inside
-    /// the image of size `dims`).
-    pub fn list(&mut self, ui: &mut egui::Ui, dims: [usize; 3]) -> Option<DVec3> {
+    /// the image of size `dims`). `mask`: as for [`Self::paint`].
+    pub fn list(&mut self, ui: &mut egui::Ui, dims: [usize; 3], mask: &dyn Fn(&str) -> String) -> Option<DVec3> {
         if self.items.is_empty() {
             ui.weak("Measure ▾ (in the toolbar) has distances, angles, regions of interest and annotations for the slice views.");
             return None;
@@ -1555,7 +1561,7 @@ impl Measurements {
                 if m.tool == MeasureTool::Ruler && graph_button(ui, graphed == Some(k)).clicked() {
                     graph = Some(k);
                 }
-                let text = m.text();
+                let text = m.text_with(&mask(&m.note));
                 let line = format!("{} · {}{}{text}", m.tool.label(), m.place(), if text.is_empty() { "" } else { ": " });
                 let line = egui::RichText::new(line);
                 let line = if self.selected == Some(k) { line.strong() } else { line };
@@ -1579,7 +1585,7 @@ impl Measurements {
         }
         ui.horizontal(|ui| {
             if ui.button("Copy").clicked() {
-                let text: Vec<String> = self.items.iter().map(|m| format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text())).collect();
+                let text: Vec<String> = self.items.iter().map(|m| format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text_with(&mask(&m.note)))).collect();
                 ui.ctx().copy_text(text.join("\n"));
             }
             if ui.button("Clear").on_hover_text("Delete them all").clicked() {
@@ -1883,7 +1889,7 @@ mod tests {
                 self.map = Some(r.map);
                 let responses = [(Plane::Axial, r)];
                 self.m.input(&self.vol, &responses);
-                self.m.paint(ui, &self.vol, &[self.map.unwrap()], ui.ctx().pointer_hover_pos());
+                self.m.paint(ui, &self.vol, &[self.map.unwrap()], ui.ctx().pointer_hover_pos(), &str::to_string);
             });
         }
 

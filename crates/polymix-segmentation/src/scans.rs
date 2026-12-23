@@ -893,9 +893,9 @@ impl SegmentationWorkspace {
         if let Some(f) = fusion.filter(|_| !ours) {
             names.push((format!("+ {}", f.name), shows));
         }
-        let mut changed = false;
+        let (mut changed, slider) = (false, blended && !self.pictured());
         for m in maps {
-            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: blended.then_some(&mut fade) });
+            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: slider.then_some(&mut fade) });
         }
         if !changed {
             return;

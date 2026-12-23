@@ -74,6 +74,16 @@ pub fn actions() -> Vec<Action> {
                 "window_preset": arg::choice(&polymix_imaging::layers::CT_PRESETS.map(|p| p.0), "A CT window"),
             }),
         ),
+        Action::new(
+            "picture",
+            "Save or copy a picture of the viewer's views as they are on the screen. Only with Hide identifiers on. Taken in the next frames: app_wait, then volume_catalog viewer.last_picture gives the file's name and size",
+            {
+                let mut args = polymix_workspace::pictures::agent_args();
+                args["view"] = arg::choice(&["axial", "sagittal", "coronal", "all"], "Which view (default all, side by side as shown)");
+                args
+            },
+        )
+        .destructive(),
         Action::plain("cancel_scan", "Stop the scan running"),
         Action::new(
             "prepare",
@@ -160,6 +170,12 @@ fn act_now(ws: &mut VolumeWorkspace, action: &str, a: &Args, ctx: &egui::Context
                 None => {}
             }
             Ok(format!("Viewer {}", if ws.viewer.open { "shown" } else { "hidden" }))
+        }
+        "picture" => {
+            polymix_workspace::pictures::agent_allowed(ws.hide_ids)?;
+            let label = ws.privacy.path(ws.viewer.name());
+            ctx.request_repaint();
+            ws.viewer.picture_act(a, &label)
         }
         "select" => {
             let c = catalog(ws)?;
@@ -371,6 +387,7 @@ pub fn call(ws: &mut VolumeWorkspace, tool: &str, args: &Value) -> AgentReply {
             "slab": ws.viewer.state.as_ref().map(|s| json!({"mode": s.slab.mode.key(), "mm": s.slab.mm})),
             "compared_with": ws.viewer.state.as_ref().and_then(|s| s.fusion.as_ref()).map(|f| json!({"name": f.name, "mode": f.compare.key(), "opacity": round(f.opacity as f64, 2), "wipe": round(f.wipe as f64, 2), "showing_second": f.showing})),
             "measurements": ws.viewer.measure.items.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            "last_picture": ws.viewer.pictures.last.as_ref().map(|t| json!({"file": t.file, "copied": t.file.is_none(), "width": t.size[0], "height": t.size[1]})),
             "measurement_graphed": ws.viewer.measure.profiled(),
             "error": ws.viewer.error.as_ref().map(|e| polymix_workspace::guard::scrub_paths(e)),
         }),

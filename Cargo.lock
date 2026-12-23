@@ -2919,6 +2919,7 @@ dependencies = [
  "image",
  "log",
  "mm-volume",
+ "png",
  "rayon",
 ]
 

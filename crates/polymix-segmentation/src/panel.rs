@@ -36,7 +36,8 @@ impl SegmentationWorkspace {
         let n = self.measure.items.len();
         fold(ui, "segmentation.measurements", if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }, false, |ui| {
             let dims = self.volume.as_ref().map_or([1; 3], |v| v.dims);
-            if let Some(at) = self.measure.list(ui, dims) {
+            let mask = self.pictures.mask.clone();
+            if let Some(at) = self.measure.list(ui, dims, &*mask) {
                 self.go_to_measurement(self.measure.selected(), at);
             }
         });

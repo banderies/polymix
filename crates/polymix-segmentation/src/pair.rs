@@ -502,11 +502,11 @@ impl SegmentationWorkspace {
         let n = self.in_use();
         let Some(source) = &self.source else { return };
         let mut names = vec![(format!("{} · {}", n + 1, source.label), if live { 1.0 } else { 0.35 })];
-        let mut fade = None;
+        let (mut fade, slider) = (None, !self.pictured());
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             let blended = f.compare == polymix_imaging::Compare::Blend;
             names.push((format!("+ {}", f.name), if blended { f.opacity } else { 1.0 }));
-            fade = blended.then_some(&mut f.opacity);
+            fade = (blended && slider).then_some(&mut f.opacity);
         }
         let mut changed = false;
         for m in maps {
@@ -526,14 +526,15 @@ impl SegmentationWorkspace {
 
     /// The 3D view's slider between the scans, with their names, clear of its controls.
     fn corner_3d(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if !rect.is_positive() || !self.info {
+        if !rect.is_positive() || !self.info_shown() {
             return;
         }
         let (a, b) = self.scan_labels();
         let fade = self.scans.look.fade;
         let names = [(format!("1 · {a}"), 1.0 - fade), (format!("2 · {b}"), fade)];
         let below = Rect::from_min_max(rect.min + vec2(0.0, 10.0), rect.max);
-        if layers::view_corner(ui, "3d", below, layers::Corner { names: &names, fade: Some(&mut self.scans.look.fade) }) {
+        let slider = !self.pictured();
+        if layers::view_corner(ui, "3d", below, layers::Corner { names: &names, fade: slider.then_some(&mut self.scans.look.fade) }) {
             ui.ctx().request_repaint();
         }
     }

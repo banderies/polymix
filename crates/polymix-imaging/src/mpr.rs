@@ -325,8 +325,9 @@ pub fn turned(mut frames: [Frame; 3], index: usize, angle: f64) -> [Frame; 3] {
 }
 
 /// Draw the view's frame, the lines and their handles; `hot`: what is under the pointer or
-/// being dragged.
-pub(crate) fn paint(ui: &egui::Ui, map: &ViewMap, scouts: &[Scout], state: &ViewState, busy: bool, hot: Option<Part>, grab: Option<&Grab>, pointer: Option<Pos2>) {
+/// being dragged. (No `handles`: only the lines and the slabs' faces.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint(ui: &egui::Ui, map: &ViewMap, scouts: &[Scout], state: &ViewState, busy: bool, handles: bool, hot: Option<Part>, grab: Option<&Grab>, pointer: Option<Pos2>) {
     let painter = ui.painter_at(map.rect);
     for s in scouts {
         let colour = mpr_colour(PLANES[s.other]);
@@ -348,6 +349,9 @@ pub(crate) fn paint(ui: &egui::Ui, map: &ViewMap, scouts: &[Scout], state: &View
             for n in [s.look, -s.look] {
                 painter.extend(Shape::dashed_line(&s.ends.map(|e| e + n * s.half), Stroke::new(1.0, colour), 5.0, 6.0));
             }
+        }
+        if !handles {
+            continue;
         }
         // Which way the other view looks: towards its line.
         let faint = Stroke::new(1.0, colour.gamma_multiply(0.6));
