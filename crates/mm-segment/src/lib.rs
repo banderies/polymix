@@ -3,9 +3,10 @@
 //! smoothing, hole filling), Gaussian and joint smoothing, hollowing, segment statistics,
 //! automatic thresholds, seeded segmentation (grow from seeds, watershed, fast marching),
 //! filling between slices, shapes drawn on slices, level sets and guided vessel
-//! segmentation, centerlines and cross-sections of a vessel, two lumens compared along a
-//! centerline, closed surface meshes of a mask for the Mesh workspace, and label-map files
-//! (NIfTI, 3D Slicer `.seg.nrrd`).
+//! segmentation, centerlines and cross-sections of a vessel, paths through its branches with
+//! the narrowings and lengths along them, two lumens compared along a centerline, closed
+//! surface meshes of a mask for the Mesh workspace, and label-map files (NIfTI, 3D Slicer
+//! `.seg.nrrd`).
 
 pub mod autothreshold;
 pub mod centerline;
@@ -18,6 +19,7 @@ pub mod levelset;
 pub mod mask;
 pub mod mesh;
 pub mod ops;
+pub mod path;
 #[cfg(test)]
 mod reference;
 mod region;
@@ -35,5 +37,6 @@ pub use io::{write_nifti, write_seg_nrrd, SegmentInfo};
 pub use levelset::{guided_vessel, level_set, level_set_with, FeatureMap, LevelSetParams};
 pub use mask::{Connectivity, Mask};
 pub use mesh::{mask_to_mesh, MeshParams};
+pub use path::{at_junctions, joined, joined_sections, narrowing, route, smallest_between, stretch, DiameterOf, Leg, Narrowing, PathFrame, PathStart, ReferenceRule, Stretch, VesselPath};
 pub use smooth::{gaussian, hollow, joint_smooth, HollowSide};
 pub use stats::{segment_stats, SegmentStats};

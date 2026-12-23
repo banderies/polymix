@@ -967,35 +967,63 @@ pub(crate) struct Place {
     pub radius: f64,
 }
 
-/// Places every `step` mm along `branch` from its first point (none for fewer than 2 points).
-pub(crate) fn places(branch: &Branch, step: f64, smallest: f64) -> Vec<Place> {
-    let pts: Vec<DVec3> = branch.points.iter().map(|p| DVec3::from(p.ras)).collect();
-    if pts.len() < 2 {
-        return Vec::new();
+/// A line through the vessel by its arc length: the points of a branch, or of several joined
+/// ([`crate::path`]). Every plane across a vessel is placed by this one, so a plane shown at a
+/// place and the plane measured there are the same.
+#[derive(Clone)]
+pub(crate) struct Along {
+    pub pts: Vec<DVec3>,
+    /// Each point's distance from the first along the line, mm.
+    pub arc: Vec<f64>,
+    pub radii: Vec<f64>,
+}
+
+impl Along {
+    /// `None` for fewer than 2 points.
+    pub fn new(points: &[CenterlinePoint]) -> Option<Self> {
+        if points.len() < 2 {
+            return None;
+        }
+        let pts: Vec<DVec3> = points.iter().map(|p| DVec3::from(p.ras)).collect();
+        let mut arc = vec![0.0; pts.len()];
+        for i in 1..pts.len() {
+            arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
+        }
+        Some(Self { pts, arc, radii: points.iter().map(|p| p.radius_mm).collect() })
     }
-    let mut arc = vec![0.0; pts.len()];
-    for i in 1..pts.len() {
-        arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
+
+    pub fn length(&self) -> f64 {
+        self.arc[self.arc.len() - 1]
     }
-    let total = arc[pts.len() - 1];
-    // Position and radius at arc length `s`.
-    let at = |s: f64| -> (DVec3, f64) {
-        let s = s.clamp(0.0, total);
+
+    /// Position and radius at arc length `s`.
+    pub fn at(&self, s: f64) -> (DVec3, f64) {
+        let (pts, arc) = (&self.pts, &self.arc);
+        let s = s.clamp(0.0, self.length());
         let i = arc.partition_point(|&a| a <= s).clamp(1, pts.len() - 1);
         let span = arc[i] - arc[i - 1];
         let t = if span > 0.0 { (s - arc[i - 1]) / span } else { 0.0 };
-        (pts[i - 1].lerp(pts[i], t), branch.points[i - 1].radius_mm * (1.0 - t) + branch.points[i].radius_mm * t)
-    };
-    let count = (total / step + 1e-9).floor() as usize + 1;
-    let fallback = (pts[pts.len() - 1] - pts[0]).normalize_or(DVec3::Z);
+        (pts[i - 1].lerp(pts[i], t), self.radii[i - 1] * (1.0 - t) + self.radii[i] * t)
+    }
+
+    /// The line's direction at `s`: its chord over about a radius either side (at least two
+    /// `smallest`).
+    pub fn tangent(&self, s: f64, smallest: f64) -> DVec3 {
+        let h = self.at(s).1.max(2.0 * smallest);
+        let fallback = (self.pts[self.pts.len() - 1] - self.pts[0]).normalize_or(DVec3::Z);
+        (self.at(s + h).0 - self.at(s - h).0).normalize_or(fallback)
+    }
+}
+
+/// Places every `step` mm along `branch` from its first point (none for fewer than 2 points).
+pub(crate) fn places(branch: &Branch, step: f64, smallest: f64) -> Vec<Place> {
+    let Some(line) = Along::new(&branch.points) else { return Vec::new() };
+    let count = (line.length() / step + 1e-9).floor() as usize + 1;
     (0..count)
         .map(|k| {
             let s = k as f64 * step;
-            let (centre, radius) = at(s);
-            // Tangent over about a radius either side.
-            let h = radius.max(2.0 * smallest);
-            let normal = (at(s + h).0 - at(s - h).0).normalize_or(fallback);
-            Place { s, centre, normal, radius }
+            let (centre, radius) = line.at(s);
+            Place { s, centre, normal: line.tangent(s, smallest), radius }
         })
         .collect()
 }
@@ -1080,17 +1108,17 @@ pub fn stenosis(sections: &[CrossSection]) -> Option<(usize, f64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::f64::consts::PI;
     use std::time::Instant;
 
-    fn grid(dims: [usize; 3], spacing: [f64; 3]) -> Geometry {
+    pub(crate) fn grid(dims: [usize; 3], spacing: [f64; 3]) -> Geometry {
         Geometry::from_axes([dims[0], dims[1], dims[2], 1], spacing, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO)
     }
 
     /// The voxels whose centres (in mm) pass `inside`.
-    fn shape(dims: [usize; 3], spacing: [f64; 3], inside: impl Fn(DVec3) -> bool + Sync) -> Mask {
+    pub(crate) fn shape(dims: [usize; 3], spacing: [f64; 3], inside: impl Fn(DVec3) -> bool + Sync) -> Mask {
         let mut m = Mask::new(dims);
         let s = DVec3::from(spacing);
         m.data.par_iter_mut().enumerate().for_each(|(n, v)| {
@@ -1110,7 +1138,7 @@ mod tests {
         line.windows(2).map(|w| to_segment(p, w[0], w[1])).fold(f64::INFINITY, f64::min)
     }
 
-    fn run(m: &Mask, g: &Geometry, p: &CenterlineParams) -> Centerlines {
+    pub(crate) fn run(m: &Mask, g: &Geometry, p: &CenterlineParams) -> Centerlines {
         centerlines(m, g, p, &|_| true).unwrap()
     }
 
@@ -1150,6 +1178,54 @@ mod tests {
         }
     }
 
+    /// `places` as it was before the line was split out of it ([`Along`]).
+    fn places_before(branch: &Branch, step: f64, smallest: f64) -> Vec<Place> {
+        let pts: Vec<DVec3> = branch.points.iter().map(|p| DVec3::from(p.ras)).collect();
+        if pts.len() < 2 {
+            return Vec::new();
+        }
+        let mut arc = vec![0.0; pts.len()];
+        for i in 1..pts.len() {
+            arc[i] = arc[i - 1] + (pts[i] - pts[i - 1]).length();
+        }
+        let total = arc[pts.len() - 1];
+        let at = |s: f64| -> (DVec3, f64) {
+            let s = s.clamp(0.0, total);
+            let i = arc.partition_point(|&a| a <= s).clamp(1, pts.len() - 1);
+            let span = arc[i] - arc[i - 1];
+            let t = if span > 0.0 { (s - arc[i - 1]) / span } else { 0.0 };
+            (pts[i - 1].lerp(pts[i], t), branch.points[i - 1].radius_mm * (1.0 - t) + branch.points[i].radius_mm * t)
+        };
+        let count = (total / step + 1e-9).floor() as usize + 1;
+        let fallback = (pts[pts.len() - 1] - pts[0]).normalize_or(DVec3::Z);
+        (0..count)
+            .map(|k| {
+                let s = k as f64 * step;
+                let (centre, radius) = at(s);
+                let h = radius.max(2.0 * smallest);
+                let normal = (at(s + h).0 - at(s - h).0).normalize_or(fallback);
+                Place { s, centre, normal, radius }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn places_are_what_they_were_bit_for_bit() {
+        let (m, g, _) = y_shape();
+        let mut branches = run(&m, &g, &CenterlineParams::default()).branches;
+        // Too short, all in one place, and a point given twice.
+        let p = |x: f64, y: f64, r: f64| CenterlinePoint { voxel: [x, y, 0.0], ras: [x, y, 0.0], radius_mm: r };
+        for points in [vec![], vec![p(1.0, 2.0, 1.0)], vec![p(1.0, 2.0, 1.0); 3], vec![p(0.0, 0.0, 1.0), p(3.0, 1.0, 2.0), p(3.0, 1.0, 0.1), p(7.0, 5.0, 0.7)]] {
+            branches.push(Branch { points, parent: None, length_mm: 0.0 });
+        }
+        let bits = |v: &[Place]| -> Vec<[u64; 8]> { v.iter().map(|p| [p.s, p.centre.x, p.centre.y, p.centre.z, p.normal.x, p.normal.y, p.normal.z, p.radius].map(f64::to_bits)).collect() };
+        for b in &branches {
+            for (step, smallest) in [(1.0, 1.0), (0.37, 0.5), (2.3, 0.1)] {
+                assert_eq!(bits(&places(b, step, smallest)), bits(&places_before(b, step, smallest)));
+            }
+        }
+    }
+
     #[test]
     fn finds_a_narrowing() {
         let dims = [100, 29, 29];
@@ -1171,7 +1247,7 @@ mod tests {
         assert_eq!(stenosis(&s[..2]), None);
     }
 
-    fn y_shape() -> (Mask, Geometry, [DVec3; 4]) {
+    pub(crate) fn y_shape() -> (Mask, Geometry, [DVec3; 4]) {
         let dims = [72, 21, 84];
         let (base, fork, left, right) = (DVec3::new(36.0, 10.0, 6.0), DVec3::new(36.0, 10.0, 40.0), DVec3::new(14.0, 10.0, 76.0), DVec3::new(58.0, 10.0, 76.0));
         let m = shape(dims, [1.0; 3], |p| to_segment(p, base, fork).min(to_segment(p, fork, left)).min(to_segment(p, fork, right)) <= 4.0);

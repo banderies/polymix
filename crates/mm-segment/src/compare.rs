@@ -119,7 +119,7 @@ impl Station {
 
 /// The plane's axes: toward the head (superior) as far as the plane allows, or the front
 /// (anterior) where the plane is nearly level; and `normal ×` that.
-fn plane_axes(normal: DVec3) -> (DVec3, DVec3) {
+pub(crate) fn plane_axes(normal: DVec3) -> (DVec3, DVec3) {
     let s = DVec3::Z - normal * normal.z;
     let u = if s.length() > 0.3 { s } else { DVec3::Y - normal * normal.y };
     let u = u.normalize_or(normal.any_orthonormal_vector());
