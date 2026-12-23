@@ -776,9 +776,8 @@ impl SegmentationWorkspace {
 
     // ------------------------------------------------------------------ the toolbar
 
-    /// The toolbar's Side by side button (once two scans are open) and, with it on, what is shown
-    /// and how the scans are linked.
-    pub(crate) fn pair_controls(&mut self, ui: &mut egui::Ui) {
+    /// The toolbar's Side by side button, once two scans are open.
+    pub(crate) fn pair_button(&mut self, ui: &mut egui::Ui) {
         if !self.both_open() {
             return;
         }
@@ -787,9 +786,21 @@ impl SegmentationWorkspace {
             let r = self.set_side_by_side(!on);
             self.say_result(r);
         }
-        if !self.side_by_side() {
-            return;
+    }
+
+    /// Side by side, a row under the toolbar: which views are shown, and how the scans are linked.
+    /// (In a row of its own, so that what it says does not move the views.)
+    pub(crate) fn pair_row(&mut self, ui: &mut egui::Ui) {
+        if self.side_by_side() {
+            ui.horizontal(|ui| {
+                self.layout_controls(ui);
+                ui.separator();
+                self.link_controls(ui);
+            });
         }
+    }
+
+    fn layout_controls(&mut self, ui: &mut egui::Ui) {
         let pair = &mut self.scans.pair;
         let mut layout = pair.layout;
         egui::ComboBox::from_id_salt("segmentation.pair_layout").selected_text(layout.label()).width(90.0).show_ui(ui, |ui| {
@@ -806,7 +817,6 @@ impl SegmentationWorkspace {
         if (layout, plane) != (pair.layout, pair.plane) {
             pair.show(layout, plane);
         }
-        self.link_controls(ui);
     }
 
     /// Both scans' names at the head of the toolbar, side by side: the one in use is marked. As
@@ -1855,5 +1865,29 @@ mod tests {
         let at = rig.text("2 · CBCT");
         rig.click(at);
         assert!(rig.ws.title().contains("side by side, scan 2 in use"), "{} {:?}", rig.ws.title(), at);
+    }
+
+    #[test]
+    fn the_views_stay_put_whatever_the_link_says() {
+        for look in [Look::Current, Look::Sections, Look::Workbench] {
+            let mut rig = Rig::new(look);
+            rig.ws.set_side_by_side(true).unwrap();
+            rig.idle(4);
+            let was = rig.ws.scans.pair.rects;
+            let p = rig.view(1, 0).center();
+            rig.point(p);
+            rig.frame(vec![L_DOWN]);
+            assert!(rig.texts.iter().any(|t| t.0.contains("Not linked")), "{look:?}");
+            rig.wheel(p, 2.0);
+            assert_eq!(rig.ws.scans.pair.rects, was, "{look:?}");
+            rig.frame(vec![L_UP]);
+            rig.idle(2);
+            assert!(rig.texts.iter().any(|t| t.0.contains("mm apart")) && rig.ws.scans.pair.rects == was, "{look:?}");
+            // All of the toolbar is there at this width.
+            if look == Look::Current {
+                let at = rig.text("Smooth");
+                assert!(at.x < rig.size.x - 20.0, "{at}");
+            }
+        }
     }
 }

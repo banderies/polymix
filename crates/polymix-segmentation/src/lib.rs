@@ -1860,13 +1860,14 @@ impl SegmentationWorkspace {
                     }
                 });
             }
-            self.pair_controls(ui);
+            self.pair_button(ui);
             polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.toggle_value(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.separator();
             self.measure.tool_buttons(ui);
             ui.toggle_value(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");
         });
+        self.pair_row(ui);
         self.fusion_bar(ui);
     }
 
@@ -2019,6 +2020,8 @@ impl SegmentationWorkspace {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
                 } else if self.in_mpr() {
                     "MPR — lines: move the planes · dots: turn them · triangles: slab · M: back to 2D · R: straighten · Elsewhere, left drag: slices · Right drag: pan · Wheel: slices"
+                } else if self.side_by_side() {
+                    "Left drag: slices · Right drag: pan · Middle drag: zoom · Wheel: slices · Click: use this scan, move the crosshair · Double-click: this plane alone, or back · Hold L: move one scan alone"
                 } else {
                     "Left drag: slices · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Click: move the crosshair · Double-click: fill the view area / back to four views"
                 });
