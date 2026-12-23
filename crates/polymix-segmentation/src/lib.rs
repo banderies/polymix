@@ -99,6 +99,11 @@ impl Source {
     }
 }
 
+/// An image's value as the status bar writes it.
+fn value_text(value: f32) -> String {
+    if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.3}") }
+}
+
 /// Whether a volume's grid is `g`'s, so a segmentation of one fits the other (e.g. an
 /// N4-corrected copy of the same series).
 fn same_grid(g: &Geometry, v: Option<&Geometry>) -> bool {
@@ -2047,8 +2052,7 @@ impl SegmentationWorkspace {
                     if inside {
                         let (i, j, k) = (ijk[0] as usize, ijk[1] as usize, ijk[2] as usize);
                         let ras = v.geometry.world(DVec3::new(i as f64, j as f64, k as f64));
-                        let value = v.get(i, j, k);
-                        let value = if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.3}") };
+                        let value = value_text(v.get(i, j, k)) + &self.value_beside();
                         let segment = seg.and_then(|s| s.index_of(s.labels[v.index(i, j, k)]).map(|x| format!(" · {}", s.segments[x].name))).unwrap_or_default();
                         ui.label(format!("{} · voxel {i}, {j}, {k} · R {:.1}  A {:.1}  S {:.1} mm · value {value}{segment}", plane.label(), ras.x, ras.y, ras.z));
                     }
@@ -2062,7 +2066,7 @@ impl SegmentationWorkspace {
             let mouse = self.effect.and_then(|e| e.mouse()).filter(|_| tool || matches!(self.effect, Some(Effect::Islands)));
             let moving = self.scans.move_tool && self.scans.other.is_some();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(if moving && !over_3d && self.side_by_side() {
+                let hint = if moving && !over_3d && self.side_by_side() {
                     "Move: left drag moves the image under its crosshair, the other stays · ⇧ + left drag turns it · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if moving && !over_3d {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
@@ -2088,7 +2092,9 @@ impl SegmentationWorkspace {
                     "Left drag: slices · Right drag: pan · Middle drag: zoom · Wheel: slices · Click: use this scan, move the crosshair · Double-click: this plane alone, or back · Hold L: move one scan alone"
                 } else {
                     "Left drag: slices · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Click: move the crosshair · Double-click: fill the view area / back to four views"
-                });
+                };
+                // (Cut short where there is no room for it: all of it is in its tip.)
+                ui.add(egui::Label::new(egui::RichText::new(hint).weak()).truncate());
             });
         });
     }

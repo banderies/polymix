@@ -121,7 +121,7 @@ fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
     }
 }
 
-fn lines(s: &egui::Shape, out: &mut Vec<(egui::Color32, [Pos2; 2])>) {
+pub(crate) fn lines(s: &egui::Shape, out: &mut Vec<(egui::Color32, [Pos2; 2])>) {
     match s {
         egui::Shape::LineSegment { points, stroke } => out.push((stroke.color, *points)),
         egui::Shape::Vec(v) => v.iter().for_each(|s| lines(s, out)),

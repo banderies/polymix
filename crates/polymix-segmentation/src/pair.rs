@@ -15,6 +15,7 @@ use std::sync::{Arc, Weak};
 mod acts;
 mod kept;
 mod moving;
+mod pointer;
 pub(crate) use acts::with_args;
 
 /// What the scans are called over their views.
@@ -391,6 +392,7 @@ impl SegmentationWorkspace {
             moved |= self.link();
         }
         self.end_move(ui.ctx());
+        self.paint_pointer(ui);
         if moved {
             ui.ctx().request_repaint();
         }
@@ -1140,6 +1142,7 @@ pub(crate) mod tests {
         pub time: f64,
         pub size: egui::Vec2,
         pub texts: Vec<(String, Pos2)>,
+        pub lines: Vec<(Color32, [Pos2; 2])>,
     }
 
     fn texts(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
@@ -1166,7 +1169,7 @@ pub(crate) mod tests {
             ws.scans.set_pose(truth);
             ws.look.look = look;
             ws.message = None;
-            let mut rig = Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new() };
+            let mut rig = Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new() };
             rig.idle(3);
             rig
         }
@@ -1175,7 +1178,7 @@ pub(crate) mod tests {
         pub(in crate::pair) fn blank() -> Self {
             let ctx = egui::Context::default();
             let ws = SegmentationWorkspace::new(&ctx, None);
-            Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new() }
+            Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new() }
         }
 
         /// Side by side in `layout`, from the first frame.
@@ -1208,6 +1211,8 @@ pub(crate) mod tests {
             });
             self.texts.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut self.texts));
+            self.lines.clear();
+            out.shapes.iter().for_each(|s| crate::bench::lines(&s.shape, &mut self.lines));
         }
 
         pub(in crate::pair) fn idle(&mut self, n: usize) {
