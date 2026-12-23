@@ -1804,14 +1804,15 @@ impl SegmentationWorkspace {
         // The Overlay menu asks for its list as it opens (not every frame it is open).
         let was_open = std::mem::take(&mut self.overlay_menu_open);
         ui.horizontal(|ui| {
+            let paired = self.side_by_side();
+            if paired {
+                self.pair_heading(ui);
+            }
             let Some(src) = &self.source else {
                 ui.weak("No volume");
                 return;
             };
-            let paired = self.side_by_side();
-            if paired {
-                self.pair_heading(ui);
-            } else {
+            if !paired {
                 ui.label(egui::RichText::new(&src.label).strong());
             }
             if src.missing && !paired {
@@ -1977,7 +1978,10 @@ impl SegmentationWorkspace {
 
     fn status(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            match (&self.volume, self.hover) {
+            // (Side by side, the scan under the pointer may be the other.)
+            let beside = self.hover_beside();
+            let (volume, seg, hover) = beside.map_or((self.volume.as_ref(), self.seg.as_ref(), self.hover), |(v, seg, at)| (Some(v), seg, Some(at)));
+            match (volume, hover) {
                 (Some(v), Some((plane, p))) => {
                     let ijk = [p.x.round(), p.y.round(), p.z.round()];
                     let inside = (0..3).all(|a| ijk[a] >= 0.0 && (ijk[a] as usize) < v.dims[a]);
@@ -1986,7 +1990,7 @@ impl SegmentationWorkspace {
                         let ras = v.geometry.world(DVec3::new(i as f64, j as f64, k as f64));
                         let value = v.get(i, j, k);
                         let value = if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.3}") };
-                        let segment = self.seg.as_ref().and_then(|s| s.index_of(s.labels[v.index(i, j, k)]).map(|x| format!(" · {}", s.segments[x].name))).unwrap_or_default();
+                        let segment = seg.and_then(|s| s.index_of(s.labels[v.index(i, j, k)]).map(|x| format!(" · {}", s.segments[x].name))).unwrap_or_default();
                         ui.label(format!("{} · voxel {i}, {j}, {k} · R {:.1}  A {:.1}  S {:.1} mm · value {value}{segment}", plane.label(), ras.x, ras.y, ras.z));
                     }
                 }
@@ -2100,14 +2104,15 @@ impl SegmentationWorkspace {
         let on_point = live && self.points.busy();
         // (A measurement under the pointer has the left button too, to be dragged.)
         let measuring = self.measure.takes_left(&ctx, vol, !tool_drags && !on_point);
+        let swallow = live && self.scans.pair.swallow;
         let opts = SliceOptions {
-            left_drag_scrolls: !tool_drags && !measuring && !on_point,
+            left_drag_scrolls: !tool_drags && !measuring && !on_point && !swallow,
             crosshair: self.crosshair,
             smooth: self.smooth,
             brush_mm: matches!(effect, Some(Effect::Paint | Effect::Erase)).then(|| self.settings.as_ref().map_or(5.0, |s| if s.pixel_mode { 0.3 } else { s.brush_mm })),
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
             info: self.info,
-            held: on_point || self.measure.on_one(),
+            held: on_point || self.measure.on_one() || swallow,
             beside: side.map(|n| pair::NAMES[n]),
             slices_of: side.and_then(|n| self.other_slices(n)),
         };
@@ -2381,7 +2386,8 @@ impl Workspace for SegmentationWorkspace {
             Some(_) if self.scans.other.is_some() => {
                 let (a, b) = self.scan_labels();
                 let n = if self.scans.editing_second { 2 } else { 1 };
-                format!("Polymix — Volumes · {a} + {b} (scan {n} in the views){edited}")
+                let how = if self.side_by_side() { format!("side by side, scan {n} in use") } else { format!("scan {n} in the views") };
+                format!("Polymix — Volumes · {a} + {b} ({how}){edited}")
             }
             Some(s) => format!("Polymix — Volumes · {}{edited}", s.label),
             None => "Polymix — Volumes".into(),

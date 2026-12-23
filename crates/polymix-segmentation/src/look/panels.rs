@@ -496,6 +496,10 @@ impl SegmentationWorkspace {
     fn look_toolbar(&mut self, ui: &mut Ui) {
         let was_open = std::mem::take(&mut self.overlay_menu_open);
         ui.horizontal_wrapped(|ui| {
+            let paired = self.side_by_side();
+            if paired {
+                self.pair_heading(ui);
+            }
             let Some(src) = &self.source else {
                 ui.weak("No volume");
                 return;
@@ -508,10 +512,7 @@ impl SegmentationWorkspace {
                     about += &format!(" · first of {} volumes", src.volumes);
                 }
             }
-            let paired = self.side_by_side();
-            if paired {
-                self.pair_heading(ui);
-            } else {
+            if !paired {
                 title(ui, &src.label).on_hover_text(&about);
             }
             if let Some(v) = self.volume.as_ref().filter(|_| !paired) {

@@ -625,6 +625,10 @@ impl SegmentationWorkspace {
     /// Bring the other scan into the views (its segmentation, centerline and views come with
     /// it); the crosshair stays on the same anatomy, as the placement has it.
     pub(crate) fn switch_scan(&mut self) -> Result<String, String> {
+        // (Side by side it is in views of its own already, and nothing moves.)
+        if self.side_by_side() {
+            return self.activate_other();
+        }
         let to_other = self.scans.to_other_world();
         let at = match (&self.volume, &self.state) {
             (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),

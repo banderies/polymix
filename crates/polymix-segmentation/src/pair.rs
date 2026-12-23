@@ -178,6 +178,8 @@ pub(crate) struct Pair {
     strayed: bool,
     /// The scans these are.
     of: Option<[Weak<LoadedVolume>; 2]>,
+    /// The press that made this scan the one in use is not the tool's, until the button is up.
+    pub swallow: bool,
     /// They were drawn side by side, and what that left in the scans is to be put back.
     drawn: bool,
 }
@@ -203,6 +205,7 @@ impl Default for Pair {
             placed: true,
             strayed: false,
             of: None,
+            swallow: false,
             drawn: false,
         }
     }
@@ -295,7 +298,7 @@ impl SegmentationWorkspace {
             return;
         }
         let pair = &mut self.scans.pair;
-        (pair.drawn, pair.hover, pair.ids, pair.held) = (false, None, Default::default(), None);
+        (pair.drawn, pair.hover, pair.ids, pair.held, pair.swallow) = (false, None, Default::default(), None, false);
         let other = self.scans.other.as_mut().and_then(|o| Some((o.volume.as_ref()?, o.state.as_mut()?)));
         for (vol, s) in self.volume.as_ref().zip(self.state.as_mut()).into_iter().chain(other) {
             if std::mem::take(&mut s.resliced) {
@@ -313,6 +316,7 @@ impl SegmentationWorkspace {
         self.scans.pair.rects = cells.slices.map(|s| s.map(|c| if c.is_positive() { Rect::from_min_max(c.min + vec2(0.0, STRIP), c.max - vec2(0.0, mpr::BAR)) } else { Rect::NOTHING }));
         self.scans.pair.drawn = true;
         self.scans.pair.hover = None;
+        self.press_other(ui.ctx());
         let active = self.in_use();
         let own = self.scans.pair.rects[active];
         self.rects = [own[0], cells.view3d, own[1], own[2]];
@@ -320,6 +324,11 @@ impl SegmentationWorkspace {
             for c in side.iter().filter(|c| c.is_positive()) {
                 ui.painter().rect_filled(Rect::from_min_size(c.min, vec2(c.width(), STRIP)), 0.0, if n == active { IN_USE } else { NOT_IN_USE });
             }
+        }
+        // Both have the measuring tool in hand.
+        let tool = self.measure.tool;
+        if let Some(o) = self.scans.other.as_mut().filter(|o| o.measure.tool != tool) {
+            o.measure.choose(tool);
         }
         // What the keys, the panels and scripts changed goes to the other scan before either is
         // drawn, and what the mouse does in one before the other is.
@@ -372,6 +381,7 @@ impl SegmentationWorkspace {
             }
         }
         if live {
+            self.swallow_press(ui.ctx(), &mut show);
             self.slice_input(ui, &vol, &mut show);
         } else {
             self.measure.input(&vol, &show.responses);
@@ -379,6 +389,68 @@ impl SegmentationWorkspace {
         self.slice_overlays(ui, &vol, &show.maps, live);
         // (Indices into `rects`: the 3D view is second there.)
         show.toggle.map(|at| if at == 0 { 0 } else { at - 1 })
+    }
+
+    /// The left button pressed on a slice view of the scan not in use: it is from now on. The press
+    /// goes on as any other there (egui gave it to that view), unless the tool in hand would edit
+    /// or place something: what is edited has to be seen first.
+    fn press_other(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| i.pointer.primary_pressed() && !i.pointer.secondary_down() && !i.pointer.middle_down());
+        if !pressed || self.moving() {
+            return;
+        }
+        // (The view's own press: not one on its slider, nor on a menu or a window over it.)
+        let ids = self.scans.pair.ids[1 - self.in_use()];
+        if !ids.into_iter().flatten().any(|id| ctx.read_response(id).is_some_and(|r| r.is_pointer_button_down_on())) {
+            return;
+        }
+        match self.activate_other() {
+            Err(e) => self.say(e, false),
+            Ok(_) => {
+                let effect = self.effect.filter(|e| self.measure.tool.is_none() && self.settings.as_ref().is_some_and(|s| s.takes_left_button(*e)));
+                self.scans.pair.swallow = effect.is_some() || self.vessels.placing;
+                if self.scans.pair.swallow {
+                    let what = if self.vessels.placing { "to place an end".into() } else { effect.map_or_else(String::new, |e| format!("for {}", e.label())) };
+                    self.say(format!("{} in use · press again {what}", NAMES[self.in_use()]), false);
+                }
+            }
+        }
+    }
+
+    /// Make the other scan the one in use. Nothing in the views moves: each scan stays where it is
+    /// shown, and the tool in hand goes along.
+    pub(crate) fn activate_other(&mut self) -> Result<String, String> {
+        self.ready_to_place()?;
+        let (tool, placing) = (self.measure.tool, self.vessels.placing);
+        let to = self.scans.to_other_world();
+        self.swap_in()?;
+        self.vessels.placing = placing;
+        if self.measure.tool != tool {
+            self.measure.choose(tool);
+        }
+        if let Some(o) = self.scans.other.as_mut() {
+            o.vessels.placing = false;
+            // (A measurement half made, its menu, and the one selected.)
+            while o.measure.cancel_pending() {}
+            o.measure.deselect();
+            if let (Some(v), Some(ov)) = (&self.volume, &o.volume) {
+                self.view3d.adopt(v, &o.view3d, ov, to);
+            }
+        }
+        Ok(format!("{} is in use", NAMES[self.in_use()]))
+    }
+
+    /// While the press that changed the scan in use lasts ([`Pair::swallow`]), and as it is let go,
+    /// the views tell the tools nothing of it.
+    fn swallow_press(&mut self, ctx: &egui::Context, show: &mut crate::SliceShow) {
+        if !self.scans.pair.swallow {
+            return;
+        }
+        show.toggle = None;
+        for (_, r) in &mut show.responses {
+            (r.left_drag_voxel, r.clicked_voxel, r.tool_drag, r.double_clicked) = (None, None, None, false);
+        }
+        self.scans.pair.swallow = ctx.input(|i| i.pointer.primary_down());
     }
 
     /// The corners of one scan's slice views: its name, brighter for the scan in use (`live`),
@@ -739,8 +811,8 @@ impl SegmentationWorkspace {
 
     /// Both scans' names at the head of the toolbar, side by side: the one in use is marked. As
     /// wide whatever they are called, so that the views stay where they are.
-    pub(crate) fn pair_heading(&self, ui: &mut egui::Ui) {
-        let active = self.in_use();
+    pub(crate) fn pair_heading(&mut self, ui: &mut egui::Ui) {
+        let (active, mut chosen) = (self.in_use(), false);
         let other = self.scans.other.as_deref();
         for n in 0..2 {
             let (source, volume) = if n == active { (self.source.as_ref(), self.volume.as_ref()) } else { (other.and_then(|o| o.source.as_ref()), other.and_then(|o| o.volume.as_ref())) };
@@ -757,12 +829,22 @@ impl SegmentationWorkspace {
             }
             let size = vec2(NAME_WIDTH, ui.spacing().interact_size.y);
             let text = if n == active { RichText::new(name).strong() } else { RichText::new(name).weak() };
-            let label = ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_size(size);
-                ui.add(egui::Label::new(text).truncate())
-            });
-            label.inner.on_hover_text(about);
+            let label = ui.add_sized(size, egui::Button::selectable(n == active, text).truncate());
+            if label.on_hover_text(about + "\nClick to use it: the tools, the panels and the keys work on it (or click one of its views)").clicked() && n != active {
+                chosen = true;
+            }
         }
+        if chosen {
+            let r = self.activate_other();
+            self.say_result(r);
+        }
+    }
+
+    /// The scan, the segments and the point the pointer is on in the scan not in use.
+    pub(crate) fn hover_beside(&self) -> Option<(&Arc<LoadedVolume>, Option<&crate::Segmentation>, (Plane, DVec3))> {
+        let (n, plane, v) = self.scans.pair.hover.filter(|_| self.side_by_side())?;
+        let o = self.scans.other.as_deref().filter(|_| n != self.in_use())?;
+        Some((o.volume.as_ref()?, o.seg.as_ref(), (plane, v)))
     }
 
     /// Keeps the overlay bar's room while only the other scan has an image over it, so that the
@@ -1024,6 +1106,7 @@ mod tests {
         /// A drag in a few steps, `modifiers` held.
         fn drag(&mut self, from: Pos2, by: Vec2, button: PointerButton, modifiers: Modifiers) {
             self.point(from);
+            self.idle(1);
             let press = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers };
             let held = |ws: &mut Self, e| ws.frame(if modifiers.is_none() { vec![e] } else { vec![Event::ModifiersChanged(modifiers), e] });
             held(self, press(from, true));
@@ -1525,5 +1608,252 @@ mod tests {
             double(&mut rig, at);
             assert_eq!(rig.ws.scans.pair.layout, layout);
         }
+    }
+
+    /// How everything over and in the views looks: each view's place on the screen, sight, plane
+    /// and window.
+    fn seen(rig: &mut Rig) -> Vec<(Rect, Option<Sight>, DVec3, Option<[Frame; 3]>, bool, (f64, f64))> {
+        let rects = rig.ws.scans.pair.rects;
+        let sides = rig.ws.sides().unwrap();
+        let mut out = Vec::new();
+        for (n, s) in sides.into_iter().enumerate() {
+            for k in 0..3 {
+                let r = rects[n][k];
+                let sight = r.is_positive().then(|| s.views[k].sight(s.vol, s.state, r));
+                out.push((r, sight, s.state.cursor, s.state.frames, s.state.mpr, s.state.window));
+            }
+        }
+        out
+    }
+
+    fn labels(rig: &Rig) -> [Vec<u8>; 2] {
+        let (a, b) = rig.ws.seg_pair();
+        [a.unwrap().labels.clone(), b.unwrap().labels.clone()]
+    }
+
+    /// A point of plane `k` of scan `n`'s view over the vessels, away from the crosshair.
+    fn beside_middle(rig: &Rig, n: usize, k: usize) -> Pos2 {
+        rig.view(n, k).center() + vec2(37.0, 24.0)
+    }
+
+    #[test]
+    fn a_press_on_the_other_scan_makes_it_the_one_in_use_and_moves_nothing() {
+        for look in [Look::Current, Look::Sections, Look::Stages, Look::Workbench] {
+            for layout in PairLayout::ALL {
+                let mut rig = Rig::new(look);
+                rig.ws.set_side_by_side(true).unwrap();
+                rig.ws.scans.pair.show(layout, 0);
+                // Names of other lengths, and an overlay on one scan only.
+                rig.ws.scans.other.as_mut().unwrap().source.as_mut().unwrap().label = "A cone-beam scan with a long name of its own, twice as long as that".into();
+                let n = rig.ws.volume.as_ref().unwrap().values.len();
+                rig.ws.state.as_mut().unwrap().fusion = Some(polymix_imaging::Fusion::new("vesselness", vec![0.0; n], polymix_imaging::ColourMap::Hot));
+                rig.ws.state.as_mut().unwrap().window = (200.0, 90.0);
+                rig.idle(4);
+                let was = seen(&mut rig);
+                for n in [1, 0] {
+                    let p = beside_middle(&rig, n, 0);
+                    rig.point(p);
+                    rig.button(p, PointerButton::Primary, true);
+                    assert_eq!(rig.ws.in_use(), n, "{look:?} {layout:?}: at the press");
+                    rig.idle(3);
+                    let now = seen(&mut rig);
+                    for (a, b) in was.iter().zip(&now) {
+                        let same = match (a.1, b.1) {
+                            (Some(x), Some(y)) => (x.ppm / y.ppm - 1.0).abs() < 1e-4 && (x.cross - y.cross).length() < 0.01,
+                            (x, y) => x == y,
+                        };
+                        assert!(same && a.0 == b.0 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && a.5 == b.5, "{look:?} {layout:?} to scan {}: {a:?}\n{b:?}", n + 1);
+                    }
+                    // Dragged out of the way before it is let go: no click.
+                    rig.point(p + vec2(40.0, 0.0));
+                    rig.button(p + vec2(40.0, 0.0), PointerButton::Primary, false);
+                }
+                assert_eq!(rig.ws.scans.look.fade, 0.5);
+                assert!(rig.ws.message.as_ref().is_none_or(|m| !m.1), "{:?}", rig.ws.message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_or_a_drag_there_works_at_once() {
+        // A click moves the crosshair, in both.
+        let mut rig = Rig::paired(PairLayout::Plane);
+        let p = beside_middle(&rig, 1, 0);
+        let was = rig.state(1).cursor;
+        rig.click(p);
+        assert_eq!(rig.ws.in_use(), 1);
+        assert!(rig.state(1).cursor.distance(was) > 3.0 && rig.apart() < 1e-6);
+        // Without another click the crosshair is under the pointer, to half a voxel of scan 1's.
+        let rect = rig.view(1, 0);
+        let [_, b] = rig.ws.sides().unwrap();
+        let look = b.views[0].sight(b.vol, b.state, rect);
+        assert!((rect.center() + look.cross - p).length() <= 0.8 * look.ppm, "{:?}", rect.center() + look.cross - p);
+        // A drag scrolls, both, by scan 1's slices (still those shown).
+        let was = rig.state(0).shown();
+        let q = beside_middle(&rig, 0, 0);
+        rig.drag(q, vec2(0.0, -60.0), PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(rig.ws.in_use(), 0);
+        assert!(rig.state(0).shown().distance(was) >= 1.0 && rig.apart() < 1e-6);
+        // ⌥ + a drag turns the planes of both, from the other scan too.
+        for n in [1, 0] {
+            let q = beside_middle(&rig, n, 0);
+            let was = rig.state(0).frames;
+            rig.drag(q, vec2(60.0, 0.0), PointerButton::Primary, Modifiers::ALT);
+            assert_eq!(rig.ws.in_use(), n);
+            assert!(rig.state(0).mpr && rig.state(1).mpr && rig.state(0).frames != was && rig.apart() < 1e-6, "scan {}", n + 1);
+            rig.alike("turned");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_edits_starts_with_the_second_press() {
+        let mut rig = Rig::paired(PairLayout::Plane);
+        rig.ws.effect = Some(crate::effects::Effect::Paint);
+        rig.idle(2);
+        let before = labels(&rig);
+        let (p, q) = (beside_middle(&rig, 1, 0), beside_middle(&rig, 0, 0));
+        rig.drag(p, vec2(30.0, 10.0), PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(rig.ws.in_use(), 1);
+        assert!(labels(&rig) == before, "the first press only takes the scan");
+        assert!(rig.ws.message.as_ref().unwrap().0.starts_with("Scan 2 in use · press again"), "{:?}", rig.ws.message);
+        rig.drag(p, vec2(30.0, 10.0), PointerButton::Primary, Modifiers::NONE);
+        let after = labels(&rig);
+        assert!(after[0] == before[0] && after[1] != before[1], "then it paints there, and only there");
+        // Back: the same.
+        rig.drag(q, vec2(30.0, 10.0), PointerButton::Primary, Modifiers::NONE);
+        assert!(rig.ws.in_use() == 0 && labels(&rig) == after);
+        // A click of flood fill: at its release neither.
+        rig.ws.effect = Some(crate::effects::Effect::FloodFill);
+        rig.idle(1);
+        rig.click(p);
+        assert!(rig.ws.in_use() == 1 && rig.ws.running.is_none() && labels(&rig) == after);
+        rig.click(p);
+        assert!(rig.ws.running.is_some(), "the second click fills");
+        rig.ws.running = None;
+        // The ends of a centerline: the tool goes along, and its first click only takes the scan.
+        rig.ws.effect = None;
+        rig.ws.vessels.placing = true;
+        rig.idle(1);
+        rig.click(q);
+        let ends = |rig: &Rig| (rig.ws.vessels.ends.len(), rig.ws.scans.other.as_ref().unwrap().vessels.ends.len());
+        assert!(rig.ws.in_use() == 0 && rig.ws.vessels.placing && ends(&rig) == (0, 0), "{:?}", ends(&rig));
+        rig.click(q);
+        assert_eq!(ends(&rig), (1, 0));
+    }
+
+    #[test]
+    fn measuring_and_mpr_lines_work_with_the_first_press() {
+        let mut rig = Rig::paired(PairLayout::Plane);
+        rig.ws.measure.choose(Some(polymix_imaging::MeasureTool::Ruler));
+        rig.idle(2);
+        let p = beside_middle(&rig, 1, 0);
+        rig.drag(p, vec2(50.0, 20.0), PointerButton::Primary, Modifiers::NONE);
+        let made = |rig: &Rig| (rig.ws.measure.items.len(), rig.ws.scans.other.as_ref().unwrap().measure.items.len());
+        assert_eq!(rig.ws.in_use(), 1);
+        assert_eq!(made(&rig), (1, 0), "one, on scan 2");
+        // Dragged from the other scan, with no tool: scan 1 is in use, then back to it.
+        rig.ws.measure.choose(None);
+        let q = beside_middle(&rig, 0, 0);
+        rig.click(q - vec2(90.0, 90.0));
+        assert_eq!(rig.ws.in_use(), 0);
+        let was = rig.ws.scans.other.as_ref().unwrap().measure.items[0].clone();
+        rig.drag(p, vec2(0.0, -30.0), PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(rig.ws.in_use(), 1);
+        assert!(rig.ws.measure.items[0].points != was.points, "its end was dragged");
+        // The lines of MPR, from the other scan: a dot turns them.
+        rig.ws.measure.items.clear();
+        rig.ws.set_mpr(true);
+        rig.idle(3);
+        let rect = rig.view(0, 0);
+        let [a, _] = rig.ws.sides().unwrap();
+        let c = rect.center() + a.views[0].sight(a.vol, a.state, rect).cross;
+        assert!(rig.ws.in_use() == 1 && rig.state(0).frames.is_none());
+        // (The dots are 84 points from the ends of the lines, which end at the view's edges.)
+        rig.drag(pos2(rect.right() - 84.0, c.y), vec2(0.0, 25.0), PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(rig.ws.in_use(), 0);
+        assert!(rig.state(0).frames.is_some() && rig.state(0).mpr && rig.state(1).mpr && rig.apart() < 1e-6);
+        rig.alike("turned by a dot");
+    }
+
+    #[test]
+    fn only_a_left_press_on_an_image_changes_the_scan_in_use() {
+        let mut rig = Rig::paired(PairLayout::PlaneAnd3d);
+        let vol = rig.ws.scans.other.as_ref().unwrap().volume.clone().unwrap();
+        rig.ws.scans.other.as_mut().unwrap().state.as_mut().unwrap().fusion = Some(polymix_imaging::Fusion::new("vesselness", vec![0.0; vol.values.len()], polymix_imaging::ColourMap::Hot));
+        rig.idle(3);
+        let p = beside_middle(&rig, 1, 0);
+        rig.drag(p, vec2(20.0, 10.0), PointerButton::Secondary, Modifiers::NONE);
+        rig.drag(p, vec2(20.0, 10.0), PointerButton::Middle, Modifiers::NONE);
+        rig.wheel(p, 2.0);
+        // Its bar, the 3D view, and the slider of its overlay.
+        let r = rig.view(1, 0);
+        rig.click(pos2(r.right() - 20.0, r.bottom() + 10.0));
+        let in_3d = rig.ws.rects[1].center();
+        rig.click(in_3d);
+        assert_eq!(rig.ws.in_use(), 0);
+        let opacity = |rig: &Rig| rig.ws.scans.other.as_ref().unwrap().state.as_ref().unwrap().fusion.as_ref().unwrap().opacity;
+        let was = opacity(&rig);
+        // (Its value stands to the right of the slider.)
+        let value = rig.texts.iter().filter(|t| t.0.ends_with(" %") && r.contains(t.1)).map(|t| t.1).next().expect("the slider");
+        rig.drag(value - vec2(60.0, 0.0), vec2(-25.0, 0.0), PointerButton::Primary, Modifiers::NONE);
+        assert!(opacity(&rig) != was && rig.ws.in_use() == 0, "the slider is that scan's, and does not take it");
+        // While something runs it is refused, and said; the views still move.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = polymix_workspace::jobs::Job::spawn("test", rig.ctx.clone(), move |_| {
+            let _ = wait.recv();
+            anyhow::bail!("done")
+        });
+        rig.ws.running = Some(crate::Running { what: "Registering".into(), job, bypass: false });
+        let was = rig.state(0).shown();
+        rig.click(p);
+        assert!(rig.ws.in_use() == 0 && rig.ws.message.as_ref().unwrap().0.contains("Registering is running"), "{:?}", rig.ws.message);
+        assert!(rig.state(0).shown() != was && rig.apart() < 1e-6, "the click still moves the crosshair");
+        rig.ws.running = None;
+        drop(go);
+        rig.click(p);
+        assert_eq!(rig.ws.in_use(), 1);
+        // The Move tool stays with its scan.
+        rig.ws.scans.move_tool = true;
+        let q = beside_middle(&rig, 0, 0);
+        rig.click(q);
+        assert_eq!(rig.ws.in_use(), 1);
+    }
+
+    #[test]
+    fn work_in_progress_waits_on_its_scan() {
+        let mut rig = Rig::paired(PairLayout::Plane);
+        rig.ws.effect = Some(crate::effects::Effect::Draw);
+        rig.idle(2);
+        let (p, q) = (beside_middle(&rig, 1, 0), beside_middle(&rig, 0, 0));
+        for d in [vec2(0.0, 0.0), vec2(40.0, 0.0), vec2(40.0, 40.0)] {
+            rig.click(q + d);
+        }
+        let drawn = rig.ws.sketch.as_ref().expect("half drawn").points.clone();
+        assert!(drawn.len() >= 3);
+        rig.click(p);
+        assert!(rig.ws.in_use() == 1 && rig.ws.sketch.is_none());
+        rig.click(q);
+        assert_eq!(rig.ws.in_use(), 0);
+        assert_eq!(rig.ws.sketch.as_ref().map(|s| s.points.clone()), Some(drawn), "as it was, without a new point");
+    }
+
+    #[test]
+    fn the_status_and_the_title_name_the_scan_they_are_of() {
+        use polymix_workspace::Workspace;
+        let mut rig = Rig::paired(PairLayout::Plane);
+        for n in [0, 1] {
+            let p = beside_middle(&rig, n, 0);
+            rig.point(p);
+            rig.idle(2);
+            let (_, plane, v) = rig.ws.scans.pair.hover.expect("under the pointer");
+            assert_eq!(rig.ws.scans.pair.hover.unwrap().0, n);
+            let voxel = format!("voxel {:.0}, {:.0}, {:.0}", v.x.round(), v.y.round(), v.z.round());
+            assert!(rig.texts.iter().any(|t| t.0.contains(&voxel) && t.0.contains(plane.label())), "{voxel}: {:?}", rig.texts);
+        }
+        assert!(rig.ws.title().contains("side by side, scan 1 in use"), "{}", rig.ws.title());
+        // The names in the toolbar take a scan too.
+        let at = rig.text("2 · CBCT");
+        rig.click(at);
+        assert!(rig.ws.title().contains("side by side, scan 2 in use"), "{} {:?}", rig.ws.title(), at);
     }
 }
