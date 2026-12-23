@@ -627,7 +627,7 @@ impl SegmentationWorkspace {
             (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),
             _ => None,
         };
-        let (followed, no_path) = (self.vessels.following.is_some(), self.vessels.result.is_none());
+        let (followed, no_path, align) = (self.vessels.following.is_some(), self.vessels.result.is_none(), self.vessels.align);
         // MPR stays on, its planes through the same anatomy.
         let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
         self.swap_in()?;
@@ -647,7 +647,9 @@ impl SegmentationWorkspace {
                 s.slab = slab;
             }
         }
-        // A vessel followed is followed on in this scan, along its own centerline.
+        // A vessel followed is followed on in this scan, along its own centerline. (Whether to is
+        // one setting for both.)
+        self.vessels.align = align;
         let note = self.follow_into(followed, no_path).map_or(String::new(), |n| format!("; {n}"));
         let n = if self.scans.editing_second { 2 } else { 1 };
         Ok(format!("Scan {n} ({}) is in the views{note}", self.source.as_ref().map_or("", |s| s.label.as_str())))

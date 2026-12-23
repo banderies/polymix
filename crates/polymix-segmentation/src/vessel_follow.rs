@@ -96,8 +96,10 @@ impl SegmentationWorkspace {
         let at = p.path.at(s);
         let cursor = vol.geometry.matrix().inverse().transform_point3(at.centre);
         self.vessels.s = s;
+        self.vessels.away = false;
         if !self.vessels.align {
             self.vessels.following = None;
+            self.vessels.seen = Some(cursor);
             self.state.as_mut().expect("checked").cursor = cursor;
             return;
         }
@@ -192,7 +194,8 @@ impl SegmentationWorkspace {
         }
         let at = p.path.at(v.s);
         if now != f.set {
-            if now[f.across][2].dot(f.set[f.across][2]) < SAME {
+            // (Against the vessel, not against the frame before: a slow turn is one too.)
+            if now[f.across][2].dot(at.tangent).abs() < SAME - 1e-9 {
                 return self.stop_following("Stopped following the vessel: its cross-section was tilted");
             }
             for j in (0..3).filter(|&j| now[j] != f.set[j]) {
@@ -218,7 +221,14 @@ impl SegmentationWorkspace {
     /// The slice views' mouse while a vessel is followed: the wheel and left drag over the
     /// cross-section go along it.
     pub(crate) fn follow_input(&mut self, responses: &[(mm_volume::slice::Plane, SliceResponse)], ctx: &egui::Context) {
-        let Some(across) = self.across() else { return };
+        let Some(across) = self.across() else {
+            let was = (self.vessels.s, self.vessels.away);
+            self.sync_path();
+            if was != (self.vessels.s, self.vessels.away) {
+                ctx.request_repaint();
+            }
+            return;
+        };
         let view = |plane| crate::PLANES.iter().position(|p| *p == plane);
         let (along, touched) = responses.iter().fold((0.0, None), |(along, touched), (plane, r)| {
             let k = view(*plane);
@@ -227,6 +237,10 @@ impl SegmentationWorkspace {
         });
         let (was, held) = ((self.vessels.s, self.state.as_ref().and_then(|s| s.frames)), ctx.input(|i| i.pointer.any_down()));
         self.follow_vessel(touched, held);
+        let undone = responses.iter().any(|(_, r)| r.along_undone);
+        if let Some(r) = self.vessels.following.as_ref().and_then(|f| f.rest).filter(|_| undone) {
+            self.go_along(r.s);
+        }
         if along != 0.0 && self.vessels.following.is_some() {
             self.step_along(along as f64);
         }
@@ -240,14 +254,15 @@ impl SegmentationWorkspace {
     /// that runs here. If it could not be followed there (`no_path`: that scan has no centerline)
     /// and the planes come back as they left, following goes on where it was.
     pub(crate) fn follow_into(&mut self, followed: bool, no_path: bool) -> Option<&'static str> {
-        let old = self.vessels.following.take();
+        let (old, old_s) = (self.vessels.following.take(), self.vessels.s);
         // (Not taken for a change of path: it is this scan's own.)
         self.sync_path();
         let (vol, st, p) = (self.volume.as_ref()?, self.state.as_mut()?, self.vessels.path.as_ref()?);
         let frames = st.frames.filter(|_| st.mpr)?;
         if !followed {
             let back = |o: &Following| o.set.iter().flatten().zip(frames.iter().flatten()).all(|(a, b)| a.distance(*b) < 1e-6);
-            if let Some(o) = old.filter(|o| no_path && back(o)) {
+            if let Some(o) = old.filter(|o| no_path && self.vessels.align && back(o)) {
+                (self.vessels.s, self.vessels.away) = (old_s, false);
                 st.frames = Some(o.set);
                 if st.cursor.distance(o.cursor) < 1e-6 {
                     st.cursor = o.cursor;
@@ -264,7 +279,7 @@ impl SegmentationWorkspace {
         let at = p.path.at(s);
         let mut f = Following::carried_on(frames, &at, st.cursor);
         f.set = f.frames(&at);
-        self.vessels.s = s;
+        (self.vessels.s, self.vessels.away) = (s, false);
         self.vessels.following = Some(f);
         self.put(old.is_none());
         None
@@ -596,6 +611,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drag_taken_back_at_the_path_s_end_goes_back_to_where_it_was_pressed() {
+        let ctx = Context::default();
+        let mut ws = following(&ctx, false, 10.0);
+        let length = ws.vessels.path.as_ref().unwrap().path.length();
+        let at = map(&ws, 0).rect.center() + vec2(25.0, 40.0);
+        // Dragged past the end by most of the way, from the very end and from a little before it.
+        for (from, up) in [(length, -31.0), (rounded(length - 1.0), -31.0), (0.0, 31.0), (1.0, 31.0)] {
+            ws.go_along(from);
+            frame(&mut ws, &ctx, vec![]);
+            let (from, to) = (ws.vessels.s, at + vec2(0.0, up));
+            drag(&mut ws, &ctx, at, to);
+            assert!(ws.vessels.s == length || ws.vessels.s == 0.0, "{}", ws.vessels.s);
+            let right = |pressed| Event::PointerButton { pos: to, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            frame(&mut ws, &ctx, vec![right(true)]);
+            frame(&mut ws, &ctx, vec![Event::PointerMoved(to + vec2(15.0, 0.0))]);
+            assert_eq!(ws.vessels.s, from);
+            frame(&mut ws, &ctx, vec![right(false), button(to, false)]);
+            frame(&mut ws, &ctx, vec![]);
+        }
+    }
+
+    #[test]
+    fn a_slow_tilt_ends_following_too() {
+        let ctx = Context::default();
+        let mut ws = following(&ctx, false, 12.0);
+        let across = ws.across().unwrap();
+        let axis = frames(&ws)[across][0];
+        let step = 0.03f64.to_radians();
+        for k in 1..=10 {
+            let f = frames(&ws).map(|f| polymix_imaging::oblique::rotated(f, axis, step));
+            ws.state.as_mut().unwrap().frames = Some(f);
+            frame(&mut ws, &ctx, vec![]);
+            assert_eq!(ws.across().is_some(), k as f64 * 0.03 < 0.081, "after {k} steps");
+        }
+    }
+
+    #[test]
+    fn the_place_is_where_the_crosshair_is_put_while_the_planes_do_not_follow() {
+        let ctx = Context::default();
+        let mut ws = following(&ctx, false, 6.0);
+        ws.set_following(false);
+        ws.set_mpr(false);
+        frame(&mut ws, &ctx, vec![]);
+        assert!((ws.vessels.s - 6.0).abs() < 1e-5 && !ws.vessels.away);
+        // Scrolled up in the axial view, and clicked on the vessel there.
+        let over = map(&ws, 0).rect.center() + vec2(25.0, 40.0);
+        frame(&mut ws, &ctx, vec![Event::PointerMoved(over)]);
+        frame(&mut ws, &ctx, vec![wheel(9.0, MouseWheelUnit::Line)]);
+        let vol = ws.volume.clone().unwrap();
+        let voxel = |p: DVec3| vol.geometry.matrix().inverse().transform_point3(p);
+        let z = ws.state.as_ref().unwrap().cursor.z;
+        let p = ws.vessels.path.as_ref().unwrap().path.clone();
+        let want = (0..300).map(|k| k as f64 * 0.1).min_by(|a, b| (voxel(p.at(*a).centre).z - z).abs().total_cmp(&(voxel(p.at(*b).centre).z - z).abs())).unwrap();
+        assert!((want - 6.0).abs() > 5.0, "somewhere else: {want}");
+        let click = |ws: &mut SegmentationWorkspace, to: Pos2| {
+            frame(ws, &ctx, vec![Event::PointerMoved(to)]);
+            frame(ws, &ctx, vec![button(to, true)]);
+            frame(ws, &ctx, vec![button(to, false)]);
+        };
+        let on = map(&ws, 0).project(voxel(p.at(want).centre)).0;
+        click(&mut ws, on);
+        assert!((ws.vessels.s - want).abs() < 0.5 && !ws.vessels.away, "{} for {want}", ws.vessels.s);
+        // Following starts from there, not from where it last was.
+        let at = world(&ws);
+        ws.set_following(true);
+        frame(&mut ws, &ctx, vec![]);
+        assert!(ws.across().is_some() && world(&ws).distance(at) < 1.5, "{} from {at}", world(&ws));
+        // Off the vessel there is no place, and nothing jumps to one.
+        ws.set_following(false);
+        ws.set_mpr(false);
+        frame(&mut ws, &ctx, vec![]);
+        let off = map(&ws, 0).project(ws.state.as_ref().unwrap().cursor).0 + vec2(120.0, 60.0);
+        (0..8).for_each(|_| frame(&mut ws, &ctx, vec![]));
+        click(&mut ws, off);
+        assert!(ws.vessels.away);
+        let at = world(&ws);
+        ws.set_following(true);
+        frame(&mut ws, &ctx, vec![]);
+        assert!(ws.across().is_none() && world(&ws) == at && ws.message.as_ref().unwrap().0.contains("not in the vessel"));
+        // The graph starts it.
+        ws.go_along(20.0);
+        frame(&mut ws, &ctx, vec![]);
+        assert!(ws.across().is_some() && !ws.vessels.away);
+    }
+
+    #[test]
     fn painting_on_the_cross_section_and_scrolling_on_with_the_brush() {
         let ctx = Context::default();
         let mut ws = following(&ctx, false, 10.0);
@@ -626,6 +727,24 @@ pub(crate) mod tests {
         frame(&mut ws, &ctx, vec![wheel(1.0, MouseWheelUnit::Line)]);
         frame(&mut ws, &ctx, vec![Event::PointerMoved(at + vec2(30.0, 30.0))]);
         assert_eq!(painted(&ws), first);
+        frame(&mut ws, &ctx, vec![button(at, false)]);
+        // The right button joining a stroke takes no scrolling back, followed or not: the stroke
+        // scrolled nothing.
+        for follow in [true, false] {
+            if !follow {
+                ws.set_following(false);
+                ws.set_mpr(false);
+                frame(&mut ws, &ctx, vec![]);
+            }
+            let (s, cursor) = (ws.vessels.s, ws.state.as_ref().unwrap().cursor);
+            let to = at + vec2(0.0, 40.0);
+            drag(&mut ws, &ctx, at, to);
+            let right = |pressed| Event::PointerButton { pos: to, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            frame(&mut ws, &ctx, vec![right(true)]);
+            frame(&mut ws, &ctx, vec![]);
+            assert_eq!((ws.vessels.s, ws.state.as_ref().unwrap().cursor), (s, cursor), "{follow}");
+            frame(&mut ws, &ctx, vec![right(false), button(to, false)]);
+        }
     }
 
     #[test]
@@ -760,6 +879,21 @@ pub(crate) mod tests {
         ws.switch_scan().unwrap();
         frame(&mut ws, &ctx, vec![]);
         assert!(ws.across().is_none());
+        // Turned on in the first: it is on in the other too, whatever that was left at, and off.
+        ws.switch_scan().unwrap();
+        for on in [true, false] {
+            ws.set_following(on);
+            frame(&mut ws, &ctx, vec![]);
+            ws.scans.other.as_mut().unwrap().vessels.align = !on;
+            ws.switch_scan().unwrap();
+            frame(&mut ws, &ctx, vec![]);
+            assert_eq!((ws.across().is_some(), ws.vessels.align), (on, on));
+            if on {
+                ws.step_along(2.0);
+                assert!(ws.across().is_some());
+                ws.step_along(-2.0);
+            }
+        }
         // A scan whose centerline is elsewhere, or that has none: the planes as they were carried.
         ws.switch_scan().unwrap();
         ws.set_following(true);

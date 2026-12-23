@@ -4,6 +4,7 @@
 //! stay where they are when the centerline is extracted again or another path is shown. The
 //! numbers are worked out from the path's cross-sections whenever they are shown.
 
+use crate::effects::Effect;
 use crate::look;
 use crate::vessel_path::{GraphMark, PathState};
 use crate::vessels::VesselResult;
@@ -11,6 +12,7 @@ use crate::SegmentationWorkspace;
 use egui::{Color32, Stroke};
 use glam::DVec3;
 use mm_segment::{Branch, CrossSection, DiameterOf, Narrowing, ReferenceRule, Stretch};
+use polymix_imaging::MeasureTool;
 use std::hash::{Hash, Hasher};
 
 pub(crate) const MARK: Color32 = Color32::from_rgb(230, 130, 255);
@@ -77,10 +79,16 @@ pub(crate) struct Marks {
     /// The tool in use, and the points placed with it so far.
     pub tool: Option<Kind>,
     pub pending: Vec<DVec3>,
-    /// The narrowing just made can have a second reference: the next point.
-    open: bool,
-    /// The point being dragged in the graph: of which item, and which.
+    /// The narrowing just made, which can have a second reference: the next point is that,
+    /// whichever item is looked at meanwhile.
+    open: Option<usize>,
+    /// The point held in the graph: of which item, and which; and whether it was moved.
     drag: Option<(usize, usize)>,
+    moved: bool,
+    /// The tool was chosen or used: what it places has to be seen.
+    used: bool,
+    /// The measuring tool and the effect in use when last looked at.
+    beside: (Option<MeasureTool>, Option<Effect>),
     /// How the next narrowing is worked out: as the last one was set.
     rule: ReferenceRule,
     of: DiameterOf,
@@ -121,15 +129,34 @@ impl Marks {
     pub fn choose(&mut self, tool: Option<Kind>) {
         self.tool = tool;
         self.pending.clear();
-        self.open = false;
+        self.open = None;
+        self.used |= tool.is_some();
+    }
+
+    /// Whether the tool was chosen or placed something since this was last asked.
+    pub fn take_used(&mut self) -> bool {
+        std::mem::take(&mut self.used)
+    }
+
+    /// Another tool, a measuring tool or an effect, was chosen since: this one is put away.
+    pub fn give_way(&mut self, tool: Option<MeasureTool>, effect: Option<Effect>) {
+        let was = std::mem::replace(&mut self.beside, (tool, effect));
+        if (tool.is_some() && tool != was.0) || (effect.is_some() && effect != was.1) {
+            self.choose(None);
+        }
+    }
+
+    /// A point is being dragged in the graph.
+    pub fn moving(&self) -> bool {
+        self.drag.is_some() && self.moved
     }
 
     /// Esc: drop the points placed, then the tool. False when there was neither.
     pub fn cancel(&mut self) -> bool {
-        let placing = self.open || !self.pending.is_empty();
+        let placing = self.open.is_some() || !self.pending.is_empty();
         if placing {
             self.pending.clear();
-            self.open = false;
+            self.open = None;
         } else if self.tool.take().is_none() {
             return false;
         }
@@ -139,9 +166,11 @@ impl Marks {
     /// Put the next point of the tool in use at `p`, on the centerline of segment `label`.
     pub fn place(&mut self, p: DVec3, label: u8) {
         let Some(kind) = self.tool else { return };
-        if std::mem::take(&mut self.open) {
-            if let Some(i) = self.selected.and_then(|k| self.items.get_mut(k)).filter(|i| i.kind == Kind::Narrowing && i.points.len() == 2) {
+        self.used = true;
+        if let Some(k) = self.open.take() {
+            if let Some(i) = self.items.get_mut(k).filter(|i| i.kind == Kind::Narrowing && i.points.len() == 2) {
                 i.points.push(p);
+                self.selected = Some(k);
                 return;
             }
         }
@@ -150,20 +179,21 @@ impl Marks {
             let points = std::mem::take(&mut self.pending);
             self.items.push(Item { kind, label, points, rule: self.rule, of: self.of, average_mm: self.average_mm, note: String::new() });
             self.selected = Some(self.items.len() - 1);
-            self.open = kind == Kind::Narrowing;
+            self.open = self.selected.filter(|_| kind == Kind::Narrowing);
         }
     }
 
     pub fn remove(&mut self, k: usize) {
         if k < self.items.len() {
             self.items.remove(k);
-            (self.selected, self.drag, self.open) = (None, None, false);
+            (self.selected, self.drag, self.open) = (None, None, None);
         }
     }
 
     /// What the next click in the graph does.
     fn hint(&self) -> Option<&'static str> {
-        Some(match (self.tool?, self.pending.len(), self.open) {
+        Some(match (self.tool?, self.pending.len(), self.open.is_some()) {
+            (Kind::Narrowing, _, true) if self.selected != self.open => "Click a second normal place for the narrowing just made (not the one selected), or Esc to keep the one",
             (Kind::Narrowing, _, true) => "Click a second normal place, on the other side of the narrowing, or Esc to keep the one",
             (Kind::Narrowing, 0, _) => "Click the narrow place in the graph, or go there and press Here",
             (Kind::Narrowing, _, _) => "Click a normal place to measure it against",
@@ -186,20 +216,23 @@ impl Marks {
         out
     }
 
-    /// The graph was pressed at `mm` (on the point `grabbed`, if any), or is being dragged there.
+    /// What the mouse did in the graph. A press on a point takes it, to be dragged; with a tool
+    /// in use a click on one puts the next point at that very place.
     pub fn graph(&mut self, answer: &crate::vessel_path::GraphAnswer, p: &PathState, label: u8) {
         if answer.pressed {
-            self.drag = answer.grabbed;
-            self.selected = answer.grabbed.map(|g| g.0).or(self.selected);
+            (self.drag, self.moved) = (answer.grabbed, false);
+            self.selected = answer.grabbed.map(|g| g.0).filter(|_| self.tool.is_none()).or(self.selected);
         }
         let at = answer.place.map(|mm| p.path.at(mm).centre);
         if let (Some((item, point)), Some(at), true) = (self.drag, at, answer.moved) {
             if let Some(q) = self.items.get_mut(item).and_then(|i| i.points.get_mut(point)) {
                 *q = at;
+                (self.selected, self.moved) = (Some(item), true);
             }
         }
-        if let (Some(at), true, None) = (at, answer.clicked, self.drag) {
-            self.place(at, label);
+        if let (Some(at), true) = (at, answer.clicked) {
+            let same = self.drag.and_then(|(item, point)| self.items.get(item)?.points.get(point).copied());
+            self.place(same.unwrap_or(at), label);
         }
         if answer.released {
             self.drag = None;
@@ -209,9 +242,19 @@ impl Marks {
 
 /// Where `c` lies along the path: on it, within the vessel, and no other branch nearer.
 pub(crate) fn place_on(p: &PathState, tree: &[Branch], c: DVec3) -> Option<f64> {
+    place_within(p, tree, c, |radius| radius.max(0.5))
+}
+
+/// Where the crosshair at `c` is along the path. It may be a little beside the vessel: in its
+/// wall, or in what narrows it.
+pub(crate) fn place_near(p: &PathState, tree: &[Branch], c: DVec3) -> Option<f64> {
+    place_within(p, tree, c, |radius| (2.0 * radius).max(3.0))
+}
+
+fn place_within(p: &PathState, tree: &[Branch], c: DVec3, reach: impl Fn(f64) -> f64) -> Option<f64> {
     let (s, off) = p.path.nearest(c);
     let radius = p.path.at(s).radius;
-    if off > radius.max(0.5) {
+    if off > reach(radius) {
         return None;
     }
     let to_line = |b: &Branch| {
@@ -224,13 +267,14 @@ pub(crate) fn place_on(p: &PathState, tree: &[Branch], c: DVec3) -> Option<f64> 
     (off <= nearest + 0.25 * radius).then_some(s)
 }
 
-/// Why a narrowing cannot be worked out: what is wrong with its places.
-fn why_not(p: &PathState, at: f64, refs: &[f64]) -> String {
+/// Why a narrowing cannot be worked out from `sections` (this lumen's along the path, or the
+/// compared one's): what is wrong with its places.
+fn why_not(p: &PathState, sections: &[CrossSection], at: f64, refs: &[f64]) -> String {
     let bad = |mm: f64, reference: bool| {
         let i = p.section_near(mm)?;
         match p.met[i] {
             Some(b) if reference => Some(format!("is at the junction with branch {}, where the wider vessel was measured: move it on along the vessel", b + 1)),
-            _ => (p.sections[i].area_mm2 <= 0.0).then(|| "has no lumen".to_string()),
+            _ => (sections[i].area_mm2 <= 0.0).then(|| "has no lumen".to_string()),
         }
     };
     if let Some(w) = bad(at, false) {
@@ -240,24 +284,52 @@ fn why_not(p: &PathState, at: f64, refs: &[f64]) -> String {
     refs.iter().enumerate().find_map(|(k, &mm)| bad(mm, true).map(|w| format!("{} {w}", which(k)))).unwrap_or_else(|| "no section was measured there".into())
 }
 
-/// What to know of a narrowing's places: that a junction made one wider.
+/// What to know of an item's places: where a junction or a branch's mouth made what was measured
+/// wider, at a place itself, in what a reference is averaged over, or along a length.
 pub(crate) fn warnings(i: &Item, r: &Reading, p: &PathState) -> Vec<String> {
-    let places = r.places.iter().flatten().enumerate().filter(|_| i.kind == Kind::Narrowing);
-    places
-        .filter_map(|(k, &mm)| {
-            let (n, name) = (p.section_near(mm)?, i.kind.label(k));
-            match (p.met[n], p.mouth[n]) {
-                (Some(b), _) => Some(format!("{name} is at the junction with branch {}, where the wider vessel was measured", b + 1)),
-                (None, Some(b)) => Some(format!("{name} is where branch {} leaves: its mouth is part of the width measured there", b + 1)),
-                _ => None,
+    let places: Vec<f64> = r.places.iter().flatten().copied().collect();
+    // Whether a section is to be warned of: the branch, and whether the path meets it there.
+    let what = |n: usize| p.met[n].map(|b| (b, true)).or(p.mouth[n].map(|b| (b, false)));
+    // Each branch once, of the sections from `lo` to `hi` mm.
+    let along = |lo: f64, hi: f64| {
+        let mut out: Vec<(usize, bool)> = Vec::new();
+        for w in (0..p.sections.len()).filter(|&n| p.sections[n].distance_mm >= lo - 1e-6 && p.sections[n].distance_mm <= hi + 1e-6).filter_map(what) {
+            if !out.contains(&w) {
+                out.push(w);
             }
-        })
-        .collect()
+        }
+        out
+    };
+    if let (Kind::Length, [a, b]) = (i.kind, &places[..]) {
+        let words = |(b, met): (usize, bool)| match met {
+            true => format!("The diameters are partly the wider vessel's, at the junction with branch {}", b + 1),
+            false => format!("The mouth of branch {} is part of the diameters", b + 1),
+        };
+        return along(a.min(*b), a.max(*b)).into_iter().map(words).collect();
+    }
+    let mut out = Vec::new();
+    for (k, &mm) in places.iter().enumerate() {
+        let (Some(n), name) = (p.section_near(mm), i.kind.label(k)) else { continue };
+        let own = what(n);
+        out.extend(own.map(|(b, met)| match met {
+            true => format!("{name} is at the junction with branch {}, where the wider vessel was measured", b + 1),
+            false => format!("{name} is where branch {} leaves: its mouth is part of the width measured there", b + 1),
+        }));
+        if k == 0 || i.average_mm <= 0.0 {
+            continue;
+        }
+        let at = p.sections[n].distance_mm;
+        out.extend(along(at - i.average_mm, at + i.average_mm).into_iter().filter(|w| Some(*w) != own).map(|(b, met)| match met {
+            true => format!("{name}'s average leaves out the sections at the junction with branch {}", b + 1),
+            false => format!("{name}'s average takes in the mouth of branch {}", b + 1),
+        }));
+    }
+    out
 }
 
 fn measure(i: &Item, p: &PathState, sections: &[CrossSection], places: &[f64]) -> Result<Measured, String> {
     match i.kind {
-        Kind::Narrowing => mm_segment::narrowing(sections, places[0], &places[1..], i.rule, i.of, i.average_mm, &p.met).map(Measured::Narrowing).ok_or_else(|| why_not(p, places[0], &places[1..])),
+        Kind::Narrowing => mm_segment::narrowing(sections, places[0], &places[1..], i.rule, i.of, i.average_mm, &p.met).map(Measured::Narrowing).ok_or_else(|| why_not(p, sections, places[0], &places[1..])),
         Kind::Length => Ok(Measured::Length(mm_segment::stretch(&p.path, sections, places[0], places[1]))),
     }
 }
@@ -413,12 +485,13 @@ impl SegmentationWorkspace {
         let other = self.other_lumen();
         let readings = self.read_marks(&other);
         let label = self.vessels.result.as_ref().map(|r| r.label);
-        let here = self.vessels.path.as_ref().map(|p| p.path.at(self.vessels.s).centre);
+        let traced = self.vessels.path.is_some();
+        let here = self.vessels.path.as_ref().filter(|_| !self.vessels.away).map(|p| p.path.at(self.vessels.s).centre);
         let stale = self.vessels.result.as_ref().zip(self.seg.as_ref()).is_some_and(|(r, s)| r.version != s.version);
         let name = |l: u8| self.seg.as_ref().and_then(|s| s.index_of(l).map(|k| s.segments[k].name.clone())).unwrap_or_else(|| "a segment removed since".into());
         let names: Vec<String> = self.vessels.marks.items.iter().map(|i| name(i.label)).collect();
         let m = &mut self.vessels.marks;
-        if here.is_some() {
+        if traced {
             ui.horizontal(|ui| {
                 for (kind, text, hover) in [
                     (Kind::Narrowing, "Narrowing", "How narrow a place is against one or two normal places you choose: click the narrow place in the graph, then a normal one, then a second normal one if you like"),
@@ -429,7 +502,7 @@ impl SegmentationWorkspace {
                         m.choose(on.then_some(kind));
                     }
                 }
-                if m.tool.is_some() && ui.button("Here").on_hover_text("Put the next point at the place shown").clicked() {
+                if m.tool.is_some() && ui.add_enabled(here.is_some(), egui::Button::new("Here")).on_hover_text("Put the next point where the crosshair is along the vessel").on_disabled_hover_text("The crosshair is not in the vessel along this path").clicked() {
                     if let (Some(p), Some(label)) = (here, label) {
                         m.place(p, label);
                     }
@@ -812,6 +885,153 @@ mod tests {
         }
     }
 
+    /// Click the point `label` of a measurement in the graph, on its line.
+    fn click_mark(ws: &mut SegmentationWorkspace, ctx: &Context, label: &str, mm: f64) {
+        let shown = frame(ws, ctx, vec![]);
+        let y = shown.iter().find(|t| t.0 == label).expect("drawn").1.y + 12.0;
+        let at = pos2(in_graph(ws, ctx, mm).x + 5.0, y);
+        frame(ws, ctx, vec![Event::PointerMoved(at)]);
+        frame(ws, ctx, vec![button(at, true)]);
+        frame(ws, ctx, vec![button(at, false)]);
+        (0..5).for_each(|_| drop(frame(ws, ctx, vec![])));
+    }
+
+    #[test]
+    fn the_second_reference_goes_to_the_narrowing_just_made_whatever_is_selected() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        let (n, a, b) = (at(&ws, 38.0), at(&ws, 52.0), at(&ws, 28.0));
+        ws.add_mark(Kind::Narrowing, &[n, a]).unwrap();
+        ws.add_mark(Kind::Length, &[a, b]).unwrap();
+        let (first, far) = (ws.vessels.marks.items.clone(), at(&ws, 58.0));
+        for look_at in ["Narrowing: ", "Length: "] {
+            ws.vessels.marks.items = first.clone();
+            ws.vessels.marks.choose(None);
+            click_text(&mut ws, &ctx, "Narrowing");
+            click_graph(&mut ws, &ctx, n + 1.0);
+            click_graph(&mut ws, &ctx, far);
+            assert_eq!(ws.vessels.marks.items.len(), 3);
+            // Another is looked at in the list before the second reference is clicked.
+            click(&mut ws, &ctx, look_at);
+            assert!(ws.vessels.marks.selected.unwrap() < 2 && says(&mut ws, &ctx, "for the narrowing just made"));
+            click_graph(&mut ws, &ctx, b);
+            assert!(ws.vessels.marks.items[..2] == first[..] && ws.vessels.marks.items.len() == 3 && ws.vessels.marks.pending.is_empty());
+            assert_eq!((ws.vessels.marks.items[2].points.len(), ws.vessels.marks.selected), (3, Some(2)));
+        }
+    }
+
+    #[test]
+    fn with_the_tool_a_click_on_a_point_measures_from_that_very_place() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        let (n, a) = (at(&ws, 38.0), at(&ws, 52.0));
+        ws.add_mark(Kind::Narrowing, &[n, a]).unwrap();
+        let first = ws.vessels.marks.items[0].clone();
+        click_text(&mut ws, &ctx, "Length");
+        click_mark(&mut ws, &ctx, "R1", a);
+        assert_eq!(ws.vessels.marks.pending, vec![first.points[1]]);
+        click_mark(&mut ws, &ctx, "N", n);
+        assert_eq!((ws.vessels.marks.items.len(), &ws.vessels.marks.items[0]), (2, &first));
+        assert_eq!(ws.vessels.marks.items[1].points, vec![first.points[1], first.points[0]]);
+        // Without it the click selects, and moves nothing, however long it is held.
+        ws.vessels.marks.choose(None);
+        ws.vessels.marks.items.truncate(1);
+        ws.vessels.marks.selected = None;
+        let y = frame(&mut ws, &ctx, vec![]).iter().find(|t| t.0 == "R1").unwrap().1.y + 12.0;
+        let on = pos2(in_graph(&mut ws, &ctx, a).x + 5.0, y);
+        frame(&mut ws, &ctx, vec![Event::PointerMoved(on)]);
+        frame(&mut ws, &ctx, vec![button(on, true)]);
+        (0..20).for_each(|_| drop(frame(&mut ws, &ctx, vec![])));
+        frame(&mut ws, &ctx, vec![button(on, false)]);
+        assert_eq!((&ws.vessels.marks.items[..], ws.vessels.marks.selected), (&[first][..], Some(0)));
+    }
+
+    #[test]
+    fn here_is_where_the_crosshair_is_and_nowhere_off_the_vessel() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        ws.vessels.align = false;
+        ws.go_along(at(&ws, 20.0));
+        click_text(&mut ws, &ctx, "Length");
+        // Put in the slices, a little beside the axis. (A voxel is a millimetre here.)
+        let put = |ws: &mut SegmentationWorkspace, x: f64, y: f64| ws.state.as_mut().unwrap().cursor = DVec3::new(x, y, 10.0);
+        put(&mut ws, 52.0, 15.5);
+        click(&mut ws, &ctx, "Here");
+        put(&mut ws, 38.0, 14.0);
+        click(&mut ws, &ctx, "Here");
+        let i = &ws.vessels.marks.items[0];
+        assert!((i.points[0].x - 52.0).abs() < 0.5 && (i.points[1].x - 38.0).abs() < 0.5, "{i:?}");
+        // In the other segment, and at the tip of the branch this path does not take.
+        let tip = ws.vessels.result.as_ref().unwrap().tree.branches[1 - trunk(&ws)].points.last().unwrap().ras;
+        for (x, y) in [(45.0, 42.0), (tip[0], tip[1])] {
+            put(&mut ws, x, y);
+            assert!(says(&mut ws, &ctx, "The crosshair is not in the vessel along this path"), "{x} {y}");
+            click(&mut ws, &ctx, "Here");
+            assert_eq!((ws.vessels.marks.items.len(), ws.vessels.marks.pending.len()), (1, 0), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn the_tool_gives_way_to_others_and_hides_nothing_else() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        let views = |ws: &mut SegmentationWorkspace| {
+            let input = RawInput { time: Some(ctx.input(|i| i.time) + 0.1), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 1000.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+        };
+        views(&mut ws);
+        // Choosing it shows what it places; Space hides that again.
+        ws.info = false;
+        click_text(&mut ws, &ctx, "Length");
+        views(&mut ws);
+        assert!(ws.info);
+        ws.info = false;
+        views(&mut ws);
+        assert!(!ws.info && ws.vessels.marks.tool.is_some());
+        let to = at(&ws, 50.0);
+        click_graph(&mut ws, &ctx, to);
+        views(&mut ws);
+        assert!(ws.info, "a point placed is seen");
+        // A measuring tool or an effect chosen puts it away.
+        ws.measure.choose(Some(MeasureTool::Ruler));
+        views(&mut ws);
+        assert_eq!((ws.vessels.marks.tool, ws.vessels.marks.pending.len()), (None, 0));
+        ws.measure.choose(None);
+        views(&mut ws);
+        click_text(&mut ws, &ctx, "Length");
+        ws.effect = Some(Effect::Draw);
+        views(&mut ws);
+        assert_eq!(ws.vessels.marks.tool, None);
+        // Chosen after the effect both are in use; folded away, only what can be seen is.
+        click_text(&mut ws, &ctx, "Length");
+        views(&mut ws);
+        assert!(ws.vessels.marks.tool.is_some() && ws.effect.is_some());
+        click(&mut ws, &ctx, "Centerline (");
+        (0..10).for_each(|_| drop(frame(&mut ws, &ctx, vec![])));
+        assert_eq!(ws.vessels.marks.tool, None);
+    }
+
+    #[test]
+    fn a_mouth_within_the_average_or_along_a_length_is_told() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        let (n, r) = (at(&ws, 38.0), at(&ws, 28.0));
+        ws.add_mark(Kind::Narrowing, &[n, r]).unwrap();
+        let alone = narrowing(&ws, 0).reference_diameter_mm;
+        assert!(!ws.mark_text(0).unwrap().contains("branch"));
+        ws.vessels.marks.items[0].average_mm = 6.0;
+        assert!(narrowing(&ws, 0).reference_diameter_mm > alone, "the mouth is in the mean");
+        let side = 2 - trunk(&ws);
+        assert!(ws.mark_text(0).unwrap().contains(&format!("R1's average takes in the mouth of branch {side}")), "{:?}", ws.mark_text(0));
+        assert!(says(&mut ws, &ctx, "R1's average takes in the mouth"));
+        // A length: only where it runs past the branch.
+        for (from, told) in [(28.0, false), (22.0, true)] {
+            ws.vessels.marks.items.clear();
+            ws.add_mark(Kind::Length, &[at(&ws, from), at(&ws, 60.0)]).unwrap();
+            assert_eq!(ws.mark_text(0).unwrap().contains(&format!("The mouth of branch {side} is part of the diameters")), told, "{:?}", ws.mark_text(0));
+        }
+    }
+
     #[test]
     fn a_length_along_the_vessel_and_a_reference_where_a_branch_joins() {
         let ctx = Context::default();
@@ -892,7 +1112,8 @@ mod tests {
             ws.sync_path();
             let Some(Ok(Measured::Narrowing(n))) = read(&ws, 0).other else { panic!("{:?}", read(&ws, 0)) };
             assert!((n.diameter_percent - 75.0).abs() < 1e-6 && (n.area_percent - 93.75).abs() < 1e-6, "{n:?}");
-            assert!(matches!(read(&ws, 1), Reading { found: Ok(_), other: Some(Err(_)), .. }), "it has no lumen there");
+            let r = read(&ws, 1);
+            assert!(r.found.is_ok() && r.other.as_ref().unwrap().as_ref().unwrap_err().contains("the reference has no lumen"), "{r:?}");
         }
         assert!(says(&mut ws, &ctx, "The lumen compared: 75 % by diameter · 94 % by area"));
         // Another tree from the same segment: its branches are others, though all else is the same.

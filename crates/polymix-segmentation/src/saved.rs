@@ -160,6 +160,8 @@ struct ScanRef<'a> {
     masking: &'a Masking,
     settings: Option<&'a Settings>,
     vessels: &'a Vessels,
+    /// Whether the planes follow a vessel: one setting for both scans, that of the one in the views.
+    follow: bool,
     measure: &'a polymix_imaging::Measurements,
 }
 
@@ -222,7 +224,7 @@ impl ScanRef<'_> {
                 // The path shown: to the tip of this branch, from there.
                 "branch": v.branch,
                 "from": crate::vessel_path::start_key(v.start),
-                "follow": v.align,
+                "follow": self.follow,
                 "along": v.marks.items.iter().map(crate::vessel_marks::to_json).collect::<Vec<_>>(),
                 // The segment it was extracted from, as it is.
                 "of": v.result.as_ref().filter(|r| r.version == self.seg.version).map(|r| r.label),
@@ -257,7 +259,7 @@ impl ScanRef<'_> {
         self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
         format!("{:?}", self.masking).hash(h);
         let v = self.vessels;
-        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version)), v.branch, v.start, v.align).hash(h);
+        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version)), v.branch, v.start, self.follow).hash(h);
     }
 }
 
@@ -393,6 +395,7 @@ impl SegmentationWorkspace {
             masking: &self.masking,
             settings: self.settings.as_ref(),
             vessels: &self.vessels,
+            follow: self.vessels.align,
             measure: &self.measure,
         })
     }
@@ -403,7 +406,7 @@ impl SegmentationWorkspace {
         let other = self.scans.other.as_deref().and_then(|o| {
             let seg = o.seg.as_ref()?;
             let grid = o.volume.as_ref().map(|v| &v.geometry).or(seg.grid.as_ref())?;
-            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, measure: &o.measure })
+            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, follow: self.vessels.align, measure: &o.measure })
         });
         let both = if self.scans.editing_second { [other, here] } else { [here, other] };
         both.into_iter().flatten().collect()
@@ -879,6 +882,7 @@ mod tests {
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
         assert_eq!((back.vessels.branch, back.vessels.start, back.vessels.align), (last, mm_segment::PathStart::Root, false));
         assert_eq!(back.vessels.marks.items, ws.vessels.marks.items);
+        assert_eq!(work.about["scans"][0]["centerline"]["follow"], false, "one setting for both scans");
         assert!(ws.vessels.marks.items.len() == 2 && !back.has_unsaved_work());
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
         let again = back.work().unwrap();

@@ -196,7 +196,7 @@ impl SegmentationWorkspace {
         };
         let key = (r.id, v.start, v.branch);
         if v.path.as_ref().is_some_and(|p| p.key == key) {
-            return;
+            return self.place_at_crosshair();
         }
         let old = v.path.take().map(|p| p.path.at(v.s).centre);
         let cursor = self.state.as_ref().map(|s| vol.geometry.world(s.cursor));
@@ -204,7 +204,26 @@ impl SegmentationWorkspace {
         if let (Some(p), Some(at)) = (&v.path, old.or(cursor)) {
             v.s = p.path.nearest(at).0;
         }
+        v.seen = None;
         self.follow_path();
+        self.place_at_crosshair();
+    }
+
+    /// While the vessel is not followed, the place on the path is where the crosshair is: moved
+    /// in the slices, by a click in 3D or with the scan, it takes the place along, or is away
+    /// from the vessel ([`Vessels::away`]).
+    fn place_at_crosshair(&mut self) {
+        let v = &mut self.vessels;
+        let (None, Some(vol), Some(st), Some(p), Some(r)) = (&v.following, &self.volume, &self.state, &v.path, &v.result) else {
+            v.seen = None;
+            return;
+        };
+        if v.seen.replace(st.cursor) == Some(st.cursor) {
+            return;
+        }
+        let at = crate::vessel_marks::place_near(p, &r.tree.branches, vol.geometry.world(st.cursor));
+        v.away = at.is_none();
+        v.s = at.unwrap_or(v.s);
     }
 }
 
@@ -223,13 +242,15 @@ pub(crate) struct GraphMark {
 /// What the graph shows beside the diameters.
 #[derive(Default)]
 pub(crate) struct GraphInput<'a> {
-    /// The place shown, mm along the path.
-    pub place: f64,
+    /// The place shown, mm along the path (`None`: none, the crosshair is elsewhere).
+    pub place: Option<f64>,
     pub marks: Vec<GraphMark>,
     /// From one place and diameter to another: the reference diameters measured against.
     pub references: Vec<[(f64, f64); 2]>,
     /// The lengths measured, from and to.
     pub lengths: Vec<[f64; 2]>,
+    /// A drag has moved something already.
+    pub moving: bool,
     /// The sections of the lumen compared with.
     pub other: Option<&'a [CrossSection]>,
 }
@@ -310,7 +331,8 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
     let held = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
     if let Some(q) = response.interact_pointer_pos().filter(|_| held || response.clicked()) {
         answer.pressed = held && ui.input(|i| i.pointer.primary_pressed());
-        (answer.moved, answer.clicked) = (response.dragged(), response.clicked());
+        // (A press held still is no drag: what it is on would jump to under the pointer.)
+        (answer.moved, answer.clicked) = (response.dragged() && (g.moving || ui.input(|i| i.pointer.press_origin()) != Some(q)), response.clicked());
         let near = |m: &&GraphMark| m.of.is_some() && on_line(m.mm).distance(q) <= NEAR_MARK;
         // (Of two in one place, that of the measurement selected.)
         let taken = g.marks.iter().filter(near).min_by(|a, b| on_line(a.mm).distance(q).total_cmp(&on_line(b.mm).distance(q)).then(b.selected.cmp(&a.selected)));
@@ -320,7 +342,9 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
         answer.place = Some(mm.clamp(0.0, p.path.length()));
     }
     answer.released = !held && ui.input(|i| i.pointer.primary_released());
-    painter.vline(x_of(answer.place.unwrap_or(g.place)), y_range, Stroke::new(1.5, strong));
+    if let Some(mm) = answer.place.or(g.place) {
+        painter.vline(x_of(mm), y_range, Stroke::new(1.5, strong));
+    }
     for m in &g.marks {
         let c = on_line(m.mm);
         painter.circle(c, if m.selected { 4.0 } else { 3.0 }, if m.selected { mark } else { Color32::TRANSPARENT }, Stroke::new(1.5, mark));
@@ -484,6 +508,27 @@ pub(crate) mod tests {
         assert_eq!((p["from"].as_str(), p["to_the_tip_of_branch"].as_u64(), p["at_mm"].as_f64()), (Some("start"), Some(side as u64 + 1), Some(25.0)), "{p}");
         assert_eq!(p["legs"].as_array().unwrap().len(), 2);
         assert_eq!(p["legs"][1]["to_mm"], p["length_mm"]);
+        // A branch alone is from where it leaves its parent, as its sections are listed, though
+        // the user looks at the path from the start.
+        let listed = &v["branches"][side]["narrowest"]["distance_mm"].as_f64().unwrap();
+        ws.vessels.pick(side, PathStart::Root).unwrap();
+        for (action, args) in [("go_to_section", json!({"branch": side + 1, "distance_mm": listed})), ("measure_along", json!({"kind": "length", "branch": side + 1, "from_mm": 0.0, "to_mm": listed}))] {
+            ws.vessels.pick(side, PathStart::Root).unwrap();
+            let said = act(&mut ws, &ctx, action, args).unwrap();
+            assert!(said["done"].as_str().unwrap().contains(&format!("along branch {}", side + 1)), "{said}");
+            assert_eq!(ws.vessels.start, PathStart::Junction);
+        }
+        let r = ws.vessels.result.as_ref().unwrap();
+        let narrow = DVec3::from(r.sections[side][r.narrowest[side].unwrap().0].ras);
+        act(&mut ws, &ctx, "go_to_section", json!({"branch": side + 1, "distance_mm": listed})).unwrap();
+        assert!(at(&ws).distance(narrow) < 0.1);
+        let said = act(&mut ws, &ctx, "measure_along", json!({"kind": "length", "branch": side + 1, "from": "start", "from_mm": 5.0, "to_mm": 25.0})).unwrap();
+        assert!(said["done"].as_str().unwrap().contains("along the path from the start"), "{said}");
+        // With the crosshair elsewhere there is no place on it, and none is given.
+        act(&mut ws, &ctx, "vessel_view", json!({"follow": false})).unwrap();
+        ws.state.as_mut().unwrap().cursor = DVec3::new(10.0, 42.0, 10.0);
+        let said = act(&mut ws, &ctx, "vessel_view", json!({})).unwrap();
+        assert!(said["done"].as_str().unwrap().contains("the crosshair is not in the vessel"), "{said}");
         assert!(act(&mut ws, &ctx, "vessel_view", json!({"branch": 9})).is_err());
         assert!(act(&mut ws, &ctx, "vessel_view", json!({"from": "tip"})).is_err());
     }

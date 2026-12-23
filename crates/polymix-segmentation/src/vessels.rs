@@ -56,6 +56,12 @@ pub(crate) struct Vessels {
     /// on it, mm from its start.
     pub path: Option<PathState>,
     pub s: f64,
+    /// The crosshair is not in the vessel along this path, so there is no place shown: `s` is
+    /// the last one. (Never while the vessel is followed.)
+    pub away: bool,
+    /// The crosshair (voxel) that `s` and `away` were last worked out from; `None`: it is to be
+    /// done anew.
+    pub seen: Option<DVec3>,
     /// Going to a place along the vessel also turns the planes, one across it and two along it,
     /// and they go on with it from there ([`crate::vessel_follow`]).
     pub align: bool,
@@ -66,7 +72,7 @@ pub(crate) struct Vessels {
 
 impl Default for Vessels {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true, following: None, marks: Marks::default() }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, away: false, seen: None, align: true, following: None, marks: Marks::default() }
     }
 }
 
@@ -131,6 +137,7 @@ impl SegmentationWorkspace {
         self.sync_path();
         let other = self.other_lumen().and_then(Result::ok);
         let readings = self.read_marks(&None);
+        let mut open = false;
         let title = match &self.vessels.result {
             Some(r) => format!("Centerline ({} branch{})", r.tree.branches.len(), if r.tree.branches.len() == 1 { "" } else { "es" }),
             None => "Centerline".into(),
@@ -141,6 +148,7 @@ impl SegmentationWorkspace {
         };
         let of = self.reference_name();
         crate::look::fold(ui, "segmentation.vessels", title, false, |ui| {
+            open = true;
             let v = &mut self.vessels;
             crate::look::hint(ui, "The selected segment's centerline tree, and its diameter along each branch (as SlicerVMTK's Extract centerline and Cross-section analysis).");
             // With a centerline shown, a change of what it keeps shows at once (once a drag ends).
@@ -202,7 +210,7 @@ impl SegmentationWorkspace {
                 for h in ["Branch", "Length mm", "⌀ mm (min–max)"] {
                     ui.label(RichText::new(h).small().strong());
                 }
-                ui.label(RichText::new("Narrowest (auto)").small().strong()).on_hover_text("The smallest cross-section of the branch against the mean of the widest one before it and the widest one after it, by equivalent diameter. Measure a narrowing against places chosen by hand under the graph");
+                ui.label(RichText::new("Narrowest (auto)").small().strong()).on_hover_text("The smallest cross-section of the branch against the median diameter of the branch outside the narrowing (where it is wider than 90 % of that median), by equivalent diameter; the first and the last radius of the branch are left out. Measure a narrowing against places chosen by hand under the graph");
                 ui.end_row();
                 for (k, b) in r.tree.branches.iter().enumerate() {
                     if ui.selectable_label(v.branch == k, format!("{}{}", k + 1, b.parent.map_or(String::new(), |p| format!(" (of {})", p + 1)))).clicked() {
@@ -231,10 +239,10 @@ impl SegmentationWorkspace {
                 let (x0, wide, length) = (rect.min.x + 28.0, rect.width() - 34.0, p.path.length().max(1e-6));
                 let x_of = move |mm: f64| x0 + (mm / length) as f32 * wide;
                 let mm_at = move |x: f32| ((x - x0) / wide) as f64 * length;
-                let g = GraphInput { place: v.s, marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: references(&readings), lengths: lengths(&readings) };
+                let g = GraphInput { place: (!v.away).then_some(v.s), moving: v.marks.moving(), marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: references(&readings), lengths: lengths(&readings) };
                 pressed = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g);
                 v.marks.graph(&pressed, p, label);
-                crate::look::hint(ui, format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)));
+                crate::look::hint(ui, if v.away { "The crosshair is not in the vessel along this path".into() } else { format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)) });
                 follow = ui.checkbox(&mut v.align, "Follow the vessel").on_hover_text("Going to a place (in the graph, or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two. The wheel, a left drag and the arrow keys over the cross-section then go along the vessel. Off: only the crosshair moves").changed();
                 crate::look::hint(ui, match v.following.as_ref().map(|f| crate::PLANES[f.across].label()) {
                     Some(view) => format!("Following: the {} view is the cross-section, and its wheel goes along the vessel", view.to_lowercase()),
@@ -254,6 +262,10 @@ impl SegmentationWorkspace {
                 ui.ctx().copy_text(csv);
             }
         });
+        // (Folded away, nothing would say that a tool of it is in use.)
+        if !open && self.vessels.marks.tool.is_some() {
+            self.vessels.marks.choose(None);
+        }
         if extract {
             self.extract_centerline(&ctx);
         } else if idle && std::mem::take(&mut self.vessels.refresh) {
@@ -275,10 +287,14 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// Follow the vessel from the place shown on, or no more (the planes stay as they are).
+    /// Follow the vessel from where the crosshair is in it, or no more (the planes stay as they
+    /// are). With the crosshair elsewhere, from the next place gone to.
     pub(crate) fn set_following(&mut self, on: bool) {
         self.vessels.align = on;
-        if on {
+        self.sync_path();
+        if on && self.vessels.away {
+            self.say("The crosshair is not in the vessel along this path: press in the graph to follow it from there", false);
+        } else if on {
             self.go_along(self.vessels.s);
         } else {
             self.stop_following("The planes no longer follow the vessel");
@@ -344,7 +360,7 @@ impl SegmentationWorkspace {
         }
         self.paint_marks(ui, maps);
         // The place shown, over the 3D view.
-        if let (Some((rect, project)), Some(p)) = (&project_3d, path) {
+        if let (Some((rect, project)), Some(p)) = (&project_3d, path.filter(|_| !self.vessels.away)) {
             if let Some(at) = project(to_voxel.transform_point3(p.path.at(self.vessels.s).centre)) {
                 ui.painter_at(*rect).circle_stroke(at, 6.0, Stroke::new(1.5, egui::Color32::WHITE));
             }

@@ -60,6 +60,7 @@ pub(crate) fn tests_state(ws: &mut SegmentationWorkspace) -> Value {
 }
 
 fn state(ws: &mut SegmentationWorkspace) -> Value {
+    ws.sync_path();
     let volume = ws.volume.as_ref().map(|v| {
         let g = &v.geometry;
         json!({
@@ -162,7 +163,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "vessel_view": ws.vessels.path.as_ref().map(|p| json!({
             "to_the_tip_of_branch": p.key.2 + 1,
             "from": crate::vessel_path::start_key(p.key.1),
-            "at_mm": round(ws.vessels.s, 2),
+            "at_mm": (!ws.vessels.away).then(|| round(ws.vessels.s, 2)),
             "length_mm": round(p.path.length(), 2),
             "following": ws.vessels.following.is_some(),
             "measured_along": ws.vessels.marks.items.len(),
@@ -203,13 +204,16 @@ fn path_json(ws: &SegmentationWorkspace) -> Option<Value> {
         "to_the_tip_of_branch": p.key.2 + 1,
         "from": crate::vessel_path::start_key(p.key.1),
         "length_mm": round(p.path.length(), 2),
-        "at_mm": round(ws.vessels.s, 2),
+        // (Null: the crosshair is not in the vessel along it.)
+        "at_mm": (!ws.vessels.away).then(|| round(ws.vessels.s, 2)),
         "legs": legs,
         "narrowest": p.narrowest.map(|(i, pct)| json!({"narrowing_percent": round(pct, 1), "distance_mm": round(p.sections[i].distance_mm, 2)})),
     }))
 }
 
-/// The path `args` ask for (`branch`, `from`, `from_branch`), chosen; as it is without them.
+/// The path `args` ask for (`branch`, `from`, `from_branch`), chosen; as it is without them. A
+/// branch alone is from where it leaves its parent, as the distances listed for branches are,
+/// whatever start the user chose.
 fn choose_path(ws: &mut SegmentationWorkspace, a: &Args) -> Result<(), String> {
     let n = ws.vessels.result.as_ref().ok_or("No centerline yet: centerline first")?.tree.branches.len();
     let number = |b: usize| b.checked_sub(1).filter(|b| *b < n).ok_or(format!("there are {n} branches"));
@@ -221,7 +225,8 @@ fn choose_path(ws: &mut SegmentationWorkspace, a: &Args) -> Result<(), String> {
             ws.vessels.pick(branch, PathStart::Tip(from))?;
         }
         Some(_) => ws.vessels.pick(branch, PathStart::Junction)?,
-        None => ws.vessels.pick_or_branch(branch, ws.vessels.start),
+        None if a.has("branch") => ws.vessels.pick(branch, PathStart::Junction)?,
+        None => {}
     }
     ws.sync_path();
     Ok(())
@@ -326,7 +331,7 @@ fn measure_along(ws: &mut SegmentationWorkspace, a: &Args) -> Result<String, Str
     i.note = a.opt_str("text").unwrap_or_default().trim().to_string();
     let said = if find && kind == Kind::Narrowing { ws.find_narrowest(made) } else { Ok(()) }.and_then(|()| ws.mark_text(made));
     match said {
-        Ok(text) => Ok(format!("Measurement {made} along the vessel: {text}")),
+        Ok(text) => Ok(format!("Measurement {made}, along {}: {text}", ws.vessels.path.as_ref().map_or("the vessel".into(), path_words))),
         Err(e) => {
             ws.vessels.marks.remove(made);
             Err(e)
@@ -334,14 +339,22 @@ fn measure_along(ws: &mut SegmentationWorkspace, a: &Args) -> Result<String, Str
     }
 }
 
-/// Where the path shown is at, and what was measured there.
-fn at_on_path(ws: &SegmentationWorkspace) -> Result<String, String> {
-    let (v, p) = (&ws.vessels, ws.vessels.path.as_ref().ok_or("The path is too short to follow")?);
-    let along = match p.key.1 {
+/// Which path it is, in words.
+fn path_words(p: &crate::vessel_path::PathState) -> String {
+    match p.key.1 {
         PathStart::Junction => format!("branch {}", p.key.2 + 1),
         PathStart::Root => format!("the path from the start to the tip of branch {}", p.key.2 + 1),
         PathStart::Tip(k) => format!("the path from the tip of branch {} to the tip of branch {}", k + 1, p.key.2 + 1),
-    };
+    }
+}
+
+/// Where the path shown is at, and what was measured there.
+fn at_on_path(ws: &SegmentationWorkspace) -> Result<String, String> {
+    let (v, p) = (&ws.vessels, ws.vessels.path.as_ref().ok_or("The path is too short to follow")?);
+    let along = path_words(p);
+    if v.away {
+        return Ok(format!("The path is {along} ({:.1} mm long); the crosshair is not in the vessel along it: at_mm goes to a place on it", p.path.length()));
+    }
     Ok(format!("At {:.1} mm along {along} ({:.1} mm long): {}", v.s, p.path.length(), p.reading(v.s)))
 }
 
@@ -643,19 +656,21 @@ pub fn actions() -> Vec<Action> {
         Action::new(
             "go_to_section",
             "Move the crosshair to a cross-section of the last centerline (branch number, distance along it in mm; default the narrowest), turning the planes with the vessel there unless align is false, from where they follow it (step_along): the view most nearly across it (axial for a vessel running up, sagittal for one running left to right) shows its cross-section, the other two run along it",
-            json!({"branch": arg::integer("Branch (1 = the first)"), "distance_mm": arg::number("Distance along the path to the branch's tip, mm: from where the branch leaves its parent, unless vessel_view chose another start"), "align": arg::boolean("Turn the planes with the vessel (default true)")}),
+            json!({"branch": arg::integer("Branch (1 = the first)"), "distance_mm": arg::number("Distance along the branch, mm, from where it leaves its parent, as segmentation_centerline lists its sections (without `branch`: along the path shown)"), "align": arg::boolean("Turn the planes with the vessel (default true)")}),
         ),
         Action::new(
             "vessel_view",
             "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. Says where on the path the views are, and the diameter there",
-            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it")}),
+            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: junction with `branch`, otherwise as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it")}),
         ),
         Action::new(
             "measure_along",
             "Measure along the path shown (vessel_view). narrowing: how narrow the vessel is at `at_mm` (or `at`) against one or two normal places, `references_mm` (or `references`), by diameter and by area; find_narrowest takes the smallest cross-section between two references, or from one to the path's end on at_mm's side. length: from from_mm to to_mm along the vessel, with the diameters between. A reference where another branch joins is refused: the wider vessel is measured there. Distances in mm along the path; what is made is listed in segmentation_centerline's measured_along and kept with the project. remove: one, by its number there; clear: all",
             json!({
                 "kind": arg::choice(&["narrowing", "length"], "What to measure"),
-                "branch": arg::integer("Choose the path to this branch's tip first (default: as chosen)"),
+                "branch": arg::integer("Choose the path to this branch's tip first (default: the path shown)"),
+                "from": arg::choice(&["junction", "start", "tip"], "Where that path starts (default: junction with `branch`)"),
+                "from_branch": arg::integer("from tip: that branch"),
                 "at_mm": arg::number("narrowing: the narrow place"),
                 "at": arg::point("The same as a point (RAS mm)"),
                 "references_mm": {"type": "array", "items": {"type": "number"}, "description": "narrowing: one or two normal places"},

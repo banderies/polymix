@@ -1422,10 +1422,10 @@ impl SegmentationWorkspace {
             self.scans.move_tool = false;
         } else if escape && self.vessels.placing {
             self.vessels.placing = false;
-        } else if escape && self.vessels.marks.cancel() {
-            // (Points placed along a vessel, or the tool that places them.)
         } else if escape && self.measure.cancel_pending() {
             // (A measurement being made, its menu or its text.)
+        } else if escape && self.sketch.is_none() && self.vessels.marks.cancel() {
+            // (Points placed along a vessel, or the tool that places them.)
         } else if escape && self.measure.tool.is_some() {
             self.measure.choose(None);
         } else if escape && self.sketch.take().is_none() {
@@ -2110,7 +2110,8 @@ impl SegmentationWorkspace {
             self.points_before(&ctx);
             self.measure.delete_key(&ctx);
         }
-        self.info |= self.measure.take_used() || placing || self.vessels.marks.tool.is_some();
+        self.vessels.marks.give_way(self.measure.tool, self.effect);
+        self.info |= self.measure.take_used() || placing || self.vessels.marks.take_used();
         self.measure.hidden = !self.info;
         let tool_drags = moving || placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
         let on_point = live && self.points.busy();
