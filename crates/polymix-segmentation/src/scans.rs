@@ -1,7 +1,8 @@
 //! Two scans in Volumes: a second scan (e.g. a cone-beam CT beside a T1 post-contrast MRI)
 //! opened beside the first, each with its own segmentation, views and centerline. One is in the
 //! views and edited at a time; the other is shown over it where the placement puts it, and a
-//! slider in the views' bottom left corner fades from one scan to the other.
+//! slider in the views' bottom left corner fades from one scan to the other. Or both have views
+//! of their own, side by side ([`crate::pair`]).
 //!
 //! The placement is scan 2's world → scan 1's (RAS mm). It is set by hand (turns and shifts in
 //! the panel, or the Move tool's drags in the slice views) and by registering: the scans'

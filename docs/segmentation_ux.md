@@ -12,7 +12,8 @@ choice is remembered. "Current" is the default.
 - One column held four kinds of thing (segments, tools, analysis, export) with rules between them.
 - The main button of a step looked like every other button.
 - A segment's status was a dot told apart by colour alone.
-- At 1440 points wide the toolbar ran off the window: "Smooth" could not be reached.
+- At 1440 points wide the toolbar ran off the window: "Smooth" could not be reached. (It wraps now,
+  as the redesigns' do.)
 
 ## Rules the redesigns follow
 
@@ -41,6 +42,24 @@ is that segment.
 MPR (**2D | MPR | ⟲** in the toolbar, the bar under each slice view, `M` and `R`) works the same in
 every layout.
 
+## Two scans side by side
+
+**Side by side** in the toolbar (`B`) works the same in every layout. The toolbar then starts with
+both scans' names, the one in use marked, and has a row of its own for the views shown and
+**Linked ▾**, so that what it says never moves the views.
+
+| Key | Does |
+|---|---|
+| `B` | Side by side, or one scan over the other |
+| `L`, tapped | The scans' views linked, or each alone |
+| `L`, held | Only the scan you move moves; linked again when let go, as far apart as they then are |
+| Double-click a view | That plane of both scans alone, and back |
+
+Down to a window 1100 points wide nothing in the toolbar, in the bars under the views or over the
+images is cut off (`pair/narrow_tests.rs` checks every layout): the toolbar wraps, a bar puts what
+has no room in its **… ▾** menu, and a view's texts break or shorten. The slab's thickness and ⟲
+keep their room while there is nothing to set, so MPR and slabs do not move the views.
+
 ## Known limits
 
 - The Two scans section (`scans.rs`, `lines.rs`) only got its new header: it is being worked on in
@@ -48,7 +67,9 @@ every layout.
   matched points too), Match points is a fold inside the section's, Register is not a main button yet, Move
   looks like a label while off, its Undo and Redo (of the placement) are named like those of the
   segments, and its text says the centerline is "below" where it is in the Analyze tab.
-- The 3D view's own controls are cut off when that view is narrow, in every layout, as before.
+- The 3D view's own controls take several rows when that view is narrow, in every layout.
+- With both side panels, C · Workbench leaves little room for two scans in a narrow window: A or B
+  suit side by side better there.
 - In the light theme, the 3D view's labels are dark on dark, in every layout, as before.
 
 ## Also changed in the current layout

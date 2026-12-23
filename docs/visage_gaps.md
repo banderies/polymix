@@ -7,11 +7,14 @@ aneurysm and stent work. Effort: S, M or L.
 
 | Feature | Today in Polymix | Effort |
 |---|---|---|
-| Two scans side by side, their scrolling, zoom and angle linked | One in the views at a time, the other blended over it | M–L |
 | A vessel straightened along its centerline (lumen view), and the curved view | Cross-sections only | M |
 | Scrolling along a vessel in cross-section | Partly: one section at a time | S |
 | Narrowing in % against a reference chosen by hand; length between two points of a centerline | Partly | S |
 | Pictures of a view, or of all of them, saved to a file | — | S |
+
+No longer missing: two scans side by side, their position, zoom, angle and slab linked (*Side by
+side* in the Volumes toolbar, `B`; see segmentation_tools.md §8). Not taken over: more than two
+scans at once, and a 3D view for each.
 
 ## Useful
 
