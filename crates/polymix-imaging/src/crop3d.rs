@@ -19,7 +19,8 @@ pub(crate) const MOST: usize = 8;
 const SMALLEST: f64 = 1.0;
 /// The handles' reach, points.
 const REACH: f32 = 14.0;
-const LINES: Color32 = Color32::from_rgb(255, 214, 120);
+/// The box's colour: none of the slice planes'.
+const LINES: Color32 = Color32::from_rgb(205, 160, 255);
 
 /// A box in RAS millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -245,7 +246,14 @@ impl VolumeView3d {
             let r = ui.interact(Rect::from_center_size(at, Vec2::splat(REACH)), ui.scope_id().with(("crop", self.crop_id(), k)), if stuck { Sense::hover() } else { Sense::drag() });
             let hot = !stuck && (r.hovered() || r.dragged());
             let colour = if stuck { Color32::from_gray(110) } else if hot { Color32::WHITE } else { LINES };
-            painter.circle(at, if hot { 5.5 } else { 4.5 }, colour, Stroke::new(1.5, Color32::from_black_alpha(190)));
+            if k == 6 {
+                // (A frame, which the crosshair's ring leaves in sight when both are there.)
+                let square = Rect::from_center_size(at, Vec2::splat(REACH));
+                painter.rect_stroke(square, 2.0, Stroke::new(3.0, Color32::from_black_alpha(150)), egui::StrokeKind::Middle);
+                painter.rect_stroke(square, 2.0, Stroke::new(if hot { 2.0 } else { 1.5 }, colour), egui::StrokeKind::Middle);
+            } else {
+                painter.circle(at, if hot { 5.5 } else { 4.5 }, colour, Stroke::new(1.5, Color32::from_black_alpha(190)));
+            }
             let r = r.on_hover_text(match (k, stuck) {
                 (6, _) => "Drag to move the box",
                 (_, true) => "This side faces you: turn the view to move it, or type the box's size in Crop",
@@ -296,6 +304,8 @@ impl VolumeView3d {
 /// What is in the Crop menu.
 fn crop_settings(ui: &mut egui::Ui, crop: &mut Crop3d, vol: &LoadedVolume, state: &mut ViewState) {
     ui.set_min_width(260.0);
+    // (A menu draws buttons and numbers as bare text: here they are fields to type in.)
+    ui.visuals_mut().widgets = ui.ctx().global_style().visuals.widgets.clone();
     let mut on = crop.bounds.is_some();
     if ui.checkbox(&mut on, "Box").on_hover_text("Show only what lies in a box. It starts as the whole volume: drag its sides' dots, or type its size").changed() {
         crop.bounds = on.then(|| CropBox::whole(vol));

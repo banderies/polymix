@@ -11,10 +11,7 @@ aneurysm and stent work. Effort: S, M or L.
 | A vessel straightened along its centerline (lumen view), and the curved view | Cross-sections only | M |
 | Scrolling along a vessel in cross-section | Partly: one section at a time | S |
 | Narrowing in % against a reference chosen by hand; length between two points of a centerline | Partly | S |
-| Values along a line, as a graph | — | S |
 | Pictures of a view, or of all of them, saved to a file | — | S |
-| A click in the 3D view brings the slices there; the crosshair and planes shown in 3D | — | S |
-| The 3D view cut by a box, slab or plane | — | M |
 
 ## Useful
 

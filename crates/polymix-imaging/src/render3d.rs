@@ -883,8 +883,10 @@ impl VolumeView3d {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, rect: Rect, vol: &LoadedVolume, state: &mut ViewState, has_labels: bool) {
+        // (On more than one row where the view is narrow.)
         let bar = Rect::from_min_size(rect.min + egui::vec2(6.0, 6.0), egui::vec2(rect.width() - 12.0, 22.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("volume3d.controls", self.id)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)).id_salt(("volume3d.controls", self.id)));
+        child.spacing_mut().slider_width = 64.0;
         egui::ComboBox::from_id_salt(("volume3d.mode", self.id)).selected_text(self.mode.label()).width(80.0).show_ui(&mut child, |ui| {
             for m in Mode3d::ALL {
                 ui.selectable_value(&mut self.mode, m, m.label());
