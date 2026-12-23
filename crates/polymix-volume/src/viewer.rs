@@ -368,6 +368,56 @@ mod tests {
         }
     }
 
+    /// The values along a distance, graphed in a window over the viewer: under the image's masked
+    /// name, a click in it moving the crosshair, gone with what is drawn over the images.
+    #[test]
+    fn a_distance_is_graphed_over_the_viewer() {
+        let g = Geometry::from_axes([20, 20, 20, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = Arc::new(LoadedVolume::from_values("ramp", [20, 20, 20], (0..8000).map(|k| (k % 20) as f32).collect(), g));
+        let (a, b) = (DVec3::new(2.0, 9.0, 9.0), DVec3::new(17.0, 9.0, 9.0));
+        let line = polymix_imaging::measure::measure(&vol, polymix_imaging::MeasureTool::Ruler, mm_volume::slice::Plane::Axial, 9, vec![a, b]);
+        let state = ViewState::new(&vol);
+        let mut v = Viewer { open: true, volume: Some((1, vol)), state: Some(state), name: "Smith^Jane".into(), ..Viewer::default() };
+        v.measure.items.push(line);
+        v.measure.show_profile(0);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |v: &mut Viewer, events: Vec<egui::Event>| {
+            time += 0.12;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+            let out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                v.ui_with(ui, "image", &[], &|_| "Image 1".into());
+            });
+            let mut texts = Vec::new();
+            fn add(s: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| add(s, texts)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| add(&s.shape, &mut texts));
+            texts
+        };
+        (0..4).for_each(|_| drop(frame(&mut v, Vec::new())));
+        let texts = frame(&mut v, Vec::new());
+        let title = texts.iter().find(|t| t.0 == "Values along the line").expect("the window").1;
+        assert!(!texts.iter().any(|t| t.0.contains("Smith")), "{texts:?}");
+        assert!(texts.iter().filter(|t| t.0.contains("Image 1")).count() > 3, "in the views' corners and over the graph: {texts:?}");
+        // In the graph, right of its middle.
+        let before = v.state.as_ref().unwrap().cursor;
+        let at = title.center() + egui::vec2(60.0, 120.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for e in [egui::Event::PointerMoved(at), button(true), button(false)] {
+            frame(&mut v, vec![e]);
+        }
+        let cursor = v.state.as_ref().unwrap().cursor;
+        assert!(cursor != before && cursor.x > 9.5 && cursor.x < 17.0 && (cursor.y, cursor.z) == (9.0, 9.0), "{cursor}");
+        v.info = false;
+        frame(&mut v, Vec::new());
+        assert!(!frame(&mut v, Vec::new()).iter().any(|t| t.0 == "Values along the line"));
+    }
+
     #[test]
     fn a_failed_load_is_not_tried_again_until_asked() {
         let (ctx, bad) = (egui::Context::default(), unreadable());
