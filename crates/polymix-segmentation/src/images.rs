@@ -296,19 +296,17 @@ impl SegmentationWorkspace {
 
     // ------------------------------------------------------------------ Match points
 
-    /// The crosshair is in the scan in the views (side by side it follows the other's, which may
+    /// The crosshair (RAS), which is to be in the scan in the views (side by side it follows the other's, which may
     /// go on where this one ends).
-    fn crosshair_inside(&self) -> Result<(), String> {
-        let (Some(v), Some(s)) = (&self.volume, &self.state) else { return Ok(()) };
-        let there = (0..3).all(|a| (-0.5..=v.dims[a] as f64 - 0.5).contains(&s.cursor[a]));
-        there.then_some(()).ok_or_else(|| "The crosshair is outside this scan".into())
+    fn crosshair_inside(&self) -> Result<DVec3, String> {
+        let (Some(v), Some(at)) = (&self.volume, self.exact_crosshair()) else { return Err("No scan is open".into()) };
+        let there = (0..3).all(|a| (-0.5..=v.dims[a] as f64 - 0.5).contains(&at[a]));
+        there.then(|| v.geometry.world(at)).ok_or_else(|| "The crosshair is outside this scan".into())
     }
 
     /// The crosshair, in the world of the scan in the views, added to that scan's points.
     pub(crate) fn add_match_point(&mut self) -> Result<String, String> {
-        let (Some(v), Some(s)) = (&self.volume, &self.state) else { return Err("No scan is open".into()) };
-        self.crosshair_inside()?;
-        let (n, p) = (self.scans.editing_second as usize, v.geometry.world(s.cursor));
+        let (n, p) = (self.scans.editing_second as usize, self.crosshair_inside()?);
         self.scans.points[n].push(p);
         let count = self.scans.points[n].len();
         self.select_point(Some((crate::points::Set::Matches, count - 1)));
@@ -317,11 +315,9 @@ impl SegmentationWorkspace {
 
     /// Point number `k` of the scan in the views, put at the crosshair.
     pub(crate) fn move_match_point(&mut self, k: usize) -> Result<String, String> {
-        let (Some(v), Some(s)) = (&self.volume, &self.state) else { return Err("No scan is open".into()) };
-        self.crosshair_inside()?;
-        let n = self.scans.editing_second as usize;
+        let (n, at) = (self.scans.editing_second as usize, self.crosshair_inside()?);
         let p = self.scans.points[n].get_mut(k).ok_or_else(|| format!("There is no point {} on scan {}", k + 1, n + 1))?;
-        *p = v.geometry.world(s.cursor);
+        *p = at;
         Ok(format!("Moved point {} on scan {}", k + 1, n + 1))
     }
 

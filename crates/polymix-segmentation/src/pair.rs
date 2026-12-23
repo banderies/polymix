@@ -9,7 +9,7 @@ use glam::{DMat3, DMat4, DVec3};
 use mm_volume::load::LoadedVolume;
 use mm_volume::slice::Plane;
 use polymix_imaging::oblique::Frame;
-use polymix_imaging::{grid_frames, layers, OtherGrid, Sight, Slab, SliceView, ViewState};
+use polymix_imaging::{grid_frames, layers, OtherGrid, Sight, Slab, SliceView, ViewMap, ViewState};
 use std::sync::{Arc, Weak};
 
 /// What the scans are called over their views.
@@ -154,11 +154,13 @@ pub(crate) struct Pair {
     pub plane: usize,
     /// The plane last under the pointer.
     pub pointed: usize,
-    /// Where each scan's slice views were drawn last, and their widgets.
+    /// Where each scan's slice views were drawn last, and their widgets with what they showed.
     pub rects: [[Rect; 3]; 2],
-    ids: [[Option<egui::Id>; 3]; 2],
+    widgets: [[Option<(egui::Id, ViewMap)>; 3]; 2],
     /// The scan, the plane and the voxel under the pointer.
     pub hover: Option<(usize, Plane, DVec3)>,
+    /// The scan and the plane whose view is under the pointer, whatever it shows there.
+    over: Option<(usize, Plane)>,
     pub links: Links,
     /// The scans' views move together.
     pub linked: bool,
@@ -176,6 +178,9 @@ pub(crate) struct Pair {
     placed: bool,
     /// One was moved alone since.
     strayed: bool,
+    /// The scan resliced to the other's slices, its crosshair as the link drew it, and where it was
+    /// put (its voxels; see [`SegmentationWorkspace::exact_crosshair`]).
+    exact: Option<(usize, DVec3, DVec3)>,
     /// The scans these are.
     of: Option<[Weak<LoadedVolume>; 2]>,
     /// The press that made this scan the one in use is not the tool's, until the button is up.
@@ -193,8 +198,9 @@ impl Default for Pair {
             plane: 0,
             pointed: 0,
             rects: [[Rect::NOTHING; 3]; 2],
-            ids: Default::default(),
+            widgets: Default::default(),
             hover: None,
+            over: None,
             links: Links { place: true, zoom: true, angle: true, window: false },
             linked: true,
             offset: DVec3::ZERO,
@@ -204,6 +210,7 @@ impl Default for Pair {
             stood_in: [[Rect::NOTHING; 3]; 2],
             placed: true,
             strayed: false,
+            exact: None,
             of: None,
             swallow: false,
             drawn: false,
@@ -219,9 +226,9 @@ impl Pair {
         (self.layout, self.plane) = (layout, plane.min(2));
     }
 
-    /// The scan in use leads anew, and nothing is kept apart.
-    fn restart(&mut self) {
-        (self.stood, self.offset, self.placed, self.strayed) = (None, DVec3::ZERO, true, false);
+    /// The scan in use leads anew, placed by `pose`, and nothing is kept apart.
+    fn restart(&mut self, pose: DMat4) {
+        (self.stood, self.offset, self.placed, self.strayed, self.pose, self.exact) = (None, DVec3::ZERO, true, false, pose, None);
     }
 
     fn linking(&self) -> bool {
@@ -273,6 +280,7 @@ impl SegmentationWorkspace {
         }
         self.scans.pair.on = on;
         if on {
+            let pose = self.scans.pose;
             let pair = &mut self.scans.pair;
             pair.plane = match self.maximized {
                 Some(0) => 0,
@@ -280,7 +288,9 @@ impl SegmentationWorkspace {
                 Some(3) => 2,
                 _ => pair.pointed,
             };
-            pair.restart();
+            pair.restart(pose);
+            // (Not linked, each is where it was left: how far apart that is, is said.)
+            pair.strayed = !(pair.linking() && pair.links.place);
             self.drop_ours();
             Ok("The scans are side by side: click a view to use its scan".into())
         } else {
@@ -298,7 +308,7 @@ impl SegmentationWorkspace {
             return;
         }
         let pair = &mut self.scans.pair;
-        (pair.drawn, pair.hover, pair.ids, pair.held, pair.swallow) = (false, None, Default::default(), None, false);
+        (pair.drawn, pair.hover, pair.over, pair.widgets, pair.held, pair.swallow) = (false, None, None, Default::default(), None, false);
         let other = self.scans.other.as_mut().and_then(|o| Some((o.volume.as_ref()?, o.state.as_mut()?)));
         for (vol, s) in self.volume.as_ref().zip(self.state.as_mut()).into_iter().chain(other) {
             if std::mem::take(&mut s.resliced) {
@@ -310,13 +320,14 @@ impl SegmentationWorkspace {
 
     /// The view area with the scans side by side.
     pub(crate) fn pair_ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
-        let Some(vol) = self.volume.clone() else { return };
         let cells = self.scans.pair.layout.rects(ui.available_rect_before_wrap(), self.scans.pair.plane, GAP);
         // A strip above each view, and its bar under it.
         self.scans.pair.rects = cells.slices.map(|s| s.map(|c| if c.is_positive() { Rect::from_min_max(c.min + vec2(0.0, STRIP), c.max - vec2(0.0, mpr::BAR)) } else { Rect::NOTHING }));
         self.scans.pair.drawn = true;
-        self.scans.pair.hover = None;
+        (self.scans.pair.hover, self.scans.pair.over) = (None, None);
         self.press_other(ui.ctx());
+        // (Only now: the press may have changed the scan in use, whose 3D view this is.)
+        let Some(vol) = self.volume.clone() else { return };
         let active = self.in_use();
         let own = self.scans.pair.rects[active];
         self.rects = [own[0], cells.view3d, own[1], own[2]];
@@ -371,19 +382,22 @@ impl SegmentationWorkspace {
             self.viewer_bar(ui, k, Rect::from_min_size(r.left_bottom(), vec2(r.width(), mpr::BAR)));
         }
         let mut show = self.slice_views(ui, &vol, rects, live, Some(n));
-        self.scans.pair.ids[n] = [None; 3];
+        self.scans.pair.widgets[n] = [None; 3];
         for (plane, r) in &show.responses {
             let k = PLANES.iter().position(|p| p == plane).unwrap_or(0);
-            self.scans.pair.ids[n][k] = Some(r.response.id);
+            self.scans.pair.widgets[n][k] = Some((r.response.id, r.map));
             if let Some(v) = r.hover_voxel {
                 self.scans.pair.hover = Some((n, *plane, v));
+            }
+            if r.response.hovered() {
+                self.scans.pair.over = Some((n, *plane));
                 self.scans.pair.pointed = k;
             }
         }
         if live {
             self.swallow_press(ui.ctx(), &mut show);
             self.slice_input(ui, &vol, &mut show);
-        } else {
+        } else if !self.points_beside(&show.responses) {
             self.measure.input(&vol, &show.responses);
         }
         self.slice_overlays(ui, &vol, &show.maps, live);
@@ -400,10 +414,8 @@ impl SegmentationWorkspace {
             return;
         }
         // (The view's own press: not one on its slider, nor on a menu or a window over it.)
-        let ids = self.scans.pair.ids[1 - self.in_use()];
-        if !ids.into_iter().flatten().any(|id| ctx.read_response(id).is_some_and(|r| r.is_pointer_button_down_on())) {
-            return;
-        }
+        let mut views = self.scans.pair.widgets[1 - self.in_use()].into_iter().flatten();
+        let Some((_, map)) = views.find(|(id, _)| ctx.read_response(*id).is_some_and(|r| r.is_pointer_button_down_on())) else { return };
         match self.activate_other() {
             Err(e) => self.say(e, false),
             Ok(_) => {
@@ -412,6 +424,9 @@ impl SegmentationWorkspace {
                 if self.scans.pair.swallow {
                     let what = if self.vessels.placing { "to place an end".into() } else { effect.map_or_else(String::new, |e| format!("for {}", e.label())) };
                     self.say(format!("{} in use · press again {what}", NAMES[self.in_use()]), false);
+                } else {
+                    // A point under it is taken hold of at once.
+                    self.points.enter(map);
                 }
             }
         }
@@ -525,8 +540,10 @@ impl SegmentationWorkspace {
                 pair.held = pair.held.map(|_| true);
                 pair.strayed |= was[0].cursor != now[0].cursor || was[1].cursor != now[1].cursor;
             }
+            // (Placed otherwise, they are no longer at the same anatomy either.)
+            pair.strayed |= pair.pose != pose;
             (pair.stood, pair.placed) = (Some(now), false);
-            return false;
+            return self.keep_apart();
         }
         let resumed = pair.links.place && !pair.placed;
         let (same_pose, same_views) = (pair.pose == pose, pair.stood_in == pair.rects);
@@ -541,11 +558,11 @@ impl SegmentationWorkspace {
         let fresh = resumed || !same_pose || pair.stood.is_none();
         let strayed = pair.strayed && resumed;
         if !same_pose {
-            if std::mem::take(&mut pair.offset) != DVec3::ZERO || strayed {
+            if (std::mem::take(&mut pair.offset) != DVec3::ZERO || strayed) && pair.links.place {
                 self.say("The placement changed: the scans are aligned by it again", false);
             }
-        } else if strayed {
-            self.scans.pair.offset = self.apart_now();
+        } else if resumed {
+            self.keep_apart();
         }
         self.follow(lead, fresh);
         let stood = self.sides().map(|sides| sides.map(|s| Stand::of(s.state, s.views)));
@@ -553,10 +570,21 @@ impl SegmentationWorkspace {
         if pair.links.place {
             pair.strayed = false;
         } else if let (Some(was), Some(is)) = (&pair.stood, &stood) {
-            pair.strayed |= was[0].cursor != is[0].cursor || was[1].cursor != is[1].cursor;
+            pair.strayed |= !same_pose || was[0].cursor != is[0].cursor || was[1].cursor != is[1].cursor;
         }
         (pair.stood, pair.pose, pair.stood_in, pair.placed) = (stood, pose, pair.rects, pair.links.place);
+        self.keep_apart();
         true
+    }
+
+    /// Since one was moved alone, how far apart they are is what they are kept at once linked.
+    /// Whether that changed.
+    fn keep_apart(&mut self) -> bool {
+        let was = self.scans.pair.offset;
+        if self.scans.pair.strayed {
+            self.scans.pair.offset = self.apart_now();
+        }
+        self.scans.pair.offset != was
     }
 
     /// Start over with other scans, and leave the planes each its own when the placement mirrors
@@ -567,8 +595,7 @@ impl SegmentationWorkspace {
         let pair = &mut self.scans.pair;
         if !pair.of.as_ref().is_some_and(|of| Weak::ptr_eq(&of[0], &now[0]) && Weak::ptr_eq(&of[1], &now[1])) {
             pair.of = Some(now);
-            pair.restart();
-            pair.pose = pose;
+            pair.restart(pose);
         }
         if pair.links.angle && DMat3::from_mat4(pose).determinant() < 0.0 {
             pair.links.angle = false;
@@ -596,9 +623,9 @@ impl SegmentationWorkspace {
         if links.window {
             o.state.window = l.state.window;
         }
+        let mut exact = None;
         if links.place {
-            let moved = was.is_none_or(|w| w.cursor != l.state.cursor);
-            link_places(&mut l, &mut o, own, to, moved);
+            exact = link_places(&mut l, &mut o, own, to).map(|(drawn, put)| (if own == Own::Other { lead } else { 1 - lead }, drawn, put));
         }
         for k in (0..3).filter(|_| links.zoom) {
             let (here, there) = (rects[lead][k], rects[1 - lead][k]);
@@ -610,6 +637,9 @@ impl SegmentationWorkspace {
                 }
                 o.views[k].look_at(o.vol, o.state, there, s);
             }
+        }
+        if links.place {
+            self.scans.pair.exact = exact;
         }
     }
 
@@ -628,7 +658,7 @@ impl SegmentationWorkspace {
 
     /// The arrow keys: `slices` on, in the view under the pointer, whichever scan's it is.
     pub(crate) fn pair_slices(&mut self, slices: i64) {
-        let Some((n, plane, _)) = self.scans.pair.hover else { return };
+        let Some((n, plane)) = self.scans.pair.over else { return };
         self.on_side(n, |ws| {
             let of = ws.other_slices(n);
             if let (Some(v), Some(s)) = (&ws.volume, &mut ws.state) {
@@ -637,22 +667,36 @@ impl SegmentationWorkspace {
         });
     }
 
-    /// How both scans fit the views of plane `k`: their outlines together, about the crosshair.
-    /// This is 100 % side by side.
-    fn both_fit(&mut self, k: usize) -> Option<Sight> {
-        let rects = self.scans.pair.rects;
+    /// The crosshair of the scan in the views, where it was put (voxels). A scan resliced to the
+    /// other's slices has it drawn in the middle of the other's voxel, which can be far coarser
+    /// than its own.
+    pub(crate) fn exact_crosshair(&self) -> Option<DVec3> {
+        let at = self.state.as_ref()?.cursor;
+        // (Unless it was moved since.)
+        let exact = self.scans.pair.exact.filter(|(n, drawn, _)| self.side_by_side() && *n == self.in_use() && *drawn == at);
+        Some(exact.map_or(at, |e| e.2))
+    }
+
+    /// How the scans fit the views of plane `k`, scan 1's and scan 2's: their outlines together,
+    /// about the crosshair they share. While their places are not linked, each by itself, as
+    /// large as the other. This is 100 % side by side.
+    fn both_fit(&mut self, k: usize) -> Option<[Sight; 2]> {
+        let pair = &self.scans.pair;
+        let (rects, together) = (pair.rects, pair.linking() && pair.links.place);
         let rect = [rects[0][k], rects[1][k]].into_iter().chain(rects.into_iter().flatten()).find(|r| r.is_positive())?;
-        let both = self.sides()?.map(|s| s.views[k].outline(s.vol, s.state));
-        let u = both[0].union(both[1]);
-        let ppm = (rect.width() / u.width().max(1e-3)).min(rect.height() / u.height().max(1e-3));
-        Some(Sight { ppm, cross: -u.center().to_vec2() * ppm })
+        let mut both = self.sides()?.map(|s| s.views[k].outline(s.vol, s.state));
+        if together {
+            both = [both[0].union(both[1]); 2];
+        }
+        let ppm = both.iter().map(|u| (rect.width() / u.width().max(1e-3)).min(rect.height() / u.height().max(1e-3))).fold(f32::INFINITY, f32::min);
+        Some(both.map(|u| Sight { ppm, cross: -u.center().to_vec2() * ppm }))
     }
 
     /// The zoom of plane `k` of the scan lent to the workspace, over [`Self::both_fit`]'s.
     pub(crate) fn pair_zoom(&mut self, k: usize) -> f32 {
         let (rect, fit) = (self.scans.pair.rects[self.in_use()][k], self.both_fit(k));
         let (Some(fit), Some(v), Some(s)) = (fit, &self.volume, &self.state) else { return self.views[k].nav.zoom };
-        self.views[k].sight(v, s, rect).ppm / fit.ppm
+        self.views[k].sight(v, s, rect).ppm / fit[0].ppm
     }
 
     /// Zoom plane `k` of the scan lent to the workspace to `zoom` of [`Self::both_fit`]'s, about
@@ -661,7 +705,7 @@ impl SegmentationWorkspace {
         let (rect, fit) = (self.scans.pair.rects[self.in_use()][k], self.both_fit(k));
         let (Some(fit), Some(v), Some(st)) = (fit, &self.volume, &self.state) else { return };
         let s = self.views[k].sight(v, st, rect);
-        let ppm = zoom * fit.ppm;
+        let ppm = zoom * fit[0].ppm;
         self.views[k].look_at(v, st, rect, Sight { ppm, cross: s.cross * (ppm / s.ppm) });
     }
 
@@ -673,10 +717,12 @@ impl SegmentationWorkspace {
         if !self.side_by_side() || !pair.linking() || !pair.links.zoom {
             return;
         }
-        let shown = pair.rects[self.in_use()];
-        let Some(rect) = [shown[k]].into_iter().chain(shown).find(|r| r.is_positive()) else { return };
-        if let (Some(fit), Some(v), Some(s)) = (self.both_fit(k), &self.volume, &self.state) {
-            self.views[k].look_at(v, s, rect, fit);
+        let shown = pair.rects.map(|side| [side[k]].into_iter().chain(side).find(|r| r.is_positive()));
+        let (Some(fit), Some(sides)) = (self.both_fit(k), self.sides()) else { return };
+        for ((s, fit), rect) in sides.into_iter().zip(fit).zip(shown) {
+            if let Some(rect) = rect {
+                s.views[k].look_at(s.vol, s.state, rect, fit);
+            }
         }
     }
 
@@ -715,9 +761,20 @@ impl SegmentationWorkspace {
         });
     }
 
-    /// The difference kept between the scans goes: they show the same anatomy, as placed.
+    /// The difference kept between the scans goes: they show the same anatomy, as placed. Not
+    /// linked, the other scan is brought there this once.
     pub(crate) fn align_again(&mut self) {
-        self.scans.pair.restart();
+        let (active, pose) = (self.in_use(), self.scans.pose);
+        self.scans.pair.restart(pose);
+        if self.scans.pair.linking() && self.scans.pair.links.place {
+            return;
+        }
+        let to = self.scans.pair.to_other(active, pose);
+        if let Some([a, b]) = self.sides() {
+            let (mut l, mut o) = if active == 0 { (a, b) } else { (b, a) };
+            let own = if l.state.frames.is_some() && o.state.frames.is_none() { Own::Other } else { Own::Lead };
+            link_places(&mut l, &mut o, own, to);
+        }
     }
 
     /// Scan 2 is placed as the views are kept, so that there is no difference (one undo step).
@@ -726,7 +783,7 @@ impl SegmentationWorkspace {
         self.scans.set_pose(DMat4::from_translation(self.scans.pair.offset) * self.scans.pose);
         let pose = self.scans.pose;
         let pair = &mut self.scans.pair;
-        (pair.offset, pair.pose) = (DVec3::ZERO, pose);
+        (pair.offset, pair.pose, pair.strayed) = (DVec3::ZERO, pose, false);
         Ok(format!("Moved scan 2 by {by:.1} mm, as the views are (Undo in Two scans takes it back)"))
     }
 
@@ -947,8 +1004,7 @@ fn link_planes<'a>(l: &mut Side<'a>, o: &mut Side<'a>, linked: bool, to: DMat4, 
         Some(f) if o.state.frames.is_none() && was == Some(Some(f)) => Own::Other,
         Some(f) => {
             let f = f.map(|f| crate::scans::carried(f, &to));
-            let grid = grid_frames(o.vol);
-            if !f.iter().flatten().zip(grid.iter().flatten()).all(|(a, b)| a.distance(*b) < 1e-5) {
+            if !same_planes(&f, &grid_frames(o.vol), 1e-5) {
                 o.state.frames = Some(f);
                 (l.state.resliced, o.state.resliced) = (false, false);
                 return Own::Neither;
@@ -957,29 +1013,47 @@ fn link_planes<'a>(l: &mut Side<'a>, o: &mut Side<'a>, linked: bool, to: DMat4, 
         }
     };
     let (s, t, to) = if own == Own::Lead { (l, o, to) } else { (o, l, to.inverse()) };
-    let frames = (!same_grid(s.vol, t.vol, to)).then(|| grid_frames(s.vol).map(|f| crate::scans::carried(f, &to)));
+    let frames = grid_frames(s.vol).map(|f| crate::scans::carried(f, &to));
+    // (Voxel on voxel is not enough: turned by 90° or 180° they are, and `t`'s own slices would be
+    // of another plane, or upside down.)
+    let frames = (!(same_grid(s.vol, t.vol, to) && same_planes(&frames, &grid_frames(t.vol), 1e-3))).then_some(frames);
     (s.state.frames, s.state.resliced) = (None, false);
     (t.state.frames, t.state.resliced) = (frames, frames.is_some() && !t.state.mpr);
     own
 }
 
-/// Have `o`'s crosshair at the anatomy `l`'s is at (which `moved`), outside `o` where that is. The
-/// slices of a scan show the middle of the voxel its crosshair is in: the other scan's goes
-/// through that same point, so that both show the same plane.
-fn link_places(l: &mut Side, o: &mut Side, own: Own, to: DMat4, moved: bool) {
-    let carry = |a: &LoadedVolume, v: DVec3, b: &LoadedVolume, to: DMat4| b.geometry.matrix().inverse().transform_point3(to.transform_point3(a.geometry.world(v)));
-    if own == Own::Other {
-        if moved {
-            o.state.cursor = carry(l.vol, l.state.cursor, o.vol, to);
-        }
-        l.state.cursor = carry(o.vol, o.state.cursor.round(), l.vol, to.inverse());
-    } else {
-        o.state.cursor = carry(l.vol, l.state.shown(), o.vol, to);
-    }
+/// Nearer than this (voxels) a crosshair is where the link put it: it did not move.
+const STAYED: f64 = 1e-6;
+
+/// Voxel `v` of `a`, in voxels of `b` (`to`: `a`'s world → `b`'s).
+fn carry(a: &LoadedVolume, v: DVec3, b: &LoadedVolume, to: DMat4) -> DVec3 {
+    b.geometry.matrix().inverse().transform_point3(to.transform_point3(a.geometry.world(v)))
 }
 
-/// Whether the voxels of `a` lie on those of `b` (`to`: `a`'s world → `b`'s), so that both show the
-/// same planes by themselves.
+/// Have `o`'s crosshair at the anatomy `l`'s is at, outside `o` where that is. The slices of a scan
+/// show the middle of the voxel its crosshair is in: the other scan's goes through that same
+/// point, so that both show the same plane. Where in that voxel it was put stays with the scan
+/// showing its own slices; for the other, its crosshair as drawn and where it was put.
+fn link_places(l: &mut Side, o: &mut Side, own: Own, to: DMat4) -> Option<(DVec3, DVec3)> {
+    if own == Own::Other {
+        let (at, shown) = (carry(l.vol, l.state.cursor, o.vol, to), o.state.cursor.round());
+        for a in (0..3).filter(|&a| (at[a] - shown[a]).abs() > STAYED) {
+            o.state.cursor[a] = at[a];
+        }
+        l.state.cursor = carry(o.vol, o.state.cursor.round(), l.vol, to.inverse());
+        return Some((l.state.cursor, carry(o.vol, o.state.cursor, l.vol, to.inverse())));
+    }
+    o.state.cursor = carry(l.vol, l.state.shown(), o.vol, to);
+    (own == Own::Lead).then(|| (o.state.cursor, carry(l.vol, l.state.cursor, o.vol, to)))
+}
+
+/// Whether planes `a` are planes `b`, the same way up.
+fn same_planes(a: &[Frame; 3], b: &[Frame; 3], within: f64) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.distance(*b) < within)
+}
+
+/// Whether the voxels of `a` lie on those of `b` (`to`: `a`'s world → `b`'s), whichever way
+/// they are turned.
 fn same_grid(a: &LoadedVolume, b: &LoadedVolume, to: DMat4) -> bool {
     let m = b.geometry.matrix().inverse() * to * a.geometry.matrix();
     let axis = |v: DVec3| v.abs().max_element() > 1.0 - 1e-3 && (v.length() - 1.0).abs() < 1e-3;
@@ -1443,6 +1517,297 @@ mod tests {
         rig.ws.scans.set_pose(pose);
         rig.idle(1);
         assert!(!rig.ws.scans.pair.links.angle && rig.state(1).frames.is_none() && rig.ws.message.as_ref().unwrap().0.contains("mirrors"));
+    }
+
+    #[test]
+    fn a_scan_turned_upside_down_on_the_same_voxels_is_resliced() {
+        for angle in [180.0f64, 90.0] {
+            for mpr in [false, true] {
+                let mut rig = Rig::new(Look::Current);
+                // The same cube of voxels twice, the second read with a wrong orientation.
+                let cube = |name: &str| scan(name, [40; 3], 0.8, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO, DMat4::IDENTITY);
+                rig.ws.finish_loading(Ok(cube("one")), false);
+                rig.ws.source = Some(crate::images::tests::source("one"));
+                rig.ws.finish_second(Ok(cube("other")), crate::images::tests::source("other"));
+                let turn = DMat4::from_axis_angle(DVec3::Z, angle.to_radians()) * DMat4::from_axis_angle(DVec3::X, if angle == 90.0 { angle.to_radians() } else { 0.0 });
+                rig.ws.scans.set_pose(turn);
+                rig.key(Key::B);
+                rig.ws.set_mpr(mpr);
+                rig.idle(2);
+                let own = grid_frames(rig.ws.volume.as_ref().unwrap());
+                let f = rig.state(1).frames.expect("not its own slices");
+                assert!(rig.state(0).frames.is_none() && rig.state(1).resliced != mpr && rig.apart() < 1e-6);
+                for (a, b) in own.iter().flatten().zip(f.iter().flatten()) {
+                    assert!(turn.transform_vector3(*b).distance(*a) < 1e-9, "{angle}° {mpr}: the same planes, the same way up");
+                }
+                // Put right, it shows its own again.
+                rig.ws.scans.set_pose(DMat4::IDENTITY);
+                rig.idle(2);
+                assert!(rig.state(0).frames.is_none() && rig.state(1).frames.is_none() && !rig.state(1).resliced);
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_is_matched_where_it_was_clicked() {
+        // Scan 2 is the finer one, and shown on the slices of scan 1.
+        for k in 0..3 {
+            let mut rig = Rig::paired(PairLayout::Columns);
+            let p = beside_middle(&rig, 1, k);
+            rig.click(p);
+            assert!(rig.ws.in_use() == 1 && rig.state(1).frames.is_some());
+            let exact = |rig: &mut Rig, what: &str| {
+                let map = rig.ws.scans.pair.widgets[1][k].unwrap().1;
+                let clicked = rig.state(1).cursor;
+                // (Under the pointer when clicked, but for how the view moved with its crosshair.)
+                let v = rig.ws.volume.clone().unwrap();
+                let point = *rig.ws.scans.points[1].last().unwrap();
+                let (at, off) = map.project(v.geometry.matrix().inverse().transform_point3(point));
+                let by = point.distance(v.geometry.world(clicked));
+                assert!(at.distance(p) < 0.1 && off.abs() < 1e-3, "{what}, plane {k}: {at} for {p}, {off} off; {by} mm from the crosshair");
+                by
+            };
+            rig.ws.add_match_point().unwrap();
+            assert!(exact(&mut rig, "added") > 0.05, "the crosshair is drawn in the middle of scan 1's voxel");
+            // Not lost by what moves neither: another layout and back, or unlinking them.
+            rig.ws.scans.pair.show(PairLayout::Rows, 0);
+            rig.idle(2);
+            rig.ws.scans.pair.show(PairLayout::Columns, 0);
+            rig.idle(2);
+            rig.ws.scans.points[1][0] = DVec3::ZERO;
+            rig.ws.move_match_point(0).unwrap();
+            exact(&mut rig, "after another layout");
+            rig.key(Key::L);
+            rig.ws.add_match_point().unwrap();
+            exact(&mut rig, "not linked");
+            // Moved since, it is the crosshair as it is.
+            rig.state(1).cursor += DVec3::new(0.3, 0.1, 0.2);
+            rig.ws.add_match_point().unwrap();
+            let (at, v) = (rig.state(1).cursor, rig.ws.volume.clone().unwrap());
+            assert_eq!(*rig.ws.scans.points[1].last().unwrap(), v.geometry.world(at));
+        }
+    }
+
+    #[test]
+    fn how_far_apart_is_true_while_they_are_not_linked() {
+        let mut rig = Rig::paired(PairLayout::Plane);
+        let (first, second) = (rig.view(0, 0).center(), rig.view(1, 0).center());
+        let said = |rig: &Rig| rig.texts.iter().find_map(|t| t.0.strip_suffix(" mm apart ▾").map(|n| n.parse::<f64>().unwrap()));
+        rig.key(Key::L);
+        rig.idle(1);
+        assert!(!rig.ws.scans.pair.linked && said(&rig).is_none());
+        for (p, n) in [(second, 6.0), (second, 14.0), (first, 2.0)] {
+            rig.wheel(p, n);
+            rig.idle(1);
+            let apart = rig.apart();
+            assert!(apart > 1.0 && (said(&rig).expect("it is said") - apart).abs() < 0.051, "{:?} for {apart}", said(&rig));
+        }
+        // Used as the placement as it is now; undone, they are apart again, and that is said.
+        let (was, apart) = (rig.stood(), rig.apart());
+        rig.ws.offset_as_placement().unwrap();
+        rig.idle(2);
+        assert!(rig.stood() == was && rig.apart() < 1e-6 && said(&rig).is_none() && !rig.ws.scans.pair.linked);
+        assert!(rig.ws.scans.undo_pose());
+        rig.idle(2);
+        assert!((rig.apart() - apart).abs() < 1e-6 && (said(&rig).unwrap() - apart).abs() < 0.051);
+        // Aligned again: at once, the scan in use staying, and still not linked.
+        rig.ws.align_again();
+        rig.idle(2);
+        assert!(rig.stood()[0] == was[0] && rig.apart() < 1e-6 && said(&rig).is_none() && !rig.ws.scans.pair.linked);
+        // Switched off and on not linked: each where it was left.
+        rig.wheel(second, 4.0);
+        rig.idle(1);
+        rig.key(Key::B);
+        rig.key(Key::B);
+        rig.idle(2);
+        let apart = rig.apart();
+        assert!(apart > 1.0 && (said(&rig).expect("it is said") - apart).abs() < 0.051);
+        // The same with the position alone not linked.
+        rig.key(Key::L);
+        rig.ws.align_again();
+        rig.ws.pair_step("seg.link", "position,off");
+        rig.idle(2);
+        assert!(rig.ws.scans.pair.linked && said(&rig).is_none());
+        rig.wheel(second, 5.0);
+        rig.idle(1);
+        assert!((said(&rig).expect("it is said") - rig.apart()).abs() < 0.051 && rig.apart() > 1.0);
+        rig.ws.align_again();
+        rig.idle(2);
+        assert!(rig.apart() < 1e-6 && said(&rig).is_none());
+    }
+
+    #[test]
+    fn a_landmark_of_the_other_scan_is_taken_hold_of_at_once() {
+        for mpr in [false, true] {
+            // Its landmark in the axial view of scan 2, away from the crosshair; scan 1 in use.
+            let landmark = |right_click_too: bool| {
+                let mut rig = Rig::paired(PairLayout::Plane);
+                rig.ws.set_mpr(mpr);
+                rig.idle(2);
+                let p = beside_middle(&rig, 1, 0);
+                let v = rig.ws.scans.other.as_ref().unwrap().volume.clone().unwrap();
+                let at = v.geometry.world(rig.ws.scans.pair.widgets[1][0].unwrap().1.voxel_at(p));
+                rig.ws.scans.points[1] = vec![at];
+                if right_click_too {
+                    rig.ws.scans.points[0] = vec![DVec3::ZERO];
+                }
+                rig.idle(2);
+                (rig, p, at)
+            };
+            // Dragged: it moves, and the slices stay.
+            let (mut rig, p, at) = landmark(false);
+            let (was, map) = (rig.stood(), rig.ws.scans.pair.widgets[1][0].unwrap().1);
+            rig.drag(p, vec2(30.0, -20.0), PointerButton::Primary, Modifiers::NONE);
+            assert_eq!(rig.ws.in_use(), 1);
+            let v = rig.ws.volume.clone().unwrap();
+            let to = map.project(v.geometry.matrix().inverse().transform_point3(rig.ws.scans.points[1][0]));
+            assert!(rig.stood() == was && to.0.distance(p + vec2(30.0, -20.0)) < 0.5 && to.1.abs() < 1e-3, "{to:?} for {p}, from {at}");
+            // Clicked: selected, and the crosshair stays. Backspace deletes it then.
+            let (mut rig, p, _) = landmark(false);
+            let was = rig.stood();
+            rig.click(p);
+            assert!(rig.ws.in_use() == 1 && rig.stood() == was);
+            rig.key(Key::Backspace);
+            assert!(rig.ws.scans.points[1].is_empty());
+            // Right-clicked: the pair is deleted, and the scan in use stays.
+            let (mut rig, p, _) = landmark(true);
+            rig.point(p);
+            rig.button(p, PointerButton::Secondary, true);
+            rig.button(p, PointerButton::Secondary, false);
+            assert!(rig.ws.in_use() == 0 && rig.ws.scans.points.iter().all(Vec::is_empty), "{:?}", rig.ws.scans.points);
+        }
+        // Seeds of the scan beside are not shown, and stay when something there is right-clicked.
+        let mut rig = Rig::paired(PairLayout::Plane);
+        rig.ws.effect = crate::effects::Effect::ALL.into_iter().find(|e| e.takes_points());
+        rig.idle(1);
+        let p = beside_middle(&rig, 1, 0);
+        let seed = rig.ws.scans.pair.widgets[1][0].unwrap().1.voxel_at(p);
+        rig.ws.scans.other.as_mut().unwrap().markers = vec![seed];
+        rig.point(p);
+        rig.button(p, PointerButton::Secondary, true);
+        rig.button(p, PointerButton::Secondary, false);
+        assert_eq!(rig.ws.scans.other.as_ref().unwrap().markers, [seed]);
+    }
+
+    #[test]
+    fn the_3d_view_is_the_scan_in_use_s_from_the_press_on() {
+        let mut rig = Rig::paired(PairLayout::PlaneAnd3d);
+        rig.ws.scans.points = [vec![DVec3::new(4.0, -6.0, 3.0)], vec![DVec3::new(-5.0, 2.0, -4.0), DVec3::new(6.0, 5.0, 2.0)]];
+        rig.idle(2);
+        for n in [1, 0] {
+            let p = beside_middle(&rig, n, 0);
+            rig.point(p);
+            rig.button(p, PointerButton::Primary, true);
+            // (The landmarks' numbers lie where the volume it is drawn with puts them.)
+            let numbers = |rig: &Rig| rig.texts.iter().filter(|t| ["1", "2"].contains(&t.0.as_str()) && rig.ws.rects[1].contains(t.1)).cloned().collect::<Vec<_>>();
+            let at_once = numbers(&rig);
+            assert!(rig.ws.in_use() == n && at_once.len() == 3, "{at_once:?}");
+            rig.idle(1);
+            assert_eq!(numbers(&rig), at_once, "scan {}", n + 1);
+            rig.button(p, PointerButton::Primary, false);
+        }
+    }
+
+    #[test]
+    fn an_overlay_chosen_side_by_side_leaves_the_blend_on() {
+        for on in [[true, false], [false, true], [true, true]] {
+            let mut rig = Rig::new(Look::Current);
+            rig.ws.scans.look.fade = 0.3;
+            rig.key(Key::B);
+            rig.idle(1);
+            for n in (0..2).filter(|&n| on[n]) {
+                let ctx = rig.ctx.clone();
+                rig.ws.on_side(n, |ws| {
+                    let len = ws.volume.as_ref().unwrap().values.len();
+                    let fusion = polymix_imaging::Fusion::new("vesselness", vec![0.0; len], polymix_imaging::ColourMap::Hot);
+                    let job = polymix_workspace::jobs::Job::spawn("test", ctx, move |_| Ok(fusion));
+                    ws.fusion_job = Some(crate::OverlayLoad { job, cancel: Default::default() });
+                });
+            }
+            for _ in 0..2000 {
+                rig.ws.poll_overlays();
+                if !rig.ws.overlay_loading() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            rig.idle(1);
+            assert!([0, 1].map(|n| rig.state(n).fusion.is_some()) == on && rig.ws.scans.show, "{on:?}");
+            rig.key(Key::B);
+            rig.idle(2);
+            // One over the other, the overlay stands in for the other scan until it is closed.
+            assert!(!rig.ws.side_by_side() && rig.ws.scans.show, "{on:?}");
+            if on[0] {
+                assert_eq!(rig.state(0).fusion.as_ref().unwrap().name, "vesselness");
+                rig.ws.close_overlay();
+                rig.idle(1);
+            }
+            let f = rig.state(0).fusion.clone().expect("the other scan");
+            assert!(rig.ws.scans.is_ours(&f) && (f.opacity - 0.3).abs() < 1e-6, "{on:?}");
+        }
+    }
+
+    #[test]
+    fn what_an_agent_moves_is_moved_in_both_as_it_answers() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        let ctx = rig.ctx.clone();
+        let at = rig.state(1).cursor;
+        crate::scans::tests::act(&mut rig.ws, &ctx, "go_to", serde_json::json!({"at": [12, 33, 21], "in_voxels": true})).unwrap();
+        assert!(rig.state(1).cursor != at && rig.apart() < 1e-6, "before the next frame");
+        crate::scans::tests::act(&mut rig.ws, &ctx, "display", serde_json::json!({"mpr": true})).unwrap();
+        assert!(rig.state(0).mpr && rig.state(1).mpr);
+    }
+
+    #[test]
+    fn the_arrow_keys_work_over_a_view_the_scan_does_not_reach() {
+        for key in [Key::ArrowUp, Key::ArrowDown] {
+            let mut rig = Rig::paired(PairLayout::Plane);
+            // Above scan 2, which is placed below scan 1's upper slices.
+            let pose = DMat4::from_translation(DVec3::Z * -30.0) * rig.ws.scans.pose;
+            rig.ws.scans.set_pose(pose);
+            rig.state(0).cursor = DVec3::new(28.0, 26.0, 38.0);
+            rig.idle(2);
+            assert!(rig.over(1).iter().any(|t| t.starts_with("Scan 2 ends ")), "{:?}", rig.over(1));
+            let p = rig.view(1, 0).center();
+            rig.point(p);
+            rig.idle(1);
+            let was = rig.state(0).shown();
+            rig.key(key);
+            rig.idle(1);
+            let now = rig.state(0).shown();
+            assert!(now.z < was.z && now.x == was.x && now.y == was.y, "{was} to {now}");
+            assert!(!rig.over(1).iter().any(|t| t.starts_with("Scan 2 ends ")), "back in it at once, as with the wheel");
+        }
+    }
+
+    #[test]
+    fn fit_is_each_scan_s_own_while_their_places_are_not_linked() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        rig.ws.pair_step("seg.link", "position,off");
+        rig.idle(1);
+        rig.state(0).cursor = DVec3::new(6.0, 5.0, 30.0);
+        rig.state(1).cursor = DVec3::new(60.0, 66.0, 20.0);
+        rig.idle(2);
+        let q = rig.view(1, 0).center();
+        rig.drag(q, vec2(120.0, 60.0), PointerButton::Secondary, Modifiers::NONE);
+        let at = rig.text("Fit");
+        rig.click(at);
+        let rects = rig.ws.scans.pair.rects;
+        for k in 0..3 {
+            let mut full = false;
+            let mut ppm = Vec::new();
+            for (n, s) in rig.ws.sides().unwrap().into_iter().enumerate() {
+                let r = rects[n][k];
+                let (look, o) = (s.views[k].sight(s.vol, s.state, r), s.views[k].outline(s.vol, s.state));
+                let middle = look.cross + o.center().to_vec2() * look.ppm;
+                assert!(middle.length() < 0.1, "scan {} plane {k}: {middle} off the middle", n + 1);
+                let size = o.size() * look.ppm;
+                assert!(size.x < r.width() + 0.1 && size.y < r.height() + 0.1);
+                full |= (size.x - r.width()).abs() < 0.1 || (size.y - r.height()).abs() < 0.1;
+                ppm.push(look.ppm);
+            }
+            assert!(full && (ppm[0] / ppm[1] - 1.0).abs() < 1e-3, "plane {k}: as large as both go: {ppm:?}");
+        }
     }
 
     #[test]

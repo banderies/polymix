@@ -652,6 +652,8 @@ pub fn act(ws: &mut SegmentationWorkspace, action: &str, args: &Value, ctx: &egu
     // message would take it for their own.)
     let standing = ws.message.take_if(|m| m.1);
     let r = act_now(ws, action, &Args(args), ctx);
+    // (Side by side, the other scan is where this puts it when its state is asked for next.)
+    ws.link();
     if r.is_err() && ws.message.is_none() {
         ws.message = standing;
     }

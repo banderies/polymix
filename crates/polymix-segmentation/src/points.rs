@@ -71,6 +71,12 @@ impl Points {
         (self.hot, self.selected, self.held) = (None, None, None);
     }
 
+    /// The pointer is over this view: of the scan just taken for the tools, whose points are to
+    /// be found in the frame it was pressed in.
+    pub fn enter(&mut self, map: ViewMap) {
+        self.over = Some(map);
+    }
+
     /// The pointer is on a point, or drags one.
     pub fn busy(&self) -> bool {
         self.hot.is_some() || self.held.is_some()
@@ -285,23 +291,44 @@ impl SegmentationWorkspace {
         }
     }
 
+    /// A right click in the views deletes the point it is on, or the pair of the other scan's
+    /// landmark. Whether it was on one.
+    fn right_click(&mut self, responses: &[(Plane, SliceResponse)]) -> bool {
+        let right = responses.iter().filter(|(_, r)| r.response.secondary_clicked()).find_map(|(_, r)| Some((r.map, r.response.interact_pointer_pos()?)));
+        let Some((m, p)) = right else { return false };
+        // (A measurement there is what the pointer is on: the click is its menu's.)
+        let ring = || self.ring_on(&m, p).filter(|_| !self.measure.on_one()).map(|k| (Set::Matches, k));
+        let on = self.point_at(&m, p).or_else(ring);
+        match on {
+            Some((set, k)) => self.delete_point(set, k),
+            None => self.points.selected = None,
+        }
+        on.is_some()
+    }
+
+    /// The mouse on the points of the scan beside the one in use, lent to the workspace: a right
+    /// click works there too, and a press takes hold of one ([`Points::enter`]). Whether a right
+    /// click was theirs.
+    pub(crate) fn points_beside(&mut self, responses: &[(Plane, SliceResponse)]) -> bool {
+        // (Not with a tool in hand: the first press there only takes the scan, and seeds show on the
+        // scan in use alone.)
+        if !self.matches_free() || self.scans.other.as_ref().is_some_and(|o| o.vessels.placing) {
+            return false;
+        }
+        let on = |(_, r): &(Plane, SliceResponse)| r.response.hover_pos().is_some_and(|p| self.point_at(&r.map, p).is_some());
+        if let Some((_, r)) = responses.iter().find(|r| on(r)) {
+            r.response.ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        self.right_click(responses)
+    }
+
     /// The buttons over the points, before any tool gets what the views say of them: a click or
     /// drag on a point is taken out of `responses`.
     pub(crate) fn points_input(&mut self, vol: &LoadedVolume, responses: &mut [(Plane, SliceResponse)]) {
         self.points.seen = self.points.selected.is_some() && self.rects[1].is_positive();
         self.points.over = responses.iter().find(|(_, r)| r.response.hovered()).map(|(_, r)| r.map);
         let Some(ctx) = responses.first().map(|(_, r)| r.response.ctx.clone()).filter(|_| !self.point_sets().is_empty()) else { return };
-        let right = responses.iter().filter(|(_, r)| r.response.secondary_clicked()).find_map(|(_, r)| Some((r.map, r.response.interact_pointer_pos()?)));
-        if let Some((m, p)) = right {
-            // (A measurement there is what the pointer is on: the click is its menu's.)
-            let ring = || self.ring_on(&m, p).filter(|_| !self.measure.on_one()).map(|k| (Set::Matches, k));
-            if let Some((set, k)) = self.point_at(&m, p).or_else(ring) {
-                self.delete_point(set, k);
-                self.points.took_right_click = true;
-            } else {
-                self.points.selected = None;
-            }
-        }
+        self.points.took_right_click = self.right_click(responses);
         let (pressed, down, others, latest) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.pointer.latest_pos()));
         if pressed && !others {
             // (Pressed and let go within one frame, a tap is a click only.)

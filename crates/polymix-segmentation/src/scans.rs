@@ -763,8 +763,8 @@ impl SegmentationWorkspace {
                     self.names_due = true;
                     if here {
                         // Chosen over the other scan, which it hides. Over the scan not in the
-                        // views it hides nothing.
-                        self.scans.show &= self.scans.other_volume().is_none();
+                        // views, and side by side, it hides nothing.
+                        self.scans.show &= self.scans.other_volume().is_none() || self.side_by_side();
                         self.say("Showing the overlay over the image", false);
                     } else {
                         self.say(format!("The overlay chosen for scan {} is over it now", n + 1), false);
@@ -1105,7 +1105,7 @@ impl SegmentationWorkspace {
             ui.horizontal(|ui| {
                 // (Not while the Overlay menu's image covers it.)
                 let mut on = self.other_shown();
-                let r = ui.checkbox(&mut on, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' bottom left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
+                let r = ui.add_enabled(!self.side_by_side(), egui::Checkbox::new(&mut on, format!("Show scan {other_n} over this one"))).on_disabled_hover_text("Side by side, each scan is in views of its own").on_hover_text("Blend (with the slider in the views' bottom left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
                 if r.changed() {
                     self.scans.show = on;
                     if on {
