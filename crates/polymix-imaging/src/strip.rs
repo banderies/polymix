@@ -15,10 +15,10 @@
 //! button and the wheel move along the vessel.
 
 use crate::histogram;
-use crate::layers::{ColourMap, Compare, Fusion, Slab, SlabMode};
+use crate::layers::{ColourMap, Compare, Fusion, FusionLook, Slab, SlabMode};
 use crate::nav::Nav;
 use crate::oblique::{combine, direction_letter, nearest, placed_value, values_at};
-use crate::slice_view::{colour_cost, for_rows, take_wheel, volume_id, LabelOverlay, Level, Outline, Palette, Second, VolumeId};
+use crate::slice_view::{colour_cost, for_rows, second_id, take_wheel, volume_id, LabelOverlay, Level, Outline, Palette, Second, VolumeId};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use glam::{DMat4, DVec3};
 use mm_volume::load::LoadedVolume;
@@ -356,7 +356,8 @@ struct Shown {
     labels: Option<Labels>,
     window: (f64, f64),
     colour_map: ColourMap,
-    fusion: Option<Fusion>,
+    /// The second image's colours (not itself: it would be kept in memory).
+    fusion: Option<FusionLook>,
     colours: Vec<Color32>,
     opacity: u32,
 }
@@ -470,8 +471,8 @@ impl StripView {
         }
         let fusion = img.fusion.filter(|f| f.placed.is_some() || f.on_grid_of(vol));
         let second = fusion.map(|f| match &f.placed {
-            Some(p) => samples(volume_id(&p.volume), &(p.to_voxel * img.to_voxel)),
-            None => samples((f.values.as_ptr() as usize, f.values.len(), vol.dims), &img.to_voxel),
+            Some(p) => samples(second_id(f, vol), &(p.to_voxel * img.to_voxel)),
+            None => samples(second_id(f, vol), &img.to_voxel),
         });
         if let Some((f, of)) = fusion.zip(second).filter(|(_, of)| self.second_of != Some(*of)) {
             self.second = match &f.placed {
@@ -495,7 +496,7 @@ impl StripView {
             labels,
             window: img.window,
             colour_map: img.colour_map,
-            fusion: fusion.cloned(),
+            fusion: fusion.map(Fusion::look),
             colours: overlay.map_or(Vec::new(), |o| o.colours.to_vec()),
             opacity: overlay.map_or(0, |o| o.opacity.to_bits()),
         };
@@ -549,6 +550,11 @@ impl StripView {
             let x = map.image.min.x + map.image.width() * (divider(f, map.size[0]) as f32 / map.size[0] as f32);
             painter.vline(x, map.image.y_range(), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
+    }
+
+    /// Let go of all that was read, keeping the zoom and pan.
+    pub fn let_go(&mut self) {
+        *self = Self { nav: std::mem::take(&mut self.nav), reads: self.reads, ..Self::default() };
     }
 
     /// The values read last, row by row (NaN outside the image), and the labels.
@@ -903,6 +909,48 @@ mod tests {
         let [w, h] = turned.size();
         let wide = (0..h).filter(|y| v.read().1[y * w + w / 2] == 1).count() as f64 * turned.px;
         assert!((wide - 6.0).abs() < 1.0, "{wide}");
+    }
+
+    /// Another image lying where `vol` lay, all 7: as loading one of its size often gives.
+    fn in_its_place(mut vol: LoadedVolume) -> LoadedVolume {
+        let (at, mut values) = (vol.values.as_ptr(), std::mem::take(&mut vol.values));
+        values.fill(7.0);
+        let new = LoadedVolume::from_values("another", vol.dims, values, vol.geometry.clone());
+        assert_eq!(new.values.as_ptr(), at);
+        new
+    }
+
+    #[test]
+    fn an_image_put_where_another_was_is_read_anew_and_none_is_kept() {
+        let first = volume([60, 60, 40], [0.7; 3], RAS, DVec3::ZERO, from_bend);
+        let mut fusion = Fusion::placed("two", Arc::new(first.clone()), DMat4::IDENTITY, ColourMap::Hot);
+        let mut same = Fusion::new("three", first.values.clone(), ColourMap::Hot);
+        let (ctx, mut v) = (egui::Context::default(), StripView::default());
+        let g = StripGrid::lumen(&bend(), 0.0, 10.0, 0.7, SIDE).unwrap();
+        let sevens = |values: &[f32]| values.iter().all(|v| *v == 7.0);
+        v.update(&ctx, &g, &StripImage { fusion: Some(&fusion), ..image(&first) });
+        assert!(!sevens(&v.values) && !sevens(&v.second));
+        // The second image, placed: nothing here holds the old one.
+        let old = Arc::try_unwrap(fusion.placed.take().unwrap().volume).expect("held by the picture");
+        fusion.placed = Fusion::placed("two", Arc::new(in_its_place(old)), DMat4::IDENTITY, ColourMap::Hot).placed;
+        v.update(&ctx, &g, &StripImage { fusion: Some(&fusion), ..image(&first) });
+        assert!(sevens(&v.second));
+        // One on the first image's grid.
+        v.update(&ctx, &g, &StripImage { fusion: Some(&same), ..image(&first) });
+        assert!(!sevens(&v.second));
+        let (at, mut values) = (same.values.as_ptr(), Arc::try_unwrap(same.values).expect("held by the picture"));
+        values.fill(7.0);
+        same = Fusion::new("four", values, ColourMap::Hot);
+        assert_eq!(same.values.as_ptr(), at);
+        v.update(&ctx, &g, &StripImage { fusion: Some(&same), ..image(&first) });
+        assert!(sevens(&v.second));
+        // The image itself.
+        let first = in_its_place(first);
+        v.update(&ctx, &g, &image(&first));
+        assert!(sevens(&v.values));
+        v.nav.zoom = 3.0;
+        v.let_go();
+        assert!(v.read().0.is_empty() && v.nav.zoom == 3.0);
     }
 
     #[test]

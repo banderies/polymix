@@ -578,7 +578,7 @@ impl VolumeView3d {
             state.window = crate::nav::drag_window(state.window, d);
         }
         self.controls(ui, rect, vol, state, has_labels);
-        let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
+        let key = (crate::slice_view::volume_id(vol), vol.range.0.to_bits(), vol.range.1.to_bits());
         crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
         r
     }

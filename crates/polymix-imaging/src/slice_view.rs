@@ -9,7 +9,7 @@
 //! and `geometry.world(cursor)` gives its position in the patient.
 
 use crate::histogram;
-use crate::layers::{ColourMap, Compare, Fusion, Placed, Slab, SlabMode};
+use crate::layers::{ColourMap, Compare, Fusion, FusionLook, Placed, Slab, SlabMode};
 use crate::mpr::{self, Grab};
 use crate::nav::{drag_window, Nav, NavEvents};
 use crate::oblique::{direction_letter, Frame, ObliqueGrid};
@@ -931,11 +931,17 @@ pub fn take_wheel(ctx: &egui::Context) -> f32 {
     })
 }
 
-/// Identifies a volume (by its voxel array) so a new one is noticed.
-pub(crate) type VolumeId = (usize, usize, [usize; 3]);
+/// Identifies a volume so a new one is noticed: by its number (a later one may lie at the same
+/// address) and its voxel array.
+pub(crate) type VolumeId = (u64, usize, usize, [usize; 3]);
 
 pub(crate) fn volume_id(vol: &LoadedVolume) -> VolumeId {
-    (vol.values.as_ptr() as usize, vol.values.len(), vol.dims)
+    (vol.id.number(), vol.values.as_ptr() as usize, vol.values.len(), vol.dims)
+}
+
+/// The same for the second image `f`: its own volume, or its values on the grid of `vol`.
+pub(crate) fn second_id(f: &Fusion, vol: &LoadedVolume) -> VolumeId {
+    f.placed.as_ref().map_or((f.values_id, f.values.as_ptr() as usize, f.values.len(), vol.dims), |p| volume_id(&p.volume))
 }
 
 /// Which image of a volume a view shows: a slice of the voxel grid, or an oblique plane (its
@@ -970,8 +976,13 @@ struct Shown {
     labels: Option<(u64, u32)>,
     colour_map: ColourMap,
     slab: Slab,
-    fusion: Option<Fusion>,
+    /// Which second image, placed how, and its colours (not itself, which may be large).
+    fusion: Option<(SecondKey, FusionLook)>,
 }
+
+/// Which slice values of a second image are held: its (values or placed volume, how it is
+/// placed, slice, slab, interpolated).
+type SecondKey = (VolumeId, [u64; 16], At, usize, SlabMode, bool);
 
 /// Which slab of which volume a cached slice holds (and whether it was interpolated).
 type SliceKey = (VolumeId, At, usize, SlabMode, bool);
@@ -983,9 +994,8 @@ pub struct SliceView {
     /// Slice values for (volume, slice, slab).
     values_of: Option<SliceKey>,
     values: Vec<f32>,
-    /// The second image's slice values, for (its values or placed volume, how it is placed,
-    /// slice, slab, interpolated).
-    fusion_of: Option<(VolumeId, [u64; 16], At, usize, SlabMode, bool)>,
+    /// The second image's slice values.
+    fusion_of: Option<SecondKey>,
     fusion_values: Vec<f32>,
     /// Slice labels for (volume, slice, version).
     labels_of: Option<(VolumeId, At, u64)>,
@@ -1344,13 +1354,13 @@ impl SliceView {
             self.values_of = Some((volume, at, half, mode, interpolated));
         }
         let fusion = state.fusion.as_ref().filter(|f| f.placed.is_some() || f.on_grid_of(vol));
-        if let Some(f) = fusion {
-            // A placed image is sampled at the pixels (interpolated when smooth, on the grid
-            // too); one on this grid is read as this image is.
-            let key = match &f.placed {
-                Some(p) => (volume_id(&p.volume), p.to_voxel.to_cols_array().map(f64::to_bits), at, half, mode, smooth),
-                None => ((f.values.as_ptr() as usize, f.values.len(), vol.dims), [0; 16], at, half, mode, interpolated),
-            };
+        // A placed image is sampled at the pixels (interpolated when smooth, on the grid
+        // too); one on this grid is read as this image is.
+        let second = fusion.map(|f| {
+            let (place, between) = f.placed.as_ref().map_or(([0; 16], interpolated), |p| (p.to_voxel.to_cols_array().map(f64::to_bits), smooth));
+            (second_id(f, vol), place, at, half, mode, between)
+        });
+        if let Some((f, key)) = fusion.zip(second) {
             if self.fusion_of != Some(key) {
                 self.fusion_values = match (&f.placed, &oblique) {
                     (Some(p), Some(g)) => g.sample_placed(&p.volume, p.to_voxel, smooth, half_mm, mode),
@@ -1392,7 +1402,7 @@ impl SliceView {
                 self.labels_of = Some((volume, at, o.version));
             }
         }
-        let shown = Shown { volume, at, window, invert: vol.invert, smooth, labels: overlay.map(|o| (o.version, o.opacity.to_bits())), colour_map: state.colour_map, slab: state.slab, fusion: fusion.cloned() };
+        let shown = Shown { volume, at, window, invert: vol.invert, smooth, labels: overlay.map(|o| (o.version, o.opacity.to_bits())), colour_map: state.colour_map, slab: state.slab, fusion: second.zip(fusion.map(Fusion::look)) };
         if self.shown.as_ref() == Some(&shown) && self.texture.is_some() {
             return;
         }
@@ -2141,6 +2151,36 @@ mod tests {
                 }
             }
             assert!(parts > 15, "{parts}");
+        }
+    }
+
+    #[test]
+    fn an_image_put_where_another_was_is_read_anew_and_none_is_kept() {
+        // As loading an image of the same size often gives: the same address, other values.
+        let zeroed = |mut vol: LoadedVolume| {
+            let (at, mut values) = (vol.values.as_ptr(), std::mem::take(&mut vol.values));
+            values.fill(7.0);
+            let new = LoadedVolume::from_values("another", vol.dims, values, vol.geometry.clone());
+            assert_eq!(new.values.as_ptr(), at);
+            new
+        };
+        let sevens = |values: &[f32]| values.iter().all(|v| *v == 7.0 || v.is_nan() || *v == 0.0) && values.contains(&7.0);
+        for turned in [false, true] {
+            let mut vol = phantom([DVec3::X, DVec3::Y, DVec3::Z], [30, 28, 26], [1.0, 1.0, 1.0]);
+            let mut state = ViewState::new(&vol);
+            state.frames = turned.then(|| crate::oblique::along_vessel(DVec3::new(0.3, 0.4, 0.87)).0);
+            let second = |vol: LoadedVolume| Some(Fusion::placed("second", std::sync::Arc::new(vol), glam::DMat4::IDENTITY, ColourMap::Hot));
+            state.fusion = second(vol.clone());
+            let (mut view, mut screen) = (SliceView::new(Plane::Axial), Screen::new());
+            screen.frame(&mut view, &vol, &state, None, true);
+            assert!(!sevens(&view.values) && !sevens(&view.fusion_values), "turned {turned}");
+            let old = state.fusion.take().unwrap().placed.unwrap().volume;
+            state.fusion = second(zeroed(std::sync::Arc::try_unwrap(old).expect("held by the view")));
+            screen.frame(&mut view, &vol, &state, None, true);
+            assert!(!sevens(&view.values) && sevens(&view.fusion_values), "turned {turned}");
+            vol = zeroed(vol);
+            screen.frame(&mut view, &vol, &state, None, true);
+            assert!(sevens(&view.values), "turned {turned}");
         }
     }
 

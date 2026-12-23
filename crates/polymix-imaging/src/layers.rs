@@ -213,6 +213,8 @@ pub struct Fusion {
     pub source: String,
     /// One per voxel of the first image, in its voxel order (empty when `placed`).
     pub values: Arc<Vec<f32>>,
+    /// The number these values are known by ([`mm_volume::load::ImageId`]).
+    pub values_id: u64,
     pub range: (f32, f32),
     pub auto_window: (f64, f64),
     pub window: (f64, f64),
@@ -233,7 +235,23 @@ impl PartialEq for Fusion {
     }
 }
 
+/// How a second image is coloured and laid over the first: all that is seen of a [`Fusion`] but
+/// where its values come from. (Kept in its place, it keeps no image in memory.)
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FusionLook {
+    window: (f64, f64),
+    colour_map: ColourMap,
+    opacity: f32,
+    compare: Compare,
+    wipe: f32,
+    showing: bool,
+}
+
 impl Fusion {
+    pub(crate) fn look(&self) -> FusionLook {
+        FusionLook { window: self.window, colour_map: self.colour_map, opacity: self.opacity, compare: self.compare, wipe: self.wipe, showing: self.showing }
+    }
+
     /// `values` (on the first image's grid) of the image named `name`, shown over it in
     /// `colour_map` at half opacity.
     pub fn new(name: impl Into<String>, values: Vec<f32>, colour_map: ColourMap) -> Self {
@@ -244,7 +262,7 @@ impl Fusion {
     /// As [`Self::new`], for values already shared (with their range and automatic window,
     /// as `new` finds them).
     pub fn from_shared(name: impl Into<String>, values: Arc<Vec<f32>>, range: (f32, f32), auto_window: (f64, f64), colour_map: ColourMap) -> Self {
-        Self { name: name.into(), source: String::new(), values, range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false, placed: None }
+        Self { name: name.into(), source: String::new(), values, values_id: mm_volume::load::ImageId::default().number(), range, auto_window, window: auto_window, colour_map, opacity: 0.5, compare: Compare::Blend, wipe: 0.5, showing: false, placed: None }
     }
 
     /// `volume` on its own grid, placed over the first image by `to_voxel` (the first image's

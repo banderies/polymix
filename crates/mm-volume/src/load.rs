@@ -14,12 +14,38 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+/// A number that no other image in this run of the app has, a copy of it neither (it may be
+/// changed). What is kept of an image is known by it: the address of its values will not do, as
+/// the next image of that size is often put where the last one was.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageId(u64);
+
+impl ImageId {
+    pub fn number(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for ImageId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for ImageId {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LoadedVolume {
+    pub id: ImageId,
     pub name: String,
     pub dims: [usize; 3],
     pub values: Vec<f32>,
@@ -52,7 +78,7 @@ impl LoadedVolume {
     pub fn from_values(name: &str, dims: [usize; 3], values: Vec<f32>, geometry: Geometry) -> Self {
         let range = finite_range(&values);
         let auto_window = sampled_window(&values);
-        Self { name: name.into(), dims, values, geometry, range, auto_window, file_window: None, invert: false }
+        Self { id: ImageId::default(), name: name.into(), dims, values, geometry, range, auto_window, file_window: None, invert: false }
     }
 }
 
