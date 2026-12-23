@@ -9,9 +9,9 @@
 //! same shape), their centerlines ([`crate::lines`]), the images themselves or matched points
 //! ([`crate::images`]). Save writes it as an ITK transform (fixed: scan 1), as Browser → Register does.
 
-use crate::effects::{Histogram, Outcome, Settings};
+use crate::effects::{Effect, Histogram, Outcome, Settings};
 use crate::segmentation::{Masking, Segmentation};
-use crate::{compare, vessels, Loading, OverlayKey, Running, SegmentationWorkspace, Source, PLANES};
+use crate::{compare, vessels, Loading, OverlayKey, OverlayLoad, Running, Seeded, SegmentationWorkspace, Source, PLANES};
 use egui::RichText;
 use glam::{DMat3, DMat4, DVec3};
 use mm_image::{ImageParams, Measure, Motion, ScanSegment, SegmentParams, SegmentRegistration, SurfaceFit};
@@ -49,6 +49,17 @@ pub(crate) struct Scan {
     pub compare: compare::Compare,
     pub measure: polymix_imaging::Measurements,
     pub overlay_choices: Vec<(Volume, String)>,
+    /// The Overlay menu's image being read for it: it lands here, whichever scan is in the views.
+    pub fusion_job: Option<OverlayLoad>,
+    /// Work in progress on it: points placed, a shape half drawn, regions grown, and the effect
+    /// they were made for (with another in use when the scan comes back, they are dropped).
+    pub markers: Vec<DVec3>,
+    pub sketch: Option<crate::sketch::Sketch>,
+    pub seeded: Option<Seeded>,
+    pub local: Option<crate::sketch::LocalRegion>,
+    pub grow: Option<crate::drag::Reach>,
+    pub part: Option<crate::drag::Reach>,
+    pub made_for: Option<Effect>,
 }
 
 impl Scan {
@@ -70,6 +81,14 @@ impl Scan {
             compare: compare::Compare::default(),
             measure: polymix_imaging::Measurements::default(),
             overlay_choices: Vec::new(),
+            fusion_job: None,
+            markers: Vec::new(),
+            sketch: None,
+            seeded: None,
+            local: None,
+            grow: None,
+            part: None,
+            made_for: None,
         }
     }
 
@@ -512,7 +531,8 @@ impl SegmentationWorkspace {
             self.scans.points = Default::default();
         }
         self.scans.pick[1] = Pick::Visible;
-        self.scans.show = true;
+        // (An image shown from the Overlay menu stays.)
+        self.scans.show = self.state.as_ref().is_none_or(|s| s.fusion.is_none());
         let note = if same_grid {
             " (on the same grid as before: placed as before)".to_string()
         } else {
@@ -543,11 +563,65 @@ impl SegmentationWorkspace {
         Ok(())
     }
 
+    /// Swap the two scans, and nothing else: no crosshair is carried over and nothing is dropped,
+    /// so that twice leaves everything as it was.
+    fn flip(&mut self) {
+        let mut other = self.scans.other.take().expect("two scans");
+        self.exchange(&mut other);
+        self.scans.other = Some(other);
+        self.scans.editing_second = !self.scans.editing_second;
+    }
+
+    /// Do `f` with scan `n` (0: scan 1, 1: scan 2) as the one in the views, then have the scans as
+    /// they were. What is not a scan's own (the effect, the message, the job running, what is
+    /// under the pointer) is still that of the scan in use: `f` starts no job and says nothing.
+    pub(crate) fn on_side<R>(&mut self, n: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        if n == self.scans.editing_second as usize {
+            return f(self);
+        }
+        self.flip();
+        let r = f(self);
+        self.flip();
+        r
+    }
+
+    /// Make the other scan the one worked on, its crosshair and planes as it was left. Points,
+    /// shapes and regions in progress stay with their scan.
+    pub(crate) fn swap_in(&mut self) -> Result<(), String> {
+        self.ready_to_place()?;
+        if self.scans.other.is_none() {
+            return Err("There is no second scan: open one under Two scans".into());
+        }
+        self.drop_ours();
+        self.follow_effect();
+        self.made_for = self.effect;
+        self.flip();
+        if self.made_for != self.effect {
+            self.markers.clear();
+            self.sketch = None;
+            self.local = None;
+            self.grow = None;
+            self.part = None;
+        }
+        self.scans.drag = None;
+        // What belonged to the scan in the views before. (The previews are made again when it
+        // comes back: one is as large as the labels.)
+        self.hover = None;
+        self.stroke = None;
+        self.last_dab = None;
+        self.preview = None;
+        self.traced = None;
+        self.points = Default::default();
+        self.renaming = None;
+        self.stroke_3d = false;
+        self.scissors_3d = None;
+        self.wants_choices = true;
+        Ok(())
+    }
+
     /// Bring the other scan into the views (its segmentation, centerline and views come with
     /// it); the crosshair stays on the same anatomy, as the placement has it.
     pub(crate) fn switch_scan(&mut self) -> Result<String, String> {
-        self.ready_to_place()?;
-        let Some(mut other) = self.scans.other.take() else { return Err("There is no second scan: open one under Two scans".into()) };
         let to_other = self.scans.to_other_world();
         let at = match (&self.volume, &self.state) {
             (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),
@@ -555,31 +629,7 @@ impl SegmentationWorkspace {
         };
         // MPR stays on, its planes through the same anatomy.
         let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
-        self.drop_ours();
-        let pending = self.pending.take();
-        self.exchange(&mut other);
-        self.pending = pending;
-        self.scans.other = Some(other);
-        self.scans.editing_second = !self.scans.editing_second;
-        self.scans.drag = None;
-        // What belonged to the scan in the views before.
-        self.hover = None;
-        self.stroke = None;
-        self.last_dab = None;
-        self.preview = None;
-        self.sketch = None;
-        self.traced = None;
-        self.markers.clear();
-        self.points = Default::default();
-        self.seeded = None;
-        self.local = None;
-        self.grow = None;
-        self.part = None;
-        self.renaming = None;
-        self.stroke_3d = false;
-        self.scissors_3d = None;
-        self.fusion_job = None;
-        self.wants_choices = true;
+        self.swap_in()?;
         if let (Some(v), Some(s), Some(p)) = (&self.volume, &mut self.state, at) {
             let ijk = v.geometry.matrix().inverse().transform_point3(p);
             if (0..3).all(|a| ijk[a] >= -0.5 && ijk[a] <= v.dims[a] as f64 - 0.5) {
@@ -619,6 +669,14 @@ impl SegmentationWorkspace {
         swap(&mut self.compare, &mut s.compare);
         swap(&mut self.measure, &mut s.measure);
         swap(&mut self.overlay_choices, &mut s.overlay_choices);
+        swap(&mut self.fusion_job, &mut s.fusion_job);
+        swap(&mut self.markers, &mut s.markers);
+        swap(&mut self.sketch, &mut s.sketch);
+        swap(&mut self.seeded, &mut s.seeded);
+        swap(&mut self.local, &mut s.local);
+        swap(&mut self.grow, &mut s.grow);
+        swap(&mut self.part, &mut s.part);
+        swap(&mut self.made_for, &mut s.made_for);
     }
 
     /// Close scan 2 (scan 1 comes back into the views).
@@ -642,6 +700,11 @@ impl SegmentationWorkspace {
         Ok("Closed scan 2".into())
     }
 
+    /// The other scan is to be shown over this one, and nothing else is in its place.
+    pub(crate) fn other_shown(&self) -> bool {
+        self.scans.show && self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_none_or(|f| self.scans.is_ours(f))
+    }
+
     /// The other scan is to be shown: in place of the Overlay menu's image, if one is shown.
     fn show_over_overlay(&mut self) {
         let theirs = self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| !self.scans.is_ours(f));
@@ -658,6 +721,55 @@ impl SegmentationWorkspace {
         if ours {
             self.state.as_mut().expect("checked").fusion = None;
         }
+    }
+
+    /// Stop showing the second image. If it was the Overlay menu's, the other scan is seen again
+    /// where it was to be shown.
+    pub(crate) fn close_overlay(&mut self) {
+        let Some(f) = self.state.as_mut().and_then(|s| s.fusion.take()) else { return };
+        if !self.scans.is_ours(&f) {
+            self.place_other();
+        }
+    }
+
+    /// The Overlay menu's image read for a scan is shown over it, whichever is in the views.
+    pub(crate) fn poll_overlays(&mut self) {
+        for n in 0..2 {
+            let here = n == self.scans.editing_second as usize;
+            if !here && self.scans.other.as_ref().is_none_or(|o| o.fusion_job.is_none()) {
+                continue;
+            }
+            let landed = self.on_side(n, |ws| {
+                let r = ws.fusion_job.as_ref()?.job.poll()?;
+                ws.fusion_job = None;
+                Some(r.map(|f| {
+                    if let Some(s) = &mut ws.state {
+                        s.fusion = Some(f);
+                    }
+                }))
+            });
+            match landed {
+                None => {}
+                Some(Ok(())) => {
+                    // (*Hide identifiers* may have changed while it was read.)
+                    self.names_due = true;
+                    if here {
+                        // Chosen over the other scan, which it hides. Over the scan not in the
+                        // views it hides nothing.
+                        self.scans.show &= self.scans.other_volume().is_none();
+                        self.say("Showing the overlay over the image", false);
+                    } else {
+                        self.say(format!("The overlay chosen for scan {} is over it now", n + 1), false);
+                    }
+                }
+                Some(Err(e)) => self.say(format!("Overlay: {e:#}"), true),
+            }
+        }
+    }
+
+    /// The Overlay menu's image is being read, for either scan.
+    pub(crate) fn overlay_loading(&self) -> bool {
+        self.fusion_job.is_some() || self.scans.other.as_ref().is_some_and(|o| o.fusion_job.is_some())
     }
 
     /// Show the other scan over the one in the views, where the placement puts it (each frame,
@@ -692,20 +804,22 @@ impl SegmentationWorkspace {
     }
 
     /// Keep what the overlay's controls (and T) changed (after the toolbar and the keys): the
-    /// fade, how the scans are compared, and the other scan's window. Closing it, or showing
-    /// the Overlay menu's image instead, hides the other scan.
+    /// fade, how the scans are compared, and the other scan's window. Closing it hides the other
+    /// scan; the Overlay menu's image only stands in for it (choosing one hides it:
+    /// [`Self::poll_overlays`]).
     pub(crate) fn read_back(&mut self) {
         let Some(other) = self.scans.other.as_mut() else { return };
         if other.volume.is_none() || !self.scans.show {
             return;
         }
-        let f = self.state.as_ref().and_then(|s| s.fusion.as_ref());
-        let Some(f) = f.filter(|f| matches!((&other.volume, &f.placed), (Some(v), Some(p)) if Arc::ptr_eq(v, &p.volume))) else {
-            if self.state.is_some() {
-                self.scans.show = false;
-            }
+        let Some(state) = &self.state else { return };
+        let Some(f) = &state.fusion else {
+            self.scans.show = false;
             return;
         };
+        if !matches!((&other.volume, &f.placed), (Some(v), Some(p)) if Arc::ptr_eq(v, &p.volume)) {
+            return;
+        }
         let second = self.scans.editing_second;
         let l = &mut self.scans.look;
         l.fade = if second { 1.0 - f.opacity } else { f.opacity };
@@ -972,9 +1086,14 @@ impl SegmentationWorkspace {
             }
             let other_n = if self.scans.editing_second { 1 } else { 2 };
             ui.horizontal(|ui| {
-                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' bottom left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
-                if r.changed() && self.scans.show {
-                    self.show_over_overlay();
+                // (Not while the Overlay menu's image covers it.)
+                let mut on = self.other_shown();
+                let r = ui.checkbox(&mut on, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' bottom left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
+                if r.changed() {
+                    self.scans.show = on;
+                    if on {
+                        self.show_over_overlay();
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -1880,6 +1999,247 @@ pub(crate) mod tests {
         // Nor is scan 2 replaced under a registration.
         ws.running = Some(Running { what: "Registering".into(), job: Job::spawn("Registering", ctx.clone(), |_| anyhow::bail!("done")), bypass: false });
         assert!(ws.open_second(&v, "other", None, &ctx).is_err());
+    }
+
+    /// Scan 1 in the views, scan 2 beside it a little off and on another grid, each with a segment.
+    fn two_scans() -> SegmentationWorkspace {
+        let mut ws = SegmentationWorkspace::new(&egui::Context::default(), None);
+        let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+        ws.finish_loading(Ok(scan("mri", [28, 26, 20], 1.6, axes, DVec3::ZERO, DMat4::IDENTITY)), false);
+        ws.source = Some(source("mri"));
+        segment_vessels(&mut ws);
+        ws.finish_second(Ok(scan("cbct", [24, 24, 22], 1.5, axes, DVec3::new(2.0, -1.0, 1.0), DMat4::IDENTITY)), source("cbct"));
+        ws.switch_scan().unwrap();
+        segment_vessels(&mut ws);
+        ws.switch_scan().unwrap();
+        ws
+    }
+
+    #[test]
+    fn the_other_scan_is_lent_to_the_workspace_and_given_back() {
+        let mut ws = two_scans();
+        ws.scans.set_pose(DMat4::from_translation(DVec3::new(1.0, 2.0, 3.0)));
+        ws.effect = Some(Effect::ThresholdGrow);
+        ws.follow_effect();
+        ws.markers = vec![DVec3::splat(4.0)];
+        ws.scans.other.as_mut().unwrap().state.as_mut().unwrap().cursor = DVec3::new(3.0, 5.0, 7.0);
+        ws.place_other();
+        let whole = |ws: &SegmentationWorkspace| {
+            let o = ws.scans.other.as_ref().unwrap();
+            let one = |v: &Option<Arc<LoadedVolume>>, seg: &Option<Segmentation>, st: &Option<ViewState>, markers: &Vec<DVec3>, made_for| {
+                let (seg, st) = (seg.as_ref().unwrap(), st.as_ref().unwrap());
+                (Arc::as_ptr(v.as_ref().unwrap()), seg.version, st.cursor, st.fusion.clone(), markers.clone(), made_for)
+            };
+            (one(&ws.volume, &ws.seg, &ws.state, &ws.markers, ws.made_for), one(&o.volume, &o.seg, &o.state, &o.markers, o.made_for), ws.scans.editing_second)
+        };
+        for second in [false, true] {
+            if second {
+                ws.switch_scan().unwrap();
+            }
+            let before = whole(&ws);
+            let (v1, v2) = ws.scan_pair().map(|(a, b)| (a.clone(), b.clone())).unwrap();
+            for (n, v) in [(0, &v1), (1, &v2), (1, &v2), (0, &v1)] {
+                let (lent, to_other, pair) = ws.on_side(n, |ws| {
+                    let pair = ws.scan_pair().unwrap();
+                    (Arc::ptr_eq(ws.volume.as_ref().unwrap(), v), ws.scans.to_other_world(), Arc::ptr_eq(pair.0, &v1) && Arc::ptr_eq(pair.1, &v2))
+                });
+                assert!(lent && pair, "scan {}", n + 1);
+                assert_eq!(to_other, if n == 0 { ws.scans.pose.inverse() } else { ws.scans.pose });
+                assert!(whole(&ws) == before, "as it was after scan {}", n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn points_and_shapes_in_progress_stay_with_their_scan() {
+        let mut ws = two_scans();
+        let vol = ws.volume.clone().unwrap();
+        ws.settings.as_mut().unwrap().threshold = (100.0, 400.0);
+        ws.effect = Some(Effect::ThresholdGrow);
+        // (A frame's keys, which drop the points of the effect before.)
+        let ctx = egui::Context::default();
+        let frame = |ws: &mut SegmentationWorkspace| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ws.place_other();
+                ws.keys(ui.ctx());
+                ws.read_back();
+                ws.views_ui(ui, None)
+            });
+        };
+        frame(&mut ws);
+        let inside = (0..vol.values.len()).find(|&i| vol.values[i] > 100.0).unwrap();
+        let d = vol.dims;
+        let seed = DVec3::new((inside % d[0]) as f64, ((inside / d[0]) % d[1]) as f64, (inside / (d[0] * d[1])) as f64);
+        ws.place_point(crate::points::Set::Markers, seed);
+        frame(&mut ws);
+        ws.grow.as_mut().expect("a region from the seed").reach_to(6.0, &vol, ws.seg.as_ref().unwrap());
+        let grown = ws.grow.as_ref().unwrap().count();
+        assert!(grown > 1);
+        // Scan 2 starts with none, and takes one of its own.
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert!(ws.markers.is_empty() && ws.grow.is_none());
+        assert!(ws.points.shown(crate::points::Set::Markers, 0, seed).1 == 0.0, "none is selected there");
+        ws.place_point(crate::points::Set::Markers, DVec3::splat(3.0));
+        frame(&mut ws);
+        // Scan 1's are as they were, with the reach they had.
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert_eq!(ws.markers, [seed]);
+        assert_eq!(ws.grow.as_ref().map(|g| (g.count(), g.mm)), Some((grown, 6.0)));
+        // Another effect chosen meanwhile: they are not for it, whether or not a frame passed.
+        ws.switch_scan().unwrap();
+        assert_eq!(ws.markers, [DVec3::splat(3.0)]);
+        ws.effect = Some(Effect::DrawTube);
+        ws.switch_scan().unwrap();
+        assert!(ws.markers.is_empty() && ws.grow.is_none());
+        ws.place_point(crate::points::Set::Markers, seed);
+        frame(&mut ws);
+        assert_eq!(ws.markers, [seed], "the new effect's own point stays");
+        ws.switch_scan().unwrap();
+        assert!(ws.markers.is_empty(), "scan 2's was for the effect before");
+        // A shape half drawn waits on its scan too.
+        ws.switch_scan().unwrap();
+        ws.effect = Some(Effect::Draw);
+        frame(&mut ws);
+        let axial = ws.rects[0].center();
+        for (pos, pressed) in [(axial, true), (axial, false), (axial + egui::vec2(40.0, 0.0), true), (axial + egui::vec2(40.0, 0.0), false)] {
+            let input = |e| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), events: vec![e], ..Default::default() };
+            for e in [egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }] {
+                let _ = ctx.run_ui(input(e), |ui| ws.views_ui(ui, None));
+            }
+        }
+        let drawn = ws.sketch.as_ref().expect("half drawn").points.clone();
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert!(ws.sketch.is_none());
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert_eq!(ws.sketch.as_ref().map(|s| &s.points), Some(&drawn));
+        // So do a part selected, a seeded result and a local histogram's region.
+        ws.effect = Some(Effect::SelectPart);
+        frame(&mut ws);
+        let labels = &ws.seg.as_ref().unwrap().labels;
+        let i = labels.iter().position(|&l| l != 0).unwrap();
+        ws.place_point(crate::points::Set::Markers, DVec3::new((i % d[0]) as f64, ((i / d[0]) % d[1]) as f64, (i / (d[0] * d[1])) as f64));
+        frame(&mut ws);
+        let part = ws.part.as_ref().expect("a part").id;
+        ws.seeded = Some(crate::Seeded { effect: Effect::GrowFromSeeds, version: 7, labels: vec![1; vol.values.len()], seeds: vec![1] });
+        ws.effect = Some(Effect::Threshold);
+        let plane = mm_volume::slice::Plane::Axial;
+        ws.local = Some(crate::sketch::LocalRegion { plane, slice: 3, on: None, outline: vec![(1.0, 1.0)], line: false, values: vec![1.0], hist: Histogram::of(&vol, 8) });
+        ws.made_for = ws.effect;
+        ws.flip();
+        assert!(ws.part.is_none() && ws.seeded.is_none() && ws.local.is_none());
+        ws.flip();
+        assert_eq!((ws.part.as_ref().map(|p| p.id), ws.seeded.as_ref().map(|s| s.version), ws.local.as_ref().map(|l| l.slice)), (Some(part), Some(7), Some(3)));
+    }
+
+    #[test]
+    fn an_overlay_lands_on_the_scan_it_was_chosen_for() {
+        use polymix_workspace::Workspace;
+        let ctx = egui::Context::default();
+        let mut ws = two_scans();
+        // One being read over the scan in the views, let go when told to.
+        let choose = |ws: &mut SegmentationWorkspace, name: &'static str| {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let n = ws.volume.as_ref().unwrap().values.len();
+            let job = Job::spawn("Loading the overlay", ctx.clone(), move |_| {
+                wait.recv()?;
+                Ok(Fusion { source: name.into(), ..Fusion::new(name, vec![0.0; n], ColourMap::Hot) })
+            });
+            ws.fusion_job = Some(OverlayLoad { job, cancel: Default::default() });
+            go
+        };
+        let land = |ws: &mut SegmentationWorkspace, go: std::sync::mpsc::Sender<()>| {
+            ws.tick(&ctx, false);
+            assert!(!ws.script_idle() && ws.overlay_loading(), "being read, whichever scan is in the views");
+            go.send(()).unwrap();
+            for _ in 0..2000 {
+                ws.tick(&ctx, false);
+                if ws.script_idle() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("not read");
+        };
+        // What the frame does around the toolbar.
+        let frame = |ws: &mut SegmentationWorkspace| {
+            ws.place_other();
+            ws.read_back();
+        };
+        let over = |st: &Option<ViewState>| st.as_ref().unwrap().fusion.as_ref().map(|f| f.name.clone());
+        frame(&mut ws);
+        assert_eq!(over(&ws.state).as_deref(), Some("cbct"));
+        let go = choose(&mut ws, "vesselness");
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        land(&mut ws, go);
+        frame(&mut ws);
+        // Over scan 1, beside; scan 2 in the views still has scan 1 over it.
+        assert!(ws.scans.editing_second && ws.takes_names());
+        assert_eq!((over(&ws.scans.other.as_ref().unwrap().state).as_deref(), over(&ws.state).as_deref()), (Some("vesselness"), Some("mri")));
+        assert!(ws.message.as_ref().is_some_and(|m| !m.1 && m.0.contains("scan 1")), "{:?}", ws.message);
+        // It stands in for scan 2 while scan 1 is in the views, and hides it no longer than that.
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert_eq!((over(&ws.state).as_deref(), ws.scans.show), (Some("vesselness"), true));
+        ws.switch_scan().unwrap();
+        frame(&mut ws);
+        assert_eq!(over(&ws.state).as_deref(), Some("mri"));
+        ws.switch_scan().unwrap();
+        ws.place_other();
+        ws.close_overlay();
+        ws.read_back();
+        assert_eq!((over(&ws.state).as_deref(), ws.scans.show), (Some("cbct"), true));
+        // Chosen for the scan in the views, it hides the other scan, as closing that one does.
+        let go = choose(&mut ws, "n4");
+        land(&mut ws, go);
+        frame(&mut ws);
+        assert_eq!((over(&ws.state).as_deref(), ws.scans.show), (Some("n4"), false));
+        ws.close_overlay();
+        frame(&mut ws);
+        assert_eq!(over(&ws.state), None);
+        ws.scans.show = true;
+        ws.place_other();
+        ws.close_overlay();
+        ws.read_back();
+        assert!(!ws.scans.show && over(&ws.state).is_none());
+    }
+
+    #[test]
+    fn either_scans_slices_are_drawn_in_views_of_their_own() {
+        let mut ws = two_scans();
+        ws.effect = Some(Effect::Threshold);
+        let ctx = egui::Context::default();
+        let draw = |ws: &mut SegmentationWorkspace, order: [usize; 2]| {
+            let mut ids = [Vec::new(), Vec::new()];
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                for n in order {
+                    let rects = std::array::from_fn(|k| egui::Rect::from_min_size(egui::pos2(300.0 * k as f32, 300.0 * n as f32), egui::vec2(296.0, 296.0)));
+                    let live = n == ws.scans.editing_second as usize;
+                    ids[n] = ws.on_side(n, |ws| {
+                        let vol = ws.volume.clone().unwrap();
+                        let show = ws.slice_views(ui, &vol, rects, live, Some(n));
+                        ws.slice_overlays(ui, &vol, &show.maps, live);
+                        // The effect's preview is the scan in use's; the other shows its segments.
+                        assert_eq!(matches!(ws.overlay.0, Some(OverlayKey::Preview(..))), live, "scan {}", n + 1);
+                        assert_eq!(matches!(ws.overlay.0, Some(OverlayKey::Labels(..))), !live, "scan {}", n + 1);
+                        assert_eq!(show.maps.len(), 3);
+                        show.responses.iter().map(|(_, r)| r.response.id).collect()
+                    });
+                }
+            });
+            ids
+        };
+        let first = draw(&mut ws, [0, 1]);
+        assert_eq!(draw(&mut ws, [1, 0]), first, "the ids do not depend on the order");
+        assert!(first[0].iter().all(|id| !first[1].contains(id)));
+        ws.switch_scan().unwrap();
+        assert_eq!(draw(&mut ws, [0, 1]), first, "nor on the scan in use");
     }
 
     #[test]

@@ -294,6 +294,9 @@ pub struct SegmentationWorkspace {
     grow: Option<drag::Reach>,
     /// Select part's part: the same, in the seeds' segment.
     part: Option<drag::Reach>,
+    /// The effect the points, shape and regions in progress were made for, as of when their scan
+    /// last left the views.
+    made_for: Option<Effect>,
     /// A second scan beside this one, where it lies on it, and how the two are shown.
     scans: scans::Scans,
     /// A project's segmentation work being read.
@@ -309,6 +312,15 @@ pub struct SegmentationWorkspace {
     project_request: Option<ProjectRequest>,
     /// How the tab is laid out (prototypes to compare).
     look: look::State,
+}
+
+/// The slice views as drawn this frame, those hidden left out.
+struct SliceShow {
+    responses: Vec<(Plane, SliceResponse)>,
+    /// Where each was drawn.
+    maps: Vec<polymix_imaging::ViewMap>,
+    /// The view double-clicked (its index in [`SegmentationWorkspace::rects`]).
+    toggle: Option<usize>,
 }
 
 /// What Volumes asks of the workspace that keeps project files.
@@ -405,6 +417,7 @@ impl SegmentationWorkspace {
             stats: None,
             grow: None,
             part: None,
+            made_for: None,
             scans: scans::Scans::default(),
             restoring: None,
             offered: None,
@@ -1253,17 +1266,21 @@ impl SegmentationWorkspace {
         self.running = Some(Running { what: "Saving".into(), job, bypass: false });
     }
 
+    /// Another effect was chosen: points (seeds) belong to the effect they were placed for.
+    fn follow_effect(&mut self) {
+        if self.effect != self.effects_seen.1 {
+            self.effects_seen = (self.effects_seen.1, self.effect);
+            self.markers.clear();
+        }
+    }
+
     /// The keys, as in 3D Slicer's Segment Editor: ⌘Z / ⇧⌘Z undo and redo; Esc drops a shape
     /// in progress, then the effect; ← → ↑ ↓ the slice under the pointer; i intensity
     /// masking on / off (the threshold range); 1–0 the first ten effects, ⇧1–⇧0 the next;
     /// ` the effect used before; Space what is written and drawn over the slice views; − / + the brush; q / w the previous / next segment; in
     /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight.
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.effect != self.effects_seen.1 {
-            self.effects_seen = (self.effects_seen.1, self.effect);
-            // Points (seeds) belong to the effect they were placed for.
-            self.markers.clear();
-        }
+        self.follow_effect();
         use egui::{Key, Modifiers};
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -1839,7 +1856,7 @@ impl SegmentationWorkspace {
     fn fusion_bar(&mut self, ui: &mut egui::Ui) {
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             if !polymix_imaging::layers::fusion_controls(ui, "segmentation", f) {
-                self.state.as_mut().expect("checked").fusion = None;
+                self.close_overlay();
             }
         }
     }
@@ -1877,7 +1894,7 @@ impl SegmentationWorkspace {
             }
         }
         menu.response.on_hover_text("Show another image over this one (fusion), or compare them (wipe, toggle): e.g. vesselness over the angiogram, or before / after N4");
-        if self.fusion_job.is_some() {
+        if self.overlay_loading() {
             polymix_workspace::spinner(ui);
         }
         if let (Some(k), Some(vol)) = (pick, self.volume.clone()) {
@@ -2012,36 +2029,71 @@ impl SegmentationWorkspace {
         if let Some(s) = &mut self.state {
             s.mpr |= s.frames.is_some();
         }
-        let ctx = ui.ctx().clone();
-        self.sync_regions(&vol);
+        let mut show = self.slice_views(ui, &vol, [self.rects[0], self.rects[2], self.rects[3]], true, None);
+        self.slice_input(ui, &vol, &mut show);
+        self.slice_overlays(ui, &vol, &show.maps, true);
+        let toggle = if self.view_3d(ui, render_state, &vol, self.rects[1]) { Some(1) } else { show.toggle };
+        if let Some(at) = toggle {
+            self.maximized = if self.maximized.is_some() { None } else { Some(at) };
+        }
+    }
+
+    /// The Move tool has the slice views' left button.
+    fn moving(&self) -> bool {
+        self.scans.move_tool && self.scans.other.is_some()
+    }
+
+    /// The colours the views show the segments in, Select part's part in its own.
+    fn view_colours(&self) -> Vec<Color32> {
         let mut colours = self.seg.as_ref().map(|s| s.colours()).unwrap_or_default();
         if let (Some(mark), true) = (self.part.as_ref().and_then(|p| p.mark()), colours.len() == 256) {
             colours[mark as usize] = drag::PART_COLOUR;
         }
+        colours
+    }
+
+    /// Draw the axial, sagittal and coronal views in `rects` (one that is not positive is
+    /// hidden), with the segments. `live`: they are those of the scan in use, which the effect
+    /// and its preview, the points placed and the Move tool work on; otherwise it is only looked
+    /// at, moved through and measured in. `side`: the scan (0 or 1) when both are drawn. Its
+    /// views then have ids of their own, whichever is drawn first.
+    fn slice_views(&mut self, ui: &mut egui::Ui, vol: &Arc<LoadedVolume>, rects: [Rect; 3], live: bool, side: Option<usize>) -> SliceShow {
+        let ctx = ui.ctx().clone();
+        if live {
+            self.sync_regions(vol);
+        }
+        let colours = self.view_colours();
         let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
-        let moving = self.scans.move_tool && self.scans.other.is_some();
-        let effect = self.effect.filter(|_| self.running.is_none() && self.measure.tool.is_none() && !self.vessels.placing && !moving);
+        let moving = live && self.moving();
+        let placing = live && self.vessels.placing;
+        let effect = self.effect.filter(|_| live && self.running.is_none() && self.measure.tool.is_none() && !placing && !moving);
         // What is about to be drawn or placed has to be seen.
-        self.points_before(&ctx);
-        self.measure.delete_key(ui.ctx());
-        self.info |= self.measure.take_used() || self.vessels.placing;
+        if live {
+            self.points_before(&ctx);
+            self.measure.delete_key(&ctx);
+        }
+        self.info |= self.measure.take_used() || placing;
         self.measure.hidden = !self.info;
-        let tool_drags = moving || self.vessels.placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
+        let tool_drags = moving || placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
+        let on_point = live && self.points.busy();
         // (A measurement under the pointer has the left button too, to be dragged.)
-        let measuring = self.measure.takes_left(&ctx, &vol, !tool_drags && !self.points.busy());
+        let measuring = self.measure.takes_left(&ctx, vol, !tool_drags && !on_point);
         let opts = SliceOptions {
-            left_drag_scrolls: !tool_drags && !measuring && !self.points.busy(),
+            left_drag_scrolls: !tool_drags && !measuring && !on_point,
             crosshair: self.crosshair,
             smooth: self.smooth,
             brush_mm: matches!(effect, Some(Effect::Paint | Effect::Erase)).then(|| self.settings.as_ref().map_or(5.0, |s| if s.pixel_mode { 0.3 } else { s.brush_mm })),
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
             info: self.info,
-            held: self.points.busy() || self.measure.on_one(),
+            held: on_point || self.measure.on_one(),
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
-        self.update_preview(&vol);
+        if live {
+            self.update_preview(vol);
+        }
         let style = self.seg.as_ref().map_or(0, |s| s.style_version);
-        let shown: Option<(OverlayKey, &[u8])> = match (self.part.as_ref().or(self.grow.as_ref().filter(|g| g.count() > 0)), &self.preview, &self.seg) {
+        let region = self.part.as_ref().or(self.grow.as_ref().filter(|g| g.count() > 0)).filter(|_| live);
+        let shown: Option<(OverlayKey, &[u8])> = match (region, self.preview.as_ref().filter(|_| live), &self.seg) {
             (Some(r), _, _) => Some((OverlayKey::Region(r.id, r.version, style), &r.overlay)),
             (None, Some((_, id, labels)), _) => Some((OverlayKey::Preview(*id, style), labels)),
             (None, None, Some(seg)) => Some((OverlayKey::Labels(seg.version, style), &seg.labels)),
@@ -2055,11 +2107,15 @@ impl SegmentationWorkspace {
         let state = self.state.as_mut().expect("checked above");
         let mut responses = Vec::new();
         let mut toggle = None;
-        for ((view, rect), at) in self.views.iter_mut().zip([self.rects[0], self.rects[2], self.rects[3]]).zip([0, 2, 3]) {
+        for (k, ((view, rect), at)) in self.views.iter_mut().zip(rects).zip([0, 2, 3]).enumerate() {
             if !rect.is_positive() {
                 continue;
             }
-            let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view.ui(ui, &vol, state, overlay.as_ref().map(|o| &o.1), &opts)).inner;
+            let mut place = egui::UiBuilder::new().max_rect(rect);
+            if let Some(n) = side {
+                place = place.scope_id(egui::Id::unique(("segmentation.view", n, k)));
+            }
+            let r = ui.scope_builder(place, |ui| view.ui(ui, vol, state, overlay.as_ref().map(|o| &o.1), &opts)).inner;
             // Not while the left button is a tool's (a double click is two clicks of the tool).
             if r.double_clicked && opts.left_drag_scrolls {
                 toggle = Some(at);
@@ -2069,32 +2125,60 @@ impl SegmentationWorkspace {
         if let Some((key, o)) = &overlay {
             self.overlay = (Some(*key), o.version);
         }
+        let maps = responses.iter().map(|(_, r)| r.map).collect();
+        SliceShow { responses, maps, toggle }
+    }
+
+    /// The mouse in the slice views of the scan in use, as [`Self::slice_views`] had it.
+    fn slice_input(&mut self, ui: &egui::Ui, vol: &LoadedVolume, SliceShow { responses, maps, .. }: &mut SliceShow) {
+        let ctx = ui.ctx();
         self.hover = responses.iter().find_map(|(p, r)| r.hover_voxel.map(|v| (*p, v)));
         self.press_again &= ui.input(|i| i.pointer.primary_down());
         if self.press_again {
             responses.iter_mut().for_each(|(_, r)| r.left_drag_voxel = None);
         }
-        let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
-        if self.sketch.as_mut().is_some_and(|s| !s.follow(&maps)) {
+        if self.sketch.as_mut().is_some_and(|s| !s.follow(maps)) {
             self.sketch = None;
         }
-        self.points_input(&vol, &mut responses);
-        if moving {
+        self.points_input(vol, responses);
+        if self.moving() {
             let shift = ui.input(|i| i.modifiers.shift);
-            self.move_input(&vol, &responses, shift);
+            self.move_input(vol, responses, shift);
         } else {
-            self.view_input(&vol, &responses, &ctx);
+            self.view_input(vol, responses, ctx);
         }
-        self.auto_update(&ctx);
-        self.paint_sketches(ui, ctx.pointer_hover_pos(), &maps);
-        self.measure.paint(ui, &vol, &maps, ctx.pointer_hover_pos());
+        self.auto_update(ctx);
+    }
+
+    /// What is drawn over the slice views `maps`: with `live`, the effect's shapes and points
+    /// too (see [`Self::slice_views`]).
+    fn slice_overlays(&mut self, ui: &mut egui::Ui, vol: &LoadedVolume, maps: &[polymix_imaging::ViewMap], live: bool) {
+        let pointer = ui.ctx().pointer_hover_pos();
+        if live {
+            self.paint_sketches(ui, pointer, maps);
+        }
+        self.measure.paint(ui, vol, maps, pointer);
         if self.info {
-            self.paint_match_points(ui, &maps);
-            self.view_corners(ui, &maps);
+            self.paint_match_points(ui, maps);
+            self.view_corners(ui, maps);
+            // (The point selected is one of the scan in use.)
+            let points = (!live).then(|| std::mem::take(&mut self.points));
+            self.paint_vessels(ui, maps, None);
+            if let Some(p) = points {
+                self.points = p;
+            }
         }
-        // 3D: the finished segments (not every brush dab).
+    }
+
+    /// The 3D view of the scan in use in `rect` (not positive: hidden), the other scan faded
+    /// over it, and the mouse in it. Whether it was double-clicked.
+    fn view_3d(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>, vol: &Arc<LoadedVolume>, rect: Rect) -> bool {
+        let ctx = ui.ctx().clone();
+        let colours = self.view_colours();
+        let mut toggle = false;
+        // The finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
-        let labels3d = self.seg.as_ref().filter(|_| has_segments).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
+        let labels3d = self.seg.as_ref().filter(|s| !s.segments.is_empty()).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
         // The other scan, faded over this one as in the slices, each with its own segments.
         let to_other = self.scans.to_other_world();
         let fade = state.fusion.as_ref().filter(|f| self.scans.is_ours(f)).map_or(0.0, scans::fade_3d);
@@ -2114,18 +2198,18 @@ impl SegmentationWorkspace {
         let (aim, mut over_3d) = (self.points.aim_3d(&ctx), None);
         let (mut picked, mut stroking, mut clicked) = (None, false, false);
         let mut cut_3d = None;
-        if self.rects[1].is_positive() {
-            let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(self.rects[1]), |ui| view3d.ui_with(ui, render_state, &vol, state, labels3d.as_ref(), over)).inner;
-            let on_point = aim.and_then(|p| view3d.pick(&vol, state, labels3d.as_ref(), r3.rect, p));
+        if rect.is_positive() {
+            let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view3d.ui_with(ui, render_state, vol, state, labels3d.as_ref(), over)).inner;
+            let on_point = aim.and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
             over_3d = Some((r3.clone(), on_point));
             if r3.double_clicked() && !self.points.in_3d() {
-                toggle = Some(1);
+                toggle = true;
             }
             let command = ui.input(|i| i.modifiers.command);
             stroking = paints && command && r3.dragged_by(egui::PointerButton::Primary);
             clicked = r3.clicked() && !r3.double_clicked();
             if stroking || clicked {
-                picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(&vol, state, labels3d.as_ref(), r3.rect, p));
+                picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
             }
             // Scissors in 3D: ⌘ / Ctrl + drag draws the shape; letting go cuts through the
             // whole depth along the view.
@@ -2150,7 +2234,7 @@ impl SegmentationWorkspace {
                     }
                     _ => {
                         if let Some((pts, _)) = self.scissors_3d.take() {
-                            cut_3d = Some((pts, view3d.projector(&vol, r3.rect)));
+                            cut_3d = Some((pts, view3d.projector(vol, r3.rect)));
                         }
                     }
                 }
@@ -2160,20 +2244,20 @@ impl SegmentationWorkspace {
             }
         }
         if let Some((polygon, project)) = cut_3d {
-            self.cut_3d(&vol, &polygon, project);
+            self.cut_3d(vol, &polygon, project);
         }
         if over_3d.is_some_and(|(r, under)| self.points_input_3d(&r, under)) {
             (picked, clicked) = (None, false);
+            // (The slice views, drawn before this one, show the point too.)
+            ctx.request_repaint();
         }
-        self.input_3d(&vol, effect, picked, stroking, clicked, &ctx);
-        if self.rects[1].is_positive() {
-            self.paint_points_3d(ui, &vol, self.rects[1]);
+        self.input_3d(vol, effect, picked, stroking, clicked, &ctx);
+        if rect.is_positive() {
+            self.paint_points_3d(ui, vol, rect);
+            // The centerline, over it.
+            self.paint_vessels(ui, &[], Some(rect));
         }
-        // The centerline over the slice views and the 3D view (drawn after it).
-        self.paint_vessels(ui, if self.info { &maps } else { &[] }, self.rects[1].is_positive().then_some(self.rects[1]));
-        if let Some(at) = toggle {
-            self.maximized = if self.maximized.is_some() { None } else { Some(at) };
-        }
+        toggle
     }
 
     fn empty_message(&self, ui: &mut egui::Ui, rect: Rect) {
@@ -2210,20 +2294,7 @@ impl Workspace for SegmentationWorkspace {
             let (_, source) = self.scans.loading.take().expect("polled");
             self.finish_second(r, source);
         }
-        if let Some(r) = self.fusion_job.as_ref().and_then(|j| j.job.poll()) {
-            self.fusion_job = None;
-            match r {
-                Ok(f) => {
-                    if let Some(s) = &mut self.state {
-                        s.fusion = Some(f);
-                    }
-                    // (*Hide identifiers* may have changed while it was read.)
-                    self.names_due = true;
-                    self.say("Showing the overlay over the image", false);
-                }
-                Err(e) => self.say(format!("Overlay: {e:#}"), true),
-            }
-        }
+        self.poll_overlays();
         if let Some(r) = self.running.as_ref().and_then(|r| r.job.poll()) {
             let bypass = self.running.take().is_some_and(|r| r.bypass);
             self.finish_op(r, bypass);
@@ -2290,7 +2361,7 @@ impl Workspace for SegmentationWorkspace {
     }
 
     fn script_idle(&self) -> bool {
-        self.script.is_empty() && self.loading.is_none() && self.running.is_none() && self.fusion_job.is_none() && self.scans.loading.is_none() && self.restoring.is_none() && self.project_request.is_none()
+        self.script.is_empty() && self.loading.is_none() && self.running.is_none() && !self.overlay_loading() && self.scans.loading.is_none() && self.restoring.is_none() && self.project_request.is_none()
     }
 
     fn agent_tools() -> Vec<polymix_workspace::agent::AgentTool> {

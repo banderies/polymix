@@ -149,7 +149,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "colour_map": f.colour_map.key(),
             "window": {"centre": round(f.window.0, 3), "width": round(f.window.1, 3)},
         })),
-        "overlay_loading": ws.fusion_job.is_some(),
+        "overlay_loading": ws.overlay_loading(),
         "two_scans": ws.volume.is_some().then(|| ws.scans_json()),
         "centerline": ws.vessels.result.as_ref().map(|r| json!({
             "branches": r.tree.branches.len(),
