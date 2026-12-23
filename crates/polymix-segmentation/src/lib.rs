@@ -2160,6 +2160,9 @@ impl SegmentationWorkspace {
     /// views then have ids of their own, whichever is drawn first.
     fn slice_views(&mut self, ui: &mut egui::Ui, vol: &Arc<LoadedVolume>, rects: [Rect; 3], live: bool, side: Option<usize>) -> SliceShow {
         let ctx = ui.ctx().clone();
+        if side.is_none() {
+            self.views.iter_mut().for_each(|v| v.quick = false);
+        }
         if live {
             self.sync_regions(vol);
         }

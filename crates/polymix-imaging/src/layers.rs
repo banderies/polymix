@@ -550,7 +550,7 @@ pub(crate) const FADE_ROOM: f32 = FADE_ABOVE + 2.0;
 
 /// Write `text` at `at` with a dark shadow, to be read over any image. Where it stands.
 pub(crate) fn shadowed(painter: &egui::Painter, at: egui::Pos2, text: std::sync::Arc<egui::Galley>, colour: Color32) -> egui::Rect {
-    for d in [egui::vec2(1.0, 1.0), egui::vec2(-0.5, 0.5)] {
+    for d in [egui::vec2(1.0, 1.0), egui::vec2(-1.0, 1.0), egui::vec2(1.0, -1.0), egui::vec2(-1.0, -1.0), egui::vec2(0.0, 1.5)] {
         painter.galley_with_override_text_color(at + d, text.clone(), Color32::from_black_alpha(200));
     }
     let rect = egui::Rect::from_min_size(at, text.size());

@@ -976,9 +976,16 @@ struct Shown {
 /// Which slab of which volume a cached slice holds (and whether it was interpolated).
 type SliceKey = (VolumeId, At, usize, SlabMode, bool);
 
+/// Samples of a turned plane's slab above which a view that is [`SliceView::quick`] takes fewer
+/// (a sixth of what 20 mm through a large scan take).
+const QUICK: usize = 6_000_000;
+
 pub struct SliceView {
     pub plane: Plane,
     pub nav: Nav,
+    /// Draw a thick slab through a turned plane at half the pixels: for a view that follows
+    /// another that is moved, until it stops. What the view says of places stays exact.
+    pub quick: bool,
     texture: Option<egui::TextureHandle>,
     /// Slice values for (volume, slice, slab).
     values_of: Option<SliceKey>,
@@ -1023,6 +1030,7 @@ impl SliceView {
         Self {
             plane,
             nav: Nav::default(),
+            quick: false,
             texture: None,
             values_of: None,
             values: Vec::new(),
@@ -1309,6 +1317,14 @@ impl SliceView {
         SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, along_undone, tool_drag, double_clicked: ev.double_clicked, map }
     }
 
+    /// The pixels to draw the turned plane `g` with: half as many each way while the view is
+    /// quick and a slab through what is seen would take long.
+    fn drawn_on(&self, g: ObliqueGrid, slab: Slab) -> ObliqueGrid {
+        let [a, b, c, d] = g.part.unwrap_or([0, g.size[0], 0, g.size[1]]);
+        let through = 2 * g.slab_steps(slab.mm * 0.5, slab.mode).max(0) as usize + 1;
+        if self.quick && through > 1 && (b - a) * (d - c) * through > QUICK { g.halved() } else { g }
+    }
+
     /// Which part of the turned plane `g` to have sampled for a view that shows `seen` of it
     /// (`None`: all). Of a plane not held yet, what is seen; one held stays as it is while that
     /// covers what is seen, and is sampled whole the first time it does not: panning and zooming
@@ -1336,10 +1352,14 @@ impl SliceView {
         let window = state.window;
         let slice = map.slice;
         let mode = state.slab.mode;
-        let [w, h] = map.size;
         // (Only what the view shows of a turned plane: it covers the whole volume at any angle,
         // and going along a vessel samples all three planes anew at every step.)
-        let oblique = map.oblique.map(|g| ObliqueGrid { part: self.part_to_hold(volume, &g, map.pixels_seen(), state.slab, smooth), ..g });
+        let oblique = map.oblique.map(|g| {
+            let g = self.drawn_on(ObliqueGrid { part: map.pixels_seen(), ..g }, state.slab);
+            ObliqueGrid { part: self.part_to_hold(volume, &g, g.part, state.slab, smooth), ..g }
+        });
+        let size = oblique.map_or(map.size, |g| g.size);
+        let [w, h] = size;
         let [x0, x1, y0, y1] = oblique.and_then(|g| g.part).unwrap_or([0, w, 0, h]);
         // The image's values, the second image's and the labels: a slice (slab) of the grid,
         // or sampled on the oblique plane. `half` is the slab's slices (or samples along an
@@ -1413,7 +1433,7 @@ impl SliceView {
         let base_key = Shown { labels: None, ..shown.clone() };
         let base_ok = self.base_of.as_ref() == Some(&base_key) && self.base.len() == w * h;
         let fill = overlay.map_or(0.0, |o| o.opacity.clamp(0.0, 1.0));
-        let outline = overlay.map(|o| Outline { labels: &self.labels, colours: o.colours, fill, size: map.size });
+        let outline = overlay.map(|o| Outline { labels: &self.labels, colours: o.colours, fill, size });
         // Only the labels moved on, the texture showing everything else as it is (in the same
         // label colours): recolour the pixels they changed and the outline around them (or
         // nothing).
@@ -1421,7 +1441,7 @@ impl SliceView {
             && overlay.is_some_and(|o| o.colours == &self.colours_drawn[..])
             && self.shown.as_ref().is_some_and(|s| s.labels.map(|l| l.1) == shown.labels.map(|l| l.1) && Shown { labels: shown.labels, ..s.clone() } == shown);
         if let (LabelsRead::Part(span), true, Some(outline), Some(t)) = (&read, labels_only, &outline, &mut self.texture) {
-            if let Some(s) = span.as_ref().map(|s| s.grown(map.size)) {
+            if let Some(s) = span.as_ref().map(|s| s.grown(size)) {
                 let base = &self.base;
                 let mut patch = vec![Color32::TRANSPARENT; s.x.len() * s.y.len()];
                 for_rows(&mut patch, s.x.len(), 1, |r, row| {
@@ -1483,7 +1503,7 @@ impl SliceView {
         if let Some(o) = overlay {
             self.colours_drawn.extend_from_slice(o.colours);
         }
-        let image = egui::ColorImage::new(map.size, pixels);
+        let image = egui::ColorImage::new(size, pixels);
         match &mut self.texture {
             Some(t) => t.set(image, options),
             None => self.texture = Some(ctx.load_texture(format!("slice.{:?}", self.plane), image, options)),
@@ -1606,6 +1626,8 @@ impl SliceView {
         };
         let title = opts.note.map_or(title, |[at, length]| format!("{} MPR · across the vessel · {at:.1} of {length:.1} mm", self.plane.label()));
         let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
+        // (Lighter than the lines: blue on grey is hard to read.)
+        let colour = colour.lerp_to_gamma(Color32::WHITE, 0.3);
         let title = shortened(&title, &|t| painter.layout_no_wrap(t.into(), FontId::proportional(13.0), colour).size().x + 2.0 * pad + 4.0 <= rect.width());
         let title = painter.layout_no_wrap(title, FontId::proportional(13.0), colour);
         let titled = crate::layers::shadowed(&painter, rect.left_top() + Vec2::new(pad + 2.0, pad), title, colour);
@@ -1648,7 +1670,9 @@ impl SliceView {
             }
         };
         let position = in_lines(&position, &|t| painter.layout_no_wrap(t.into(), font.clone(), text).size().x + 2.0 * pad + 4.0 <= rect.width());
-        let at = painter.text(rect.left_bottom() + Vec2::new(pad + 2.0, -pad), Align2::LEFT_BOTTOM, position, font.clone(), text);
+        let position = painter.layout_no_wrap(position, font.clone(), text);
+        let corner = rect.left_bottom() + Vec2::new(pad + 2.0, -pad - position.size().y);
+        let at = crate::layers::shadowed(&painter, corner, position, text);
         // (In a narrow view the direction stands above it, and the window is left out.)
         let y = if at.right() + 8.0 > rect.center().x { at.top() } else { rect.bottom() - pad };
         painter.text(Pos2::new(rect.center().x, y), Align2::CENTER_BOTTOM, bottom, font.clone(), letters);
@@ -1656,7 +1680,7 @@ impl SliceView {
         let window = painter.layout_no_wrap(format!("W {w:.0}  L {c:.0}"), font, text);
         let corner = rect.right_bottom() - Vec2::splat(pad) - Vec2::new(2.0, 0.0) - window.size();
         if corner.x > at.right() + 8.0 {
-            painter.galley(corner, window, text);
+            crate::layers::shadowed(&painter, corner, window, text);
         }
     }
 }
@@ -1682,6 +1706,39 @@ fn in_lines(text: &str, fits: &dyn Fn(&str) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drawn quickly, a slab is the same picture with half the pixels; what the view says of
+    /// places is not changed, and a thin plane or a small slab is drawn as ever.
+    #[test]
+    fn a_quick_slab_is_the_same_picture_with_fewer_pixels() {
+        let n = 120usize;
+        let g = Geometry::from_axes([n, n, n, 1], [0.8; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let ball = |k: usize| {
+            let p = DVec3::new((k % n) as f64, ((k / n) % n) as f64, (k / n / n) as f64);
+            if p.distance(DVec3::new(50.0, 66.0, 60.0)) < 18.0 { 200.0 } else { 10.0 }
+        };
+        let vol = LoadedVolume::from_values("t", [n; 3], (0..n * n * n).map(ball).collect(), g);
+        let full = ObliqueGrid::new(&vol, rotated(grid_frames(&vol)[0], DVec3::new(1.0, 0.4, 0.2).normalize(), 0.3), DVec3::splat(60.0));
+        let half = full.halved();
+        assert!((full.size[0] as f64 * full.px - half.size[0] as f64 * half.px).abs() < 1e-9 && half.size[0] == full.size[0].div_ceil(2));
+        assert!(full.origin == half.origin && full.frame == half.frame);
+        assert_eq!(ObliqueGrid { part: Some([3, 9, 0, 5]), ..full }.halved().part, Some([1, 5, 0, 3]));
+        let bright = |g: &ObliqueGrid| g.sample(&vol, &vol.values, true, 15.0, SlabMode::Max).iter().filter(|v| **v > 100.0).count() as f64 * g.px * g.px;
+        assert!((bright(&half) / bright(&full) - 1.0).abs() < 0.03, "{} {}", bright(&half), bright(&full));
+
+        let mut view = SliceView::new(Plane::Axial);
+        let slab = |mm: f64, mode: SlabMode| Slab { mm, mode };
+        for quick in [false, true] {
+            view.quick = quick;
+            let drawn = view.drawn_on(full, slab(200.0, SlabMode::Max));
+            assert_eq!(drawn.size, if quick { half.size } else { full.size });
+            for s in [slab(200.0, SlabMode::Off), slab(2.0, SlabMode::Max)] {
+                assert_eq!(view.drawn_on(full, s).size, full.size);
+            }
+            // (Of a small part, no more than that is sampled.)
+            assert_eq!(view.drawn_on(ObliqueGrid { part: Some([64, 128, 64, 128]), ..full }, slab(200.0, SlabMode::Max)).size, full.size);
+        }
+    }
 
     #[test]
     fn a_long_position_is_broken_at_its_gaps() {
@@ -2616,10 +2673,11 @@ mod tests {
         let g = Geometry::from_axes([512, 512, 600, 1], [0.5; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
         let vol = LoadedVolume::from_values("t", dims, (0..512 * 512 * 600).map(|n| (n * 7 % 1000) as f32).collect(), g);
         let f = rotated(grid_frames(&vol)[0], DVec3::new(1.0, 0.4, 0.2).normalize(), 0.3);
-        for (what, half, mode) in [("thin", 0.0, SlabMode::Off), ("20 mm MIP", 10.0, SlabMode::Max)] {
+        for (what, half, mode, quick) in [("thin", 0.0, SlabMode::Off, false), ("20 mm MIP", 10.0, SlabMode::Max, false), ("20 mm MIP, quick", 10.0, SlabMode::Max, true)] {
             let t = std::time::Instant::now();
             for k in 0..10 {
                 let g = ObliqueGrid::new(&vol, f, DVec3::new(256.0, 256.0, 300.0 + k as f64));
+                let g = if quick { g.halved() } else { g };
                 assert!(g.sample(&vol, &vol.values, true, half, mode).len() == g.size[0] * g.size[1]);
             }
             println!("{what}: {:.1} ms a slice", t.elapsed().as_secs_f64() * 100.0);

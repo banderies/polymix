@@ -987,6 +987,11 @@ impl Measurements {
         self.used = true;
     }
 
+    /// Whether one is half drawn: some of its points placed, or a stroke under way.
+    pub fn in_progress(&self) -> bool {
+        !self.pending.is_empty() || self.stroke.is_some() || self.grab.is_some() || self.open.is_some()
+    }
+
     fn drop_pending(&mut self) -> bool {
         self.stroke = None;
         let open = self.open.take().is_some();

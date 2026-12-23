@@ -129,6 +129,15 @@ impl ObliqueGrid {
         Self { frame, origin, px, size: [n, n], to_world, to_voxel, part: None }
     }
 
+    /// The same plane with half as many pixels each way, over the same area.
+    pub(crate) fn halved(&self) -> Self {
+        let size = self.size.map(|n| n.div_ceil(2).max(1));
+        // (The image is as wide as it is high.)
+        let px = self.px * self.size[0] as f64 / size[0] as f64;
+        let part = self.part.map(|[a, b, c, d]| [a / 2, b.div_ceil(2).min(size[0]), c / 2, d.div_ceil(2).min(size[1])]);
+        Self { size, px, part, ..*self }
+    }
+
     /// Whether `o` is the same plane with the same pixels, but for rounding (the cursor moving
     /// within the plane leaves it where it is).
     pub fn same_plane(&self, o: &ObliqueGrid) -> bool {

@@ -74,6 +74,7 @@ impl SegmentationWorkspace {
         let (to, angle, rects) = (pair.to_other(still, pose), pair.links.angle, pair.rects[1 - still]);
         let Some([a, b]) = self.sides() else { return };
         let (l, o) = if still == 0 { (a, b) } else { (b, a) };
+        let cut = super::quick::cuts(&o);
         let seen = [0, 1, 2].map(|k| rects[k].is_positive().then(|| o.views[k].sight(o.vol, o.state, rects[k])));
         if angle {
             let frames = l.state.frames.unwrap_or_else(|| grid_frames(l.vol)).map(|f| crate::scans::carried(f, &to));
@@ -87,6 +88,8 @@ impl SegmentationWorkspace {
                 o.views[k].look_at(o.vol, o.state, rects[k], s);
             }
         }
+        let moved = super::quick::moved(&cut, &super::quick::cuts(&o));
+        self.scans.pair.quick.led(1 - still, moved);
         let stood = self.sides().map(|sides| sides.map(|s| Stand::of(s.state, s.views)));
         let pair = &mut self.scans.pair;
         (pair.stood, pair.pose) = (stood, pose);

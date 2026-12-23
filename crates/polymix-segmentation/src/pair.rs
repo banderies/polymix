@@ -16,6 +16,7 @@ mod acts;
 mod kept;
 mod moving;
 mod pointer;
+mod quick;
 #[cfg(test)]
 mod narrow_tests;
 pub(crate) use acts::with_args;
@@ -204,6 +205,8 @@ pub(crate) struct Pair {
     /// The wheel over the scan not in use, where that is to go along the vessel followed in the
     /// one in use (voxels).
     along: f32,
+    /// The views following the other scan's that are moving.
+    quick: quick::Quick,
     /// The Move tool's drag.
     moving: Option<moving::Moving>,
     /// The scans these are.
@@ -238,6 +241,7 @@ impl Default for Pair {
             strayed: false,
             exact: None,
             along: 0.0,
+            quick: quick::Quick::default(),
             moving: None,
             of: None,
             swallow: false,
@@ -425,6 +429,7 @@ impl SegmentationWorkspace {
         for (k, r) in rects.into_iter().enumerate().filter(|(_, r)| r.is_positive()) {
             self.viewer_bar(ui, k, Rect::from_min_size(r.left_bottom(), vec2(r.width(), mpr::BAR)));
         }
+        self.draw_quickly(ui.ctx(), n);
         let mut show = self.slice_views(ui, &vol, rects, live, Some(n));
         self.scans.pair.widgets[n] = [None; 3];
         for (plane, r) in &show.responses {
@@ -679,6 +684,7 @@ impl SegmentationWorkspace {
         let (to, was) = (pair.to_other(lead, self.scans.pose), pair.stood.filter(|_| !fresh).map(|s| s[lead]));
         let Some([a, b]) = self.sides() else { return };
         let (mut l, mut o) = if lead == 0 { (a, b) } else { (b, a) };
+        let cut = quick::cuts(&o);
         let own = link_planes(&mut l, &mut o, links.angle, to, was.map(|w| w.frames));
         if links.window {
             o.state.window = l.state.window;
@@ -698,6 +704,8 @@ impl SegmentationWorkspace {
                 o.views[k].look_at(o.vol, o.state, there, s);
             }
         }
+        let moved = quick::moved(&cut, &quick::cuts(&o));
+        self.scans.pair.quick.led(1 - lead, moved);
         if links.place {
             self.scans.pair.exact = exact;
         }
@@ -1984,8 +1992,8 @@ pub(crate) mod tests {
     fn each_scan_is_named_over_its_own_views_only() {
         for layout in PairLayout::ALL {
             let mut rig = Rig::paired(layout);
-            // (A name is drawn three times: itself on two shadows.)
-            let shown = if layout.one_plane() { 3 } else { 9 };
+            // (A name is drawn six times: itself on its dark outline.)
+            let shown = if layout.one_plane() { 6 } else { 18 };
             for (n, name) in ["1 · T1 post", "2 · CBCT"].into_iter().enumerate() {
                 let over = rig.over(n);
                 assert_eq!(over.iter().filter(|t| t.contains("·") && (t.contains("T1") || t.contains("CBCT"))).copied().collect::<Vec<_>>(), vec![name; shown], "{layout:?}");
