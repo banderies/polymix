@@ -19,7 +19,7 @@ pub mod slice_view;
 pub mod render3d;
 
 pub use layers::{ColourMap, Compare, Fusion, Layout, Slab, SlabMode};
-pub use measure::{MeasureTool, Measurements};
+pub use measure::{MeasureTool, Measurement, Measurements};
 pub use nav::{drag_window, DragPhase, Nav, NavEvents, ToolDrag};
 pub use crop3d::{Crop3d, CropBox, Cut};
 pub use pick3d::{Hit, Picked};

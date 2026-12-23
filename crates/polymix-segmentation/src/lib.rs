@@ -32,6 +32,9 @@ pub use saved::SavedWork;
 pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
+mod vessel_follow;
+mod vessel_marks;
+mod vessel_path;
 mod vessels;
 mod view3d;
 
@@ -840,9 +843,9 @@ impl SegmentationWorkspace {
             Ok(Outcome::Centerline(r)) => {
                 let (n, left_out) = (r.tree.branches.len(), r.tree.left_out);
                 let narrow = r.narrowest.iter().enumerate().filter_map(|(k, x)| x.map(|(_, p)| (k, p))).max_by(|a, b| a.1.total_cmp(&b.1));
-                self.vessels.branch = narrow.map_or(0, |(k, _)| k);
                 self.vessels.placing = false;
-                self.vessels.result = Some(*r);
+                self.vessels.take(*r);
+                self.sync_path();
                 let note = narrow.map_or(String::new(), |(k, p)| format!("; narrowest {p:.0}% (branch {})", k + 1));
                 let out = if left_out > 0.02 { format!("; {:.0} % of the segment is in separate pieces that were not traced (raise Pieces to trace them)", 100.0 * left_out) } else { String::new() };
                 (format!("Centerline: {n} line(s){note}{out}"), false)
@@ -1392,7 +1395,9 @@ impl SegmentationWorkspace {
             }
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
-        if self.side_by_side() && k.slices != 0 {
+        if k.slices != 0 && self.over_cross_section() {
+            self.step_along(k.slices as f64);
+        } else if self.side_by_side() && k.slices != 0 {
             self.pair_slices(k.slices);
         } else if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
             polymix_imaging::step_slices(vol, state, plane, k.slices);
@@ -1439,6 +1444,8 @@ impl SegmentationWorkspace {
             self.vessels.placing = false;
         } else if escape && self.measure.cancel_pending() {
             // (A measurement being made, its menu or its text.)
+        } else if escape && self.sketch.is_none() && self.vessels.marks.cancel() {
+            // (Points placed along a vessel, or the tool that places them.)
         } else if escape && self.measure.tool.is_some() {
             self.measure.choose(None);
         } else if escape && self.sketch.take().is_none() {
@@ -1631,6 +1638,33 @@ impl SegmentationWorkspace {
                 self.vessels.max_branches = n.first().map(|&x| x as usize);
                 self.vessels.pieces = n.get(1).map_or(1, |&x| x as usize);
                 self.extract_centerline(ctx);
+            }
+            // seg.along:<mm>; seg.step_along:<mm>; seg.follow:on / off
+            "seg.along" => self.go_along(nums(arg).first().copied().unwrap_or(0.0)),
+            "seg.step_along" => self.go_along(self.vessels.s + nums(arg).first().copied().unwrap_or(0.0)),
+            "seg.follow" => self.set_following(arg != "off"),
+            // seg.compare:<n> — the centerline's segment with the other scan's segment n (from 1)
+            "seg.compare" => {
+                let segments = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).map(|s| s.segments.iter().map(|s| s.label).collect::<Vec<_>>());
+                self.compare.source = compare::Source::OtherScan;
+                self.compare.other_segment = segments.unwrap_or_default().get(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)).copied();
+                self.start_compare(ctx, None, None);
+            }
+            // seg.narrowing:<mm>,<reference mm>[,<reference mm>]; seg.length:<from mm>,<to mm>
+            "seg.narrowing" | "seg.length" => {
+                let kind = if cmd == "seg.length" { vessel_marks::Kind::Length } else { vessel_marks::Kind::Narrowing };
+                let r = self.add_mark(kind, &nums(arg)).and_then(|()| self.mark_text(self.vessels.marks.items.len() - 1));
+                self.say_result(r);
+            }
+            // seg.path:<branch from 1>[,junction|start|tip <n>]
+            "seg.path" => {
+                let (branch, from) = arg.split_once(',').unwrap_or((arg, "junction"));
+                let r = match (branch.trim().parse::<usize>(), vessel_path::start_from_key(from)) {
+                    (Ok(b), Some(s)) if b > 0 => self.vessels.pick(b - 1, s),
+                    _ => Err(format!("seg.path: not a path: {arg}")),
+                };
+                self.sync_path();
+                self.say_result(r.map(|()| "The path was chosen".into()));
             }
             "seg.register_lines" => {
                 let r = self.start_line_registration(ctx);
@@ -2043,6 +2077,8 @@ impl SegmentationWorkspace {
                     m
                 } else if tool {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
+                } else if self.over_cross_section() {
+                    "Across the vessel — wheel, left drag or ↑ ↓: along the vessel (up: towards its end) · dots: turn the other two planes · R: straighten · M: back to 2D"
                 } else if self.in_mpr() {
                     "MPR — lines: move the planes · dots: turn them · triangles: slab · M: back to 2D · R: straighten · Elsewhere, left drag: slices · Right drag: pan · Wheel: slices"
                 } else if self.side_by_side() {
@@ -2083,8 +2119,10 @@ impl SegmentationWorkspace {
         if let Some(s) = &mut self.state {
             s.mpr |= s.frames.is_some() && !s.resliced;
         }
+        self.follow_vessel(None, ui.input(|i| i.pointer.any_down()));
         let mut show = self.slice_views(ui, &vol, [self.rects[0], self.rects[2], self.rects[3]], true, None);
         self.slice_input(ui, &vol, &mut show);
+        self.follow_input(&show.responses, ui.ctx());
         self.slice_overlays(ui, &vol, &show.maps, true);
         let toggle = if self.view_3d(ui, render_state, &vol, self.rects[1]) { Some(1) } else { show.toggle };
         if let Some(at) = toggle {
@@ -2126,7 +2164,8 @@ impl SegmentationWorkspace {
             self.points_before(&ctx);
             self.measure.delete_key(&ctx);
         }
-        self.info |= self.measure.take_used() || placing;
+        self.vessels.marks.give_way(self.measure.tool, self.effect);
+        self.info |= self.measure.take_used() || placing || self.vessels.marks.take_used();
         self.measure.hidden = !self.info;
         let tool_drags = moving || placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
         let on_point = live && self.points.busy();
@@ -2143,6 +2182,8 @@ impl SegmentationWorkspace {
             held: on_point || self.measure.on_one() || swallow,
             beside: side.map(|n| pair::NAMES[n]),
             slices_of: side.and_then(|n| self.other_slices(n)),
+            turning: live && self.vessels.following.is_some(),
+            ..Default::default()
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         if live {
@@ -2161,6 +2202,7 @@ impl SegmentationWorkspace {
             let version = if previous.0 == Some(key) { previous.1 } else { previous.1 + 1 };
             (key, LabelOverlay { labels, colours: &colours, opacity: self.opacity, version })
         });
+        let along_beside = self.across_beside().filter(|_| !live);
         let state = self.state.as_mut().expect("checked above");
         let mut responses = Vec::new();
         let mut toggle = None;
@@ -2171,6 +2213,13 @@ impl SegmentationWorkspace {
             let mut place = egui::UiBuilder::new().max_rect(rect);
             if let Some(n) = side {
                 place = place.scope_id(egui::Id::unique(("segmentation.view", n, k)));
+            }
+            let mut opts = opts;
+            opts.along = along_beside == Some(k);
+            if let Some(f) = self.vessels.following.as_mut().filter(|_| live) {
+                opts.centre = std::mem::take(&mut f.recentre[k]).then_some(state.cursor);
+                opts.along = f.across == k;
+                opts.note = self.vessels.path.as_ref().filter(|_| opts.along).map(|p| [self.vessels.s, p.path.length()]);
             }
             let r = ui.scope_builder(place, |ui| view.ui(ui, vol, state, overlay.as_ref().map(|o| &o.1), &opts)).inner;
             // Not while the left button is a tool's (a double click is two clicks of the tool).

@@ -226,6 +226,16 @@ impl Grab {
         }
     }
 
+    /// The drag has moved the crosshair (a line's, or the middle's).
+    pub fn moves_planes(&self) -> bool {
+        self.moved && matches!(self.part, Part::Line(_) | Part::Centre)
+    }
+
+    /// The view as it was when the drag started.
+    pub fn map(&self) -> &ViewMap {
+        &self.map
+    }
+
     /// Everything back to where the drag started.
     pub fn undo(&self, state: &mut ViewState) {
         (state.cursor, state.frames, state.slab) = self.before;

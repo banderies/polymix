@@ -155,7 +155,14 @@ pub(crate) struct CompareResult {
     /// Inputs and settings (for the saved record).
     pub settings: Value,
     pub stations: Vec<Vec<Station>>,
+    /// The centerline whose branches the stations are on, and where the other scan was placed
+    /// and which of its segments' versions was cut (when it was compared with).
+    pub centerline: u64,
+    pub scan: Option<OtherScan>,
 }
+
+/// The other scan as it was compared with: its placement, and its segments' number and version.
+pub(crate) type OtherScan = (DMat4, u64, u64);
 
 impl Compare {
     /// The stations of branch `k` the summary uses.
@@ -269,6 +276,8 @@ impl SegmentationWorkspace {
         let mut reference = seg.mask_of(label);
         let branches = r.tree.branches.clone();
         let version = seg.version;
+        let centerline = r.id;
+        let scan = (self.compare.source == Source::OtherScan && read.is_none()).then(|| self.other_scan()).flatten();
         let c = &self.compare;
         let params = CompareParams { step_mm: self.vessels.step_mm.max(0.05), rays: c.rays.clamp(4, 360) };
         let mut world = c.world();
@@ -388,9 +397,19 @@ impl SegmentationWorkspace {
                 "rays": rays,
                 "polymix": env!("CARGO_PKG_VERSION"),
             });
-            Ok(Outcome::Compared { result: Box::new(CompareResult { label, version, reference: reference_name, test, test_kind, settings, stations }), file: kept })
+            Ok(Outcome::Compared { result: Box::new(CompareResult { label, version, reference: reference_name, test, test_kind, settings, stations, centerline, scan }), file: kept })
         });
         self.running = Some(crate::Running { what: "Comparing along the centerline".into(), job, bypass: false });
+    }
+
+    fn other_scan(&self) -> Option<OtherScan> {
+        self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).map(|s| (self.scans.pose, s.id, s.version))
+    }
+
+    /// The comparison is of the centerline shown, and nothing it was made from changed since.
+    pub(crate) fn comparison_is_current(&self) -> bool {
+        let (Some(c), Some(r), Some(seg)) = (&self.compare.result, &self.vessels.result, &self.seg) else { return false };
+        c.centerline == r.id && c.version == seg.version && (c.scan.is_none() || c.scan == self.other_scan())
     }
 
     /// The answers of Compare's file panels (every frame).
@@ -438,13 +457,12 @@ impl SegmentationWorkspace {
         let mut go_to = None;
         let mut save = false;
         let (Some(seg), centerline) = (&self.seg, &self.vessels.result) else { return };
-        let centerline_label = centerline.as_ref().map(|r| r.label);
         let reference = centerline.as_ref().and_then(|r| seg.index_of(r.label).map(|k| (r.label, seg.segments[k].name.clone())));
         let segments: Vec<(u8, String)> = seg.segments.iter().map(|s| (s.label, s.name.clone())).collect();
         // The other scan open (Two scans): its number and segments.
         let other_scan = self.scans.other.as_ref().filter(|o| o.volume.is_some()).map(|o| (if self.scans.editing_second { 1 } else { 2 }, o.seg.as_ref().map(|s| s.segments.iter().map(|x| (x.label, x.name.clone())).collect::<Vec<_>>()).unwrap_or_default()));
-        let version = seg.version;
         let shown = self.vessels.branch;
+        let current = self.comparison_is_current();
         let title = if self.compare.result.is_some() { "Compare along the centerline (done)" } else { "Compare along the centerline" };
         crate::look::fold(ui, "segmentation.compare", title, false, |ui| {
             let c = &mut self.compare;
@@ -550,7 +568,7 @@ impl SegmentationWorkspace {
             });
             start = crate::look::primary(ui, idle, "Compare").clicked();
             let Some(r) = &c.result else { return };
-            if r.version != version || Some(r.label) != centerline_label {
+            if !current {
                 crate::look::hint(ui, "(the segments or the centerline changed since: compare again)");
             }
             ui.label(RichText::new(format!("{} against {}", r.reference, r.test)).small());

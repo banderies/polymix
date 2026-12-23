@@ -181,6 +181,9 @@ pub(crate) struct Pair {
     /// The scan resliced to the other's slices, its crosshair as the link drew it, and where it was
     /// put (its voxels; see [`SegmentationWorkspace::exact_crosshair`]).
     exact: Option<(usize, DVec3, DVec3)>,
+    /// The wheel over the scan not in use, where that is to go along the vessel followed in the
+    /// one in use (voxels).
+    along: f32,
     /// The scans these are.
     of: Option<[Weak<LoadedVolume>; 2]>,
     /// The press that made this scan the one in use is not the tool's, until the button is up.
@@ -211,6 +214,7 @@ impl Default for Pair {
             placed: true,
             strayed: false,
             exact: None,
+            along: 0.0,
             of: None,
             swallow: false,
             drawn: false,
@@ -343,12 +347,23 @@ impl SegmentationWorkspace {
         }
         // What the keys, the panels and scripts changed goes to the other scan before either is
         // drawn, and what the mouse does in one before the other is.
+        let held = ui.input(|i| i.pointer.any_down());
+        self.follow_vessel(None, held);
         let mut moved = self.link();
         let first = self.under_pointer(ui.ctx()).unwrap_or(active);
         let mut enlarged = None;
         for n in [first, 1 - first] {
             let k = self.on_side(n, |ws| ws.side_ui(ui, n, n == active));
             enlarged = enlarged.or(k);
+            if n != active {
+                // What was moved in the other scan's views moves the vessel followed in this one.
+                moved |= self.link();
+                self.follow_vessel(None, held);
+                let along = std::mem::take(&mut self.scans.pair.along);
+                if along != 0.0 {
+                    self.step_along(along as f64);
+                }
+            }
             moved |= self.link();
         }
         if moved {
@@ -389,6 +404,9 @@ impl SegmentationWorkspace {
             if let Some(v) = r.hover_voxel {
                 self.scans.pair.hover = Some((n, *plane, v));
             }
+            if !live {
+                self.scans.pair.along += r.along;
+            }
             if r.response.hovered() {
                 self.scans.pair.over = Some((n, *plane));
                 self.scans.pair.pointed = k;
@@ -397,6 +415,7 @@ impl SegmentationWorkspace {
         if live {
             self.swallow_press(ui.ctx(), &mut show);
             self.slice_input(ui, &vol, &mut show);
+            self.follow_input(&show.responses, ui.ctx());
         } else if !self.points_beside(&show.responses) {
             self.measure.input(&vol, &show.responses);
         }
@@ -418,13 +437,17 @@ impl SegmentationWorkspace {
         let Some((_, map)) = views.find(|(id, _)| ctx.read_response(*id).is_some_and(|r| r.is_pointer_button_down_on())) else { return };
         match self.activate_other() {
             Err(e) => self.say(e, false),
-            Ok(_) => {
+            Ok(said) => {
                 let effect = self.effect.filter(|e| self.measure.tool.is_none() && self.settings.as_ref().is_some_and(|s| s.takes_left_button(*e)));
                 self.scans.pair.swallow = effect.is_some() || self.vessels.placing;
                 if self.scans.pair.swallow {
                     let what = if self.vessels.placing { "to place an end".into() } else { effect.map_or_else(String::new, |e| format!("for {}", e.label())) };
                     self.say(format!("{} in use · press again {what}", NAMES[self.in_use()]), false);
                 } else {
+                    // (Why the vessel followed is not followed on.)
+                    if said.contains(';') {
+                        self.say(said, false);
+                    }
                     // A point under it is taken hold of at once.
                     self.points.enter(map);
                 }
@@ -439,9 +462,12 @@ impl SegmentationWorkspace {
         let (tool, placing) = (self.measure.tool, self.vessels.placing);
         let to = self.scans.to_other_world();
         let in_3d = self.shown_in_3d(&to);
+        let (followed, no_path, align) = (self.vessels.following.is_some(), self.vessels.result.is_none(), self.vessels.align);
         self.swap_in()?;
         self.show_in_3d(in_3d);
         self.vessels.placing = placing;
+        self.vessels.align = align;
+        let note = self.follow_into(followed, no_path, true).map_or(String::new(), |n| format!("; {n}"));
         if self.measure.tool != tool {
             self.measure.choose(tool);
         }
@@ -454,7 +480,7 @@ impl SegmentationWorkspace {
                 self.view3d.adopt(v, &o.view3d, ov, to);
             }
         }
-        Ok(format!("{} is in use", NAMES[self.in_use()]))
+        Ok(format!("{} is in use{note}", NAMES[self.in_use()]))
     }
 
     /// While the press that changed the scan in use lasts ([`Pair::swallow`]), and as it is let go,
@@ -658,9 +684,20 @@ impl SegmentationWorkspace {
         Some(OtherGrid::new(self.volume.as_ref()?, o.volume.as_ref()?, pair.to_other(n, self.scans.pose)))
     }
 
+    /// For the views of the scan not in use, lent to the workspace: the one that shows the
+    /// cross-section of the vessel followed in the scan in use. Its wheel goes along that too.
+    pub(crate) fn across_beside(&self) -> Option<usize> {
+        let pair = &self.scans.pair;
+        let linked = self.side_by_side() && pair.linking() && pair.links.place && pair.links.angle;
+        self.scans.other.as_deref().filter(|_| linked)?.vessels.following.as_ref().map(|f| f.across)
+    }
+
     /// The arrow keys: `slices` on, in the view under the pointer, whichever scan's it is.
     pub(crate) fn pair_slices(&mut self, slices: i64) {
         let Some((n, plane)) = self.scans.pair.over else { return };
+        if n != self.in_use() && self.on_side(n, |ws| ws.across_beside()).is_some_and(|k| PLANES[k] == plane) {
+            return self.step_along(slices as f64);
+        }
         self.on_side(n, |ws| {
             let of = ws.other_slices(n);
             if let (Some(v), Some(s)) = (&ws.volume, &mut ws.state) {
@@ -2310,5 +2347,85 @@ mod tests {
             rig.ws.activate_other().unwrap();
             rig.idle(2);
         }
+    }
+
+    #[test]
+    fn a_vessel_is_followed_in_both_scans() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        let ctx = rig.ctx.clone();
+        let centerline = |rig: &mut Rig| {
+            crate::scans::tests::act(&mut rig.ws, &ctx, "centerline", serde_json::json!({"segment": "lumen"})).unwrap();
+            for _ in 0..400 {
+                polymix_workspace::Workspace::tick(&mut rig.ws, &ctx, true);
+                if rig.ws.vessels.result.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(rig.ws.vessels.result.is_some());
+        };
+        centerline(&mut rig);
+        rig.idle(2);
+        rig.ws.vessels.align = true;
+        rig.ws.sync_path();
+        let long = rig.ws.vessels.path.as_ref().unwrap().path.length();
+        rig.ws.go_along(long * 0.4);
+        rig.idle(3);
+        let across = rig.ws.across().expect("followed");
+        // Both show the cross-section, at the same place of it.
+        let same = |rig: &mut Rig| {
+            let (a, b, apart) = (rig.state(0).clone(), rig.state(1).clone(), rig.apart());
+            assert!(a.mpr && b.mpr && !a.resliced && !b.resliced && apart < 1e-6, "{apart}");
+            let turned = a.frames.unwrap().map(|f| crate::scans::carried(f, &rig.ws.scans.pose.inverse()));
+            assert!(same_planes(&turned, &b.frames.unwrap(), 1e-9));
+        };
+        same(&mut rig);
+        // The wheel over either scan's cross-section goes along the vessel.
+        for n in [0, 1] {
+            let s = rig.ws.vessels.s;
+            let p = rig.ws.scans.pair.rects[n][across].center() + vec2(30.0, 25.0);
+            rig.wheel(p, -3.0);
+            rig.idle(4);
+            assert!((rig.ws.vessels.s - s).abs() > 0.5, "scan {}: {s} to {}", n + 1, rig.ws.vessels.s);
+            assert!(rig.ws.in_use() == 0 && rig.ws.across() == Some(across));
+            let at = rig.ws.vessels.path.as_ref().unwrap().path.at(rig.ws.vessels.s);
+            let st = rig.state(0);
+            assert!(st.frames.unwrap()[across][2].dot(at.tangent).abs() > 1.0 - 1e-9);
+            same(&mut rig);
+            // So do the arrow keys.
+            let s = rig.ws.vessels.s;
+            rig.key(Key::ArrowRight);
+            rig.idle(2);
+            assert!((rig.ws.vessels.s - s).abs() > 0.1, "scan {}", n + 1);
+            same(&mut rig);
+        }
+        // Without a centerline of its own the other scan is only looked at, and nothing moves; it
+        // goes on being followed once the first is in use again.
+        let stood = rig.stood();
+        rig.ws.activate_other().unwrap();
+        rig.idle(2);
+        assert!(rig.stood() == stood && rig.ws.across().is_none());
+        rig.ws.activate_other().unwrap();
+        rig.idle(2);
+        assert!(rig.ws.across() == Some(across));
+        same(&mut rig);
+        // With one, it is followed there from where it stands: nothing moves until it is gone on.
+        rig.ws.activate_other().unwrap();
+        centerline(&mut rig);
+        rig.ws.vessels.pick(0, mm_segment::PathStart::Root).unwrap();
+        rig.ws.activate_other().unwrap();
+        let s = rig.ws.vessels.s;
+        rig.ws.go_along(s);
+        rig.idle(3);
+        let stood = rig.stood();
+        rig.ws.activate_other().unwrap();
+        rig.idle(3);
+        assert!(rig.stood() == stood);
+        let k = rig.ws.across().expect("followed on in scan 2");
+        rig.ws.step_along(2.0);
+        rig.idle(3);
+        let at = rig.ws.vessels.path.as_ref().unwrap().path.at(rig.ws.vessels.s);
+        assert!(rig.state(1).frames.unwrap()[k][2].dot(at.tangent).abs() > 1.0 - 1e-9);
+        same(&mut rig);
     }
 }

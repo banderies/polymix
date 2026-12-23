@@ -634,6 +634,7 @@ impl SegmentationWorkspace {
             (Some(v), Some(s)) => Some(to_other.transform_point3(v.geometry.world(s.cursor))),
             _ => None,
         };
+        let (followed, no_path, align) = (self.vessels.following.is_some(), self.vessels.result.is_none(), self.vessels.align);
         // MPR stays on, its planes through the same anatomy.
         let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
         let in_3d = self.shown_in_3d(&to_other);
@@ -655,8 +656,12 @@ impl SegmentationWorkspace {
                 s.slab = slab;
             }
         }
+        // A vessel followed is followed on in this scan, along its own centerline. (Whether to is
+        // one setting for both.)
+        self.vessels.align = align;
+        let note = self.follow_into(followed, no_path, false).map_or(String::new(), |n| format!("; {n}"));
         let n = if self.scans.editing_second { 2 } else { 1 };
-        Ok(format!("Scan {n} ({}) is in the views", self.source.as_ref().map_or("", |s| s.label.as_str())))
+        Ok(format!("Scan {n} ({}) is in the views{note}", self.source.as_ref().map_or("", |s| s.label.as_str())))
     }
 
     /// Swap the scan in the views with `s`.
@@ -1675,7 +1680,7 @@ pub(crate) mod tests {
         LoadedVolume::from_values(name, dims, values, g)
     }
 
-    fn source(name: &str) -> Source {
+    pub(crate) fn source(name: &str) -> Source {
         Source { name: name.into(), first_file: None, files: 0, label: name.into(), volumes: 1, save_dir: None, image: None, missing: false }
     }
 

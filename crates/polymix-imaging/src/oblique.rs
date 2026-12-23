@@ -57,6 +57,30 @@ pub fn along_vessel(tangent: DVec3) -> ([Frame; 3], usize) {
     (out, k)
 }
 
+/// The three views' frames for going along a vessel that runs along `t`, with one of them
+/// containing its direction `d` across it (both unit, at right angles): which is across the
+/// vessel, how it is held and its sides are as in [`along_vessel`]; of the other two, the one
+/// more nearly in the plane of `t` and `d` is put in it, and the last along `t` across that.
+/// Also returns which view is across the vessel.
+///
+/// It chooses views and sides anew at each call, so it is only for where following a vessel
+/// starts: from there on the frames are carried along.
+pub fn vessel_frames(t: DVec3, d: DVec3) -> ([Frame; 3], usize) {
+    let std = PLANES.map(standard_frame);
+    let (mut out, k) = along_vessel(t);
+    let w = t.cross(d).normalize();
+    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+    let (inside, last) = if std[i][2].dot(w).abs() >= std[j][2].dot(w).abs() { (i, j) } else { (j, i) };
+    for (view, n) in [(inside, w), (last, d)] {
+        let n = if n.dot(std[view][2]) < 0.0 { -n } else { n };
+        let hand = std[view][0].dot(std[view][1].cross(std[view][2])).signum();
+        let down = std[view][1] - n * std[view][1].dot(n);
+        let down = if down.length() > 1e-6 { down.normalize() } else { t };
+        out[view] = [down.cross(n) * hand, down, n];
+    }
+    (out, k)
+}
+
 /// Rotate `f` by `angle` (radians) about the axis `axis` (unit).
 pub fn rotated(f: Frame, axis: DVec3, angle: f64) -> Frame {
     let q = glam::DQuat::from_axis_angle(axis, angle);
@@ -75,6 +99,9 @@ pub struct ObliqueGrid {
     /// Voxel coordinates → RAS, and back.
     pub to_world: DMat4,
     pub to_voxel: DMat4,
+    /// The pixels worth sampling, as columns from / to and rows from / to (`None`: all): the
+    /// others get nothing, as those outside the volume do.
+    pub(crate) part: Option<[usize; 4]>,
 }
 
 /// Largest image side (pixels).
@@ -99,13 +126,18 @@ impl ObliqueGrid {
         let c = to_world.transform_point3(cursor);
         let on_plane = centre - frame[2] * (centre - c).dot(frame[2]);
         let origin = on_plane - (frame[0] + frame[1]) * (n as f64 * 0.5 * px);
-        Self { frame, origin, px, size: [n, n], to_world, to_voxel }
+        Self { frame, origin, px, size: [n, n], to_world, to_voxel, part: None }
     }
 
     /// Whether `o` is the same plane with the same pixels, but for rounding (the cursor moving
     /// within the plane leaves it where it is).
     pub fn same_plane(&self, o: &ObliqueGrid) -> bool {
         self.size == o.size && self.px == o.px && self.origin.distance(o.origin) < self.px * 1e-3 && self.frame.iter().zip(&o.frame).all(|(a, b)| a.distance(*b) < 1e-9)
+    }
+
+    /// Whether pixel (`x`, `y`) is worth sampling.
+    fn wanted(&self, x: usize, y: usize) -> bool {
+        self.part.is_none_or(|[a, b, c, d]| x >= a && x < b && y >= c && y < d)
     }
 
     /// RAS position of pixel coordinates (continuous: the pixel's centre is at + 0.5).
@@ -128,6 +160,9 @@ impl ObliqueGrid {
         (0..w * h)
             .into_par_iter()
             .map(|p| {
+                if !self.wanted(p % w, p / w) {
+                    return f32::NAN;
+                }
                 let base = self.world((p % w) as f64 + 0.5, (p / w) as f64 + 0.5);
                 let at = |s: i64| {
                     let v = self.to_voxel.transform_point3(base + self.frame[2] * (s as f64 * self.px));
@@ -164,6 +199,9 @@ impl ObliqueGrid {
         (0..w * h)
             .into_par_iter()
             .map(|p| {
+                if !self.wanted(p % w, p / w) {
+                    return f32::NAN;
+                }
                 let base = self.world((p % w) as f64 + 0.5, (p / w) as f64 + 0.5);
                 combine((-steps..=steps).map(|s| placed_value(second, m.transform_point3(base + self.frame[2] * (s as f64 * self.px)), smooth)), mode)
             })
@@ -203,6 +241,9 @@ impl ObliqueGrid {
     /// The label under pixel (`x`, `y`): its centre's nearest voxel's, 0 outside the volume.
     /// The whole image and its parts are sampled by this alone, so they agree.
     fn label_at(&self, dims: [usize; 3], labels: &[u8], x: usize, y: usize) -> u8 {
+        if !self.wanted(x, y) {
+            return 0;
+        }
         let v = self.to_voxel.transform_point3(self.world(x as f64 + 0.5, y as f64 + 0.5));
         let i = [0, 1, 2].map(|a| v[a].round());
         if (0..3).any(|a| i[a] < 0.0 || i[a] >= dims[a] as f64) {
