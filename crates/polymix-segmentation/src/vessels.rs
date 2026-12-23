@@ -240,7 +240,7 @@ impl SegmentationWorkspace {
                 let (x0, wide, length) = (rect.min.x + 28.0, rect.width() - 34.0, p.path.length().max(1e-6));
                 let x_of = move |mm: f64| x0 + (mm / length) as f32 * wide;
                 let mm_at = move |x: f32| ((x - x0) / wide) as f64 * length;
-                let g = GraphInput { place: (!v.away).then_some(v.s), moving: v.marks.moving(), marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: references(&readings), lengths: lengths(&readings) };
+                let g = GraphInput { place: (!v.away).then_some(v.s), moving: v.marks.moving(), marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: references(&readings), lengths: lengths(&readings), ..Default::default() };
                 pressed = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g);
                 v.marks.graph(&pressed, p, label);
                 crate::look::hint(ui, if v.away { "The crosshair is not in the vessel along this path".into() } else { format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)) });

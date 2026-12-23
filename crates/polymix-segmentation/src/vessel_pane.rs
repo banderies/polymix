@@ -6,6 +6,7 @@
 //!
 //! The place shown is the one the graph, the slices and the keys share ([`crate::vessels::Vessels::s`]).
 
+use crate::picture::VESSEL;
 use crate::vessel_follow::Following;
 use crate::vessel_marks::{Item, Reading, MARK};
 use crate::vessel_path::{smallest, vessel_graph, GraphAnswer, GraphInput, GraphMark, PathKey, LINE};
@@ -66,6 +67,11 @@ pub(crate) struct Pane {
     bar: f32,
     /// The pointer is over its pictures or the graph (as last drawn).
     pub hovered: bool,
+    /// Where its pictures and the graph are, under its bar (nothing: none are shown): what a
+    /// picture of the pane is of.
+    pub view: Rect,
+    /// Its camera was clicked, and with Shift (to copy the picture): taken once all is drawn.
+    pub picture: Option<bool>,
     /// Where each part was drawn (for scripts).
     pub rects: Vec<(String, Rect)>,
 }
@@ -88,6 +94,8 @@ impl Default for Pane {
             before: None,
             bar: mpr::BAR,
             hovered: false,
+            view: Rect::NOTHING,
+            picture: None,
             rects: Vec::new(),
         }
     }
@@ -311,7 +319,7 @@ impl SegmentationWorkspace {
 
     /// The part of `full` the views have, and the pane's when it is shown.
     pub(crate) fn pane_split(&mut self, full: Rect) -> (Rect, Option<Rect>) {
-        self.pane.hovered = false;
+        (self.pane.hovered, self.pane.view) = (false, Rect::NOTHING);
         self.pane.rects.clear();
         if self.maximized == Some(FULL) && !self.pane.show {
             self.maximized = None;
@@ -416,7 +424,10 @@ impl SegmentationWorkspace {
         if ui.put(close, egui::Button::new("×")).on_hover_text("Close the vessel view (V)").clicked() {
             self.show_vessel(false);
         }
-        let inner = Rect::from_min_max(bar.min + vec2(4.0, 2.0), pos2(close.left() - 4.0, bar.bottom()));
+        let camera = Rect::from_min_size(close.min - vec2(25.0, 0.0), close.size());
+        let vessel = self.vessels.path.is_some();
+        self.pane.picture = ui.add_enabled_ui(vessel, |ui| Self::picture_camera(ui, VESSEL, camera)).inner;
+        let inner = Rect::from_min_max(bar.min + vec2(4.0, 2.0), pos2(camera.left() - 4.0, bar.bottom()));
         let used = ui
             .scope_builder(UiBuilder::new().max_rect(inner).id_salt("bar"), |ui| {
                 ui.spacing_mut().button_padding = vec2(5.0, 1.0);
@@ -644,6 +655,8 @@ impl SegmentationWorkspace {
             smooth: self.smooth,
             fusion,
             labels: labels.as_ref(),
+            info: self.info_shown(),
+            chrome: !self.pictured(),
         };
         Some(ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| view.ui(ui, grid, &img)).inner)
     }
@@ -651,6 +664,7 @@ impl SegmentationWorkspace {
     /// The pictures and the graph, the mouse in them, and what is drawn over them.
     fn pane_pictures(&mut self, ui: &mut egui::Ui, body: Rect) {
         let Some(grids) = self.pane_grids(ui.ctx()) else { return };
+        self.pane.view = body;
         let here = self.scans.editing_second as usize;
         let both = self.pane.both && self.scan_pair().is_some();
         let sides = if both { vec![0, 1] } else { vec![here] };
@@ -699,24 +713,30 @@ impl SegmentationWorkspace {
 
     /// All that is written and drawn over the pictures `drawn` (of these scans).
     fn paint_over(&mut self, ui: &mut egui::Ui, what: &Shown, drawn: &[(usize, polymix_imaging::StripResponse)], both: bool, fusion: Option<&Fusion>) {
-        if !self.info {
+        if !self.corners_shown() {
             return;
         }
+        let (info, pictured) = (self.info_shown(), self.pictured());
         let readings = self.read_marks(&None);
         for (row, (n, r)) in drawn.iter().enumerate() {
-            let (names, mut fade) = self.pane_names(*n, both, fusion);
+            let (mut names, mut fade) = self.pane_names(*n, both, fusion);
             // (One slider will do.)
             fade = fade.filter(|_| what.track.is_none());
             let state = if *n == self.scans.editing_second as usize { self.state.as_ref() } else { self.scans.other.as_ref().and_then(|o| o.state.as_ref()) };
             let window = state.map(|s| s.window).unwrap_or_default();
             let place = Some(self.vessels.s).filter(|_| !self.vessels.away);
             let says = place.filter(|_| row == 0 && what.track.is_none()).map(|s| self.place_text(s));
-            self.paint_strip(ui, &r.map, what, &readings, &Over { window, says });
+            if info {
+                self.paint_strip(ui, &r.map, what, &readings, &Over { window, says });
+            } else {
+                // (A picture of the images alone.)
+                names.clear();
+            }
             // (Right of the letter at the left edge; the names start lower in a slice view.)
             let corner = Rect::from_min_max(r.map.rect.min + vec2(14.0, -19.0), r.map.rect.max);
             let clip = ui.clip_rect();
             ui.set_clip_rect(r.map.rect.intersect(clip));
-            let changed = layers::view_corner(ui, &format!("vessel {} {n}", what.name), corner, layers::Corner { names: &names, fade: fade.as_mut(), foot: 0.0, pictured: false });
+            let changed = layers::view_corner(ui, &format!("vessel {} {n}", what.name), corner, layers::Corner { names: &names, fade: fade.as_mut(), foot: 0.0, pictured });
             ui.set_clip_rect(clip);
             if let Some(f) = fade.filter(|_| changed) {
                 self.set_fade(f);
@@ -834,10 +854,12 @@ impl SegmentationWorkspace {
         let other = self.other_lumen().and_then(Result::ok);
         let readings = self.read_marks(&None);
         let over = ui.rect_contains_pointer(rect);
+        // (As shown it is as on the screen, where Space leaves its lines.)
+        let (pictured, bare) = (self.pictured(), !self.pictures.snaps.info(true));
         self.pane.hovered |= over;
         let v = &mut self.vessels;
         let (Some(p), Some(r)) = (&v.path, &v.result) else { return };
-        let g = GraphInput { place: (!v.away).then_some(v.s), moving: v.marks.moving(), marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: crate::vessels::references(&readings), lengths: crate::vessels::lengths(&readings) };
+        let g = GraphInput { place: (!v.away).then_some(v.s), moving: v.marks.moving(), marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: crate::vessels::references(&readings), lengths: crate::vessels::lengths(&readings), pictured, bare };
         let answer = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessel_pane.graph"), p, &|mm| map.screen(mm, 0.0).x, &|x| map.at(pos2(x, 0.0)).0, &g);
         v.marks.graph(&answer, p, r.label);
         if let Some(mm) = answer.place {

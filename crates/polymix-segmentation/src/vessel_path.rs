@@ -255,6 +255,11 @@ pub(crate) struct GraphInput<'a> {
     pub moving: bool,
     /// The sections of the lumen compared with.
     pub other: Option<&'a [CrossSection]>,
+    /// Drawn for a picture: nothing is read under the pointer.
+    pub pictured: bool,
+    /// The diameters alone: neither the place shown nor anything measured is drawn (a press still
+    /// takes what is there).
+    pub bare: bool,
 }
 
 /// What the mouse did in the graph.
@@ -312,10 +317,11 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
         painter.add(egui::Shape::line(run.iter().map(|s| at(s.distance_mm, s.equivalent_diameter_mm)).collect(), Stroke::new(1.5, crate::vessel_marks::OTHER)));
     }
     let mark = crate::vessel_marks::MARK;
-    for [(a, from), (b, to)] in &g.references {
+    let drawn = !g.bare;
+    for [(a, from), (b, to)] in g.references.iter().filter(|_| drawn) {
         painter.extend(egui::Shape::dashed_line(&[at(*a, *from), at(*b, *to)], Stroke::new(1.0, mark), 4.0, 3.0));
     }
-    for [a, b] in &g.lengths {
+    for [a, b] in g.lengths.iter().filter(|_| drawn) {
         let (a, b) = (x_of(*a), x_of(*b));
         let y = y_range.max - 5.0;
         painter.hline(egui::Rangef::new(a.min(b), a.max(b)), y, Stroke::new(1.0, mark));
@@ -344,10 +350,10 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
         answer.place = Some(mm.clamp(0.0, p.path.length()));
     }
     answer.released = !held && ui.input(|i| i.pointer.primary_released());
-    if let Some(mm) = answer.place.or(g.place) {
+    if let Some(mm) = answer.place.or(g.place).filter(|_| drawn) {
         painter.vline(x_of(mm), y_range, Stroke::new(1.5, strong));
     }
-    for m in &g.marks {
+    for m in g.marks.iter().filter(|_| drawn) {
         let c = on_line(m.mm);
         painter.circle(c, if m.selected { 4.0 } else { 3.0 }, if m.selected { mark } else { Color32::TRANSPARENT }, Stroke::new(1.5, mark));
         let up = c.y - 18.0 > y_range.min;
@@ -357,7 +363,7 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
         painter.galley(of.min, label, mark);
     }
     // What was measured under the pointer.
-    if let Some(i) = response.hover_pos().and_then(|q| p.section_near(mm_at(q.x))) {
+    if let Some(i) = response.hover_pos().filter(|_| !g.pictured).and_then(|q| p.section_near(mm_at(q.x))) {
         let s = &p.sections[i];
         let x = x_of(s.distance_mm);
         painter.vline(x, y_range, Stroke::new(1.0, weak));

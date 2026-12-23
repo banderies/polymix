@@ -13,6 +13,8 @@ const DIALOG: &str = "segmentation.picture";
 /// The 3D view's number; slice view k of scan n (0 or 1) is `3 n + k`. (`k` alone while one scan
 /// is in the views.)
 const IN_3D: usize = 6;
+/// The vessel view's: the pane under the others, without its bar.
+pub(crate) const VESSEL: usize = 7;
 
 /// Takes patients' names out of a text (*Hide identifiers*).
 pub(crate) type Mask = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -73,20 +75,22 @@ impl SegmentationWorkspace {
         } else {
             [0, 2, 3].map(|at| self.rects[at]).into_iter().enumerate().collect()
         };
-        slices.into_iter().chain([(IN_3D, self.rects[1])]).filter(|(_, r)| r.is_positive()).collect()
+        slices.into_iter().chain([(IN_3D, self.rects[1]), (VESSEL, self.pane.view)]).filter(|(_, r)| r.is_positive()).collect()
     }
 
-    /// What a view is called ("scan 2 sagittal", "3D").
+    /// What a view is called ("scan 2 sagittal", "3D", "vessel").
     fn picture_name(&self, view: usize) -> String {
-        if view == IN_3D {
-            return "3D".into();
+        match view {
+            IN_3D => return "3D".into(),
+            VESSEL => return "vessel".into(),
+            _ => {}
         }
         let plane = PLANES[view % 3].label().to_lowercase();
         if self.side_by_side() { format!("scan {} {plane}", view / 3 + 1) } else { plane }
     }
 
-    /// The scan a picture is of, for its name and folder: the one in the view; of all views side
-    /// by side, scan 1.
+    /// The scan a picture is of, for its name and folder: the one in the view (of the vessel:
+    /// whose centerline it is); of all views side by side, scan 1.
     fn picture_source(&self, view: Option<usize>) -> Option<&Source> {
         let used = self.scans.editing_second as usize;
         let n = match view {
@@ -108,6 +112,7 @@ impl SegmentationWorkspace {
             None if self.side_by_side() => " side by side".into(),
             None => " views".into(),
             Some(IN_3D) => " 3D".into(),
+            Some(VESSEL) => " vessel".into(),
             Some(v) => format!(" {}", PLANES[v % 3].label().to_lowercase()),
         }
     }
@@ -168,15 +173,20 @@ impl SegmentationWorkspace {
     pub(crate) fn picture_button(&mut self, ui: &mut egui::Ui, k: usize, rect: Rect) -> Rect {
         let (rest, at) = rect.split_left_right_at_x(rect.right() - 26.0);
         let view = if self.side_by_side() { 3 * self.scans.editing_second as usize + k } else { k };
-        let place = egui::UiBuilder::new().scope_id(egui::Id::unique(("segmentation.picture", view))).max_rect(at.shrink2(egui::vec2(2.0, 1.0)));
-        let clicked = ui.scope_builder(place, |ui| {
-            ui.spacing_mut().interact_size.y = at.height() - 4.0;
-            snapshot::button(ui)
-        });
-        if let Some(copy) = clicked.inner {
+        if let Some(copy) = Self::picture_camera(ui, view, at.shrink2(egui::vec2(2.0, 1.0))) {
             self.take_picture(ui.ctx(), Some(view), if copy { How::Copy } else { How::Save });
         }
         rest
+    }
+
+    /// The camera of `view` in `at`: whether it was clicked, and with Shift (to copy).
+    pub(crate) fn picture_camera(ui: &mut egui::Ui, view: usize, at: Rect) -> Option<bool> {
+        let place = egui::UiBuilder::new().scope_id(egui::Id::unique(("segmentation.picture", view))).max_rect(at);
+        ui.scope_builder(place, |ui| {
+            ui.spacing_mut().interact_size.y = at.height() - 2.0;
+            snapshot::button(ui)
+        })
+        .inner
     }
 
     /// P: a picture of the view under the pointer, or of all of them; with Shift it is copied.
@@ -192,11 +202,19 @@ impl SegmentationWorkspace {
         if let Some(copy) = self.view3d.picture.take() {
             self.take_picture(ctx, Some(IN_3D), if copy { How::Copy } else { How::Save });
         }
+        if let Some(copy) = self.pane.picture.take() {
+            self.take_picture(ctx, Some(VESSEL), if copy { How::Copy } else { How::Save });
+        }
         if !self.pictures.snaps.busy() {
             return;
         }
         // (Side by side, thick slabs that follow are coarse until they have stood still.)
-        let still = |view| if view == IN_3D { self.view3d.still() } else { !self.side_by_side() || self.drawn_in_full(ctx, view / 3, view % 3) };
+        let still = |view| match view {
+            IN_3D => self.view3d.still(),
+            // (Always drawn in full.)
+            VESSEL => true,
+            _ => !self.side_by_side() || self.drawn_in_full(ctx, view / 3, view % 3),
+        };
         let shown: Vec<Shown> = self.picture_views().into_iter().map(|(view, rect)| Shown { view, rect, still: still(view) }).collect();
         let subject = self.picture_subject();
         self.pictures.snaps.drive(ctx, subject, &shown, pictures::agent_allowed(self.pictures.hiding));
@@ -248,8 +266,12 @@ impl SegmentationWorkspace {
         let view = match key {
             "all" => return Ok(None),
             "3d" => IN_3D,
+            "vessel" if shown.iter().all(|s| s.0 != VESSEL) => {
+                return Err("The vessel view is not on the screen, or shows no vessel (vessel_view show, centerline)".into());
+            }
+            "vessel" => VESSEL,
             _ => {
-                let k = PLANES.iter().position(|p| p.label().eq_ignore_ascii_case(key)).ok_or("view is axial, sagittal, coronal, 3d or all")?;
+                let k = PLANES.iter().position(|p| p.label().eq_ignore_ascii_case(key)).ok_or("view is axial, sagittal, coronal, 3d, vessel or all")?;
                 let n = match scan {
                     _ if !self.side_by_side() => 0,
                     None => self.scans.editing_second as usize,
@@ -265,7 +287,7 @@ impl SegmentationWorkspace {
         Ok(Some(view))
     }
 
-    /// `seg.picture:<axial|sagittal|coronal|3d|all>[,alone][,scan1|scan2],<path|folder|clipboard>`
+    /// `seg.picture:<axial|sagittal|coronal|3d|vessel|all>[,alone][,scan1|scan2],<path|folder|clipboard>`
     /// (folder: where Save puts it).
     pub(crate) fn picture_step(&mut self, arg: &str, ctx: &Context) {
         let words: Vec<&str> = arg.split(',').map(str::trim).collect();
@@ -329,6 +351,8 @@ mod tests {
         time: f64,
         dirs: [PathBuf; 2],
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// What was over each part of the vessel view in the last picture taken.
+        parts: Vec<(String, Vec<String>)>,
         asked: Vec<egui::ScreenshotCallback>,
         copied: Vec<egui::ColorImage>,
         /// Give each picture asked for in the next frame, as the window does.
@@ -362,7 +386,7 @@ mod tests {
             // Something of everything that is drawn over the images.
             ws.on_side(0, note_at_the_crosshair);
             ws.on_side(1, note_at_the_crosshair);
-            let mut rig = Self { ws, ctx, time: 0.0, dirs, shapes: Vec::new(), asked: Vec::new(), copied: Vec::new(), gives: true, modifiers: Modifiers::NONE, step: 0.1 };
+            let mut rig = Self { ws, ctx, time: 0.0, dirs, shapes: Vec::new(), parts: Vec::new(), asked: Vec::new(), copied: Vec::new(), gives: true, modifiers: Modifiers::NONE, step: 0.1 };
             rig.idle(4);
             rig
         }
@@ -382,6 +406,26 @@ mod tests {
             }
             rig.idle(2);
             rig
+        }
+
+        /// The vessels of scan 1 segmented, with a centerline and a narrowing measured on it, and
+        /// the vessel view open.
+        fn vessel(mut self) -> Self {
+            crate::scans::tests::segment_vessels(&mut self.ws);
+            let ctx = self.ctx.clone();
+            crate::scans::tests::act(&mut self.ws, &ctx, "centerline", serde_json::json!({"segment": "lumen"})).unwrap();
+            self.ws.vessels.pick(0, mm_segment::PathStart::Root).unwrap();
+            self.ws.sync_path();
+            let length = self.ws.vessels.path.as_ref().unwrap().path.length();
+            self.ws.add_mark(crate::vessel_marks::Kind::Narrowing, &[length * 0.5, length * 0.25, length * 0.75]).unwrap();
+            self.ws.go_along(length * 0.4);
+            self.ws.show_vessel(true);
+            self.idle(4);
+            self
+        }
+
+        fn part(&self, name: &str) -> Rect {
+            self.ws.pane.rects.iter().find(|r| r.0 == name).unwrap_or_else(|| panic!("no {name} in {:?}", self.ws.pane.rects)).1
         }
 
         fn frame(&mut self, mut events: Vec<Event>) {
@@ -486,6 +530,7 @@ mod tests {
                     // (The window's picture is of the next frame.)
                     self.idle(1);
                     over = self.ws.picture_views().into_iter().map(|(v, r)| (v, self.over(r))).collect();
+                    self.parts = self.ws.pane.rects.iter().skip(1).map(|(name, r)| (name.clone(), self.over(*r))).collect();
                 }
                 if !self.ws.pictures.snaps.busy() {
                     return over;
@@ -832,5 +877,183 @@ mod tests {
         r.ws.maximized = Some(0);
         r.idle(3);
         assert!(act(&mut r, serde_json::json!({"view": "coronal"})).unwrap_err().contains("not on the screen"));
+    }
+
+    /// What is written in the graph itself: its scale and the vessel's length.
+    fn scale(text: &str) -> bool {
+        text.parse::<f64>().is_ok() || text.ends_with(" mm along")
+    }
+
+    #[test]
+    fn the_vessel_view_is_pictured_as_the_slices_are() {
+        for (paired, both, full) in [(false, false, false), (false, true, false), (false, false, true), (true, false, false), (true, true, false), (true, true, true)] {
+            let what = format!("paired {paired}, both {both}, full {full}");
+            let mut r = if paired { Rig::paired(PairLayout::Columns) } else { Rig::new(Look::Current) }.vessel();
+            r.ws.pane.both = both;
+            if full {
+                r.ws.fill_vessel(true);
+            }
+            r.idle(4);
+            let (view, pane) = (r.rect(VESSEL), r.part("pane"));
+            assert!(pane.contains_rect(view) && view.top() >= pane.top() + crate::mpr::BAR && view.bottom() == pane.bottom(), "{what}: without its bar");
+            assert_eq!(r.ws.picture_views().len() == 1, full, "{what}");
+            // Something is read under the pointer in the graph, and there is a slider.
+            let read = |t: &String| t.contains(" mm: ");
+            let slider = |t: &String| t.ends_with(" %");
+            r.frame(vec![Event::PointerMoved(r.part("graph").center())]);
+            r.idle(2);
+            assert!(r.over(r.part("graph")).iter().any(read), "{what}: {:?}", r.over(r.part("graph")));
+            assert_eq!(r.over(r.part("lumen1")).iter().any(slider), !both, "{what}");
+            r.key(Key::P);
+            r.take();
+            assert_eq!((r.files(0), r.files(1).len()), (vec!["___ T1 vessel.png".to_string()], 0), "{what}: {}", r.said());
+            assert_eq!(crate::picture::tests::read(&r.dirs[0].join(pictures::FOLDER).join("___ T1 vessel.png")), size(view), "{what}");
+            let all: Vec<&String> = r.parts.iter().flat_map(|p| &p.1).collect();
+            assert!(all.iter().all(|t| !t.contains("Smith") && !read(t) && !slider(t)), "{what}: {all:?}");
+            assert_eq!(r.parts.len(), if both { 5 } else { 3 }, "{what}");
+            for (name, over) in &r.parts {
+                let has = |t: &str| over.iter().any(|o| o.contains(t));
+                assert!(has("N"), "{what}, {name}: the narrowing: {over:?}");
+                if name == "graph" {
+                    continue;
+                }
+                let scan = if name.ends_with('2') { "2 · \u{2022}\u{2022}\u{2022} CBCT" } else { "1 · \u{2022}\u{2022}\u{2022} T1" };
+                assert!(has(scan) && has("W ") && over.iter().any(|t| t.starts_with("LineSegment")), "{what}, {name}: {over:?}");
+                assert_eq!(has("⌀"), name == "lumen1", "{what}, {name}: {over:?}");
+            }
+            // The images alone, with a wipe's divider that is not to show either: the diameters stay.
+            r.ws.scans.look.compare = polymix_imaging::Compare::Wipe;
+            r.idle(2);
+            let before: Vec<usize> = r.ws.pane.rects.iter().map(|p| r.over(p.1).len()).collect();
+            r.ws.pictures.snaps.choice.alone = true;
+            r.modifiers = Modifiers::SHIFT;
+            r.key(Key::P);
+            r.take();
+            assert_eq!((r.copied.len(), r.copied[0].size), (1, size(view)), "{what}: {}", r.said());
+            assert!(r.said().starts_with("Copied the vessel view · "), "{}", r.said());
+            for (name, over) in &r.parts {
+                if name == "graph" {
+                    assert!(over.iter().any(|t| t.starts_with("Path")) && over.iter().any(|t| scale(t)), "{what}: the graph: {over:?}");
+                    assert!(over.iter().all(|t| scale(t) || !t.starts_with("LineSegment") && t.len() > 3), "{what}: no line, no letter: {over:?}");
+                } else {
+                    assert!(over.is_empty(), "{what}, {name}: {over:?}");
+                }
+            }
+            r.modifiers = Modifiers::NONE;
+            r.idle(3);
+            assert_eq!(r.ws.pane.rects.iter().map(|p| r.over(p.1).len()).collect::<Vec<_>>(), before, "{what}: as before");
+        }
+    }
+
+    #[test]
+    fn all_views_take_the_vessel_along_while_it_is_open() {
+        for paired in [false, true] {
+            let mut r = if paired { Rig::paired(PairLayout::Columns) } else { Rig::new(Look::Current) }.vessel();
+            r.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+            r.modifiers = Modifiers::SHIFT;
+            r.key(Key::P);
+            assert_eq!(r.take().last().unwrap().0, VESSEL);
+            let all = r.ws.picture_views().iter().fold(Rect::NOTHING, |a, v| a.union(v.1));
+            assert!(all.bottom() == r.rect(VESSEL).bottom());
+            assert_eq!(r.copied[0].size, size(all), "paired {paired}");
+            // Nothing of its bar: black between the views.
+            let at = pos2(r.part("pane").center().x, r.rect(VESSEL).top() - 10.0) - all.min.to_vec2();
+            assert_eq!(r.copied[0].pixels[at.y as usize * r.copied[0].size[0] + at.x as usize], Color32::BLACK);
+            // Without a vessel in it there is nothing to picture, nor when it is closed.
+            r.ws.vessels.result = None;
+            r.idle(3);
+            assert!(r.ws.pane.show && r.ws.picture_views().iter().all(|v| v.0 != VESSEL));
+            r.ws.show_vessel(false);
+            r.idle(2);
+            assert!(r.ws.picture_views().iter().all(|v| v.0 != VESSEL));
+        }
+    }
+
+    #[test]
+    fn the_vessel_view_is_in_the_menu_and_has_a_camera() {
+        for look in Look::ALL {
+            let mut r = Rig::new(look).vessel();
+            let view = r.rect(VESSEL);
+            let arrow = r.texts().iter().find(|t| t.0 == "      ▾").expect("the Picture menu").1.center();
+            r.click(arrow);
+            r.idle(3);
+            // (The toolbar's button of that name is before it.)
+            r.click(r.find("Vessel"));
+            r.idle(2);
+            assert_eq!(r.ws.pictures.snaps.choice.view, Some(VESSEL), "{look:?}");
+            r.click(r.find("Copy"));
+            r.take();
+            assert_eq!((r.copied.len(), r.copied[0].size), (1, size(view)), "{look:?}: {}", r.said());
+            r.idle(3);
+            // The camera, left of the bar's ×; a double click is one picture.
+            let close = r.texts().into_iter().filter(|t| t.0 == "×" && r.part("pane").contains_rect(t.1)).map(|t| t.1.center()).next().expect("its ×");
+            r.step = 0.02;
+            r.click(close - vec2(25.0, 0.0));
+            r.click(close - vec2(25.0, 0.0));
+            r.step = 0.1;
+            r.take();
+            assert_eq!(r.files(0), ["___ T1 vessel.png"], "{look:?}: {}", r.said());
+            assert!(r.ws.pane.show && r.rect(VESSEL) == view);
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_vessel_views_slider_does_nothing_while_it_is_pictured() {
+        for paired in [false, true] {
+            let mut r = if paired { Rig::paired(PairLayout::Columns) } else { Rig::new(Look::Current) }.vessel();
+            r.ws.scans.look.compare = polymix_imaging::Compare::Blend;
+            r.idle(3);
+            let lumen = r.part("lumen1");
+            let slider = r.texts().into_iter().find(|t| t.0.ends_with(" %") && lumen.contains_rect(t.1)).expect("the slider's value").1.left_center() - vec2(40.0, 0.0);
+            let state = |r: &Rig| (r.ws.vessels.s, r.ws.scans.look.fade, r.ws.state.as_ref().unwrap().cursor);
+            let before = state(&r);
+            for alone in [false, true] {
+                r.ws.pictures.snaps.choice.alone = alone;
+                r.gives = false;
+                r.frame(vec![Event::PointerMoved(lumen.center())]);
+                r.key(Key::P);
+                r.idle(2);
+                r.click(slider);
+                r.idle(1);
+                assert!(r.ws.pictured() && state(&r) == before, "paired {paired}, alone {alone}: {:?}, before {before:?}", state(&r));
+                r.gives = true;
+                r.take();
+                r.idle(3);
+            }
+            r.click(slider);
+            assert!(state(&r).1 != before.1 && state(&r).0 == before.0, "then it slides again");
+        }
+    }
+
+    #[test]
+    fn agents_picture_the_vessel_view_while_it_is_open() {
+        let mut r = Rig::paired(PairLayout::Columns).vessel();
+        let act = |r: &mut Rig| {
+            let args = serde_json::json!({"view": "vessel", "overlays": false});
+            crate::agent::actions().into_iter().find(|a| a.name == "picture").unwrap().check(&args).unwrap();
+            match crate::agent::act(&mut r.ws, "picture", &args, &r.ctx.clone()) {
+                polymix_workspace::agent::AgentReply::Now(a) => a,
+                _ => panic!("answered at once"),
+            }
+        };
+        act(&mut r).unwrap();
+        r.take();
+        assert_eq!(r.ws.picture_state()["file"], "___ T1 vessel.png");
+        // Of scan 2's centerline: that scan's.
+        r.ws.switch_scan().unwrap();
+        r.idle(2);
+        assert!(act(&mut r).unwrap_err().contains("vessel view"), "it has none");
+        let mut r = r.vessel();
+        act(&mut r).unwrap();
+        r.take();
+        assert_eq!(r.files(1), ["___ CBCT vessel.png"], "{}", r.said());
+        // The same for a script.
+        let (to, ctx) = (r.dirs[0].parent().unwrap().join("mine.png"), r.ctx.clone());
+        r.ws.picture_step(&format!("vessel,{}", to.display()), &ctx);
+        r.take();
+        assert_eq!(read(&to), size(r.rect(VESSEL)));
+        r.ws.show_vessel(false);
+        r.idle(2);
+        assert!(act(&mut r).unwrap_err().contains("vessel view"));
     }
 }

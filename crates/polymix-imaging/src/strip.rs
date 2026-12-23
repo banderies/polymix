@@ -335,6 +335,10 @@ pub struct StripImage<'a> {
     pub smooth: bool,
     pub fusion: Option<&'a Fusion>,
     pub labels: Option<&'a LabelOverlay<'a>>,
+    /// The divider of a wipe is drawn, as in the slice views ([`crate::SliceOptions::info`]).
+    pub info: bool,
+    /// The histogram shows while the window is dragged ([`crate::SliceOptions::chrome`]).
+    pub chrome: bool,
 }
 
 /// A matrix as something to compare.
@@ -426,7 +430,9 @@ impl StripView {
         self.update(ui.ctx(), grid, img);
         self.paint(ui, &map, img);
         let key = (volume_id(img.vol), img.vol.range.0.to_bits(), img.vol.range.1.to_bits());
-        histogram::show(ui, response.id, rect, rect.bottom() - 24.0, key, &img.vol.values, img.window, img.vol.invert, self.nav.windowing());
+        if img.chrome {
+            histogram::show(ui, response.id, rect, rect.bottom() - 24.0, key, &img.vol.values, img.window, img.vol.invert, self.nav.windowing());
+        }
         StripResponse {
             map,
             scrub: at.map(along),
@@ -546,7 +552,7 @@ impl StripView {
         if let Some(t) = &self.texture {
             painter.image(t.id(), map.image, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
-        if let Some(f) = img.fusion.filter(|f| f.compare == Compare::Wipe) {
+        if let Some(f) = img.fusion.filter(|f| img.info && f.compare == Compare::Wipe) {
             let x = map.image.min.x + map.image.width() * (divider(f, map.size[0]) as f32 / map.size[0] as f32);
             painter.vline(x, map.image.y_range(), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
@@ -623,7 +629,7 @@ mod tests {
     const RAS: [DVec3; 3] = [DVec3::X, DVec3::Y, DVec3::Z];
 
     fn image(vol: &LoadedVolume) -> StripImage<'_> {
-        StripImage { vol, to_voxel: vol.geometry.matrix().inverse(), window: (5.0, 10.0), colour_map: ColourMap::Grey, slab: Slab::default(), smooth: true, fusion: None, labels: None }
+        StripImage { vol, to_voxel: vol.geometry.matrix().inverse(), window: (5.0, 10.0), colour_map: ColourMap::Grey, slab: Slab::default(), smooth: true, fusion: None, labels: None, info: true, chrome: true }
     }
 
     /// Read `img` on `grid`: its values.
