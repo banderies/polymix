@@ -149,7 +149,7 @@ impl VolumeView3d {
             if vol.invert { 1.0 - g } else { g }
         };
         let mut brightest: Option<(f64, f64)> = None;
-        let mut volume = Runs::default();
+        let mut volume = Through::default();
         for k in 0..n {
             let t = ray.t0 + (k as f64 + 0.5) * dt;
             if let Some(id) = segment(ray.at(t)) {
@@ -160,7 +160,7 @@ impl VolumeView3d {
             }
             let v = value(t);
             if v.is_nan() {
-                volume.end();
+                volume.add(t, 0.0, 0.0);
                 continue;
             }
             match self.mode {
@@ -199,50 +199,49 @@ impl VolumeView3d {
     }
 }
 
-/// The structures a Volume ray goes through: stretches of samples that are drawn, with what is
-/// not drawn between them.
+/// What a Volume ray goes through: of each sample its place, its grey level (0: not drawn) and
+/// how much of the pixel it gives.
 #[derive(Default)]
-struct Runs {
+struct Through {
     /// How much of the pixel is covered so far.
     seen: f64,
-    /// Of each: its samples (place and grey level), and how much of the pixel it gives.
-    runs: Vec<(Vec<(f64, f64)>, f64)>,
-    open: bool,
+    samples: Vec<(f64, f64, f64)>,
 }
 
-impl Runs {
+impl Through {
     fn add(&mut self, t: f64, grey: f64, opacity: f64) {
-        if opacity <= FAINTEST {
-            self.open = false;
-            return;
-        }
-        if !std::mem::replace(&mut self.open, true) {
-            self.runs.push((Vec::new(), 0.0));
-        }
+        let (grey, opacity) = if opacity <= FAINTEST { (0.0, 0.0) } else { (grey, opacity) };
         let gives = (1.0 - self.seen) * opacity;
         self.seen += gives;
-        if let Some((samples, sum)) = self.runs.last_mut() {
-            samples.push((t, grey));
-            *sum += gives;
-        }
+        self.samples.push((t, grey, gives));
     }
 
-    fn end(&mut self) {
-        self.open = false;
-    }
-
-    /// Where the structure starts that a click means: the first that gives a fair share of the
-    /// pixel and is not a mere haze before a much brighter one, or else the one that gives most.
-    /// Within it, the first place half as bright as it gets.
+    /// Where the structure starts that a click means. Structures are what stands out from the
+    /// haze along the ray (an image's noise too: there is a lot of it before a vessel, bright in
+    /// places): brighter than halfway between it and the brightest. Of them it is the first that
+    /// gives a fair share of the pixel, or else the one that gives most; when they give next to
+    /// nothing, what is less bright is looked at.
     fn best(&self) -> Option<f64> {
-        let peak = |r: &(Vec<(f64, f64)>, f64)| r.0.iter().map(|s| s.1).fold(0.0, f64::max);
-        let most = self.runs.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
-        let run = self.runs.iter().find(|r| r.1 >= SHARE && peak(r) >= 0.5 * peak(most)).unwrap_or(most);
-        if run.1 < SEEN {
+        if self.seen < SEEN {
             return None;
         }
-        let half = 0.5 * peak(run);
-        run.0.iter().find(|s| s.1 >= half).map(|s| s.0)
+        let mut below = f64::INFINITY;
+        loop {
+            let peak = self.samples.iter().map(|s| s.1).filter(|g| *g < below).fold(0.0, f64::max);
+            if peak <= 0.0 {
+                // No structure: the place that gives most.
+                return self.samples.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|s| s.0);
+            }
+            let haze: Vec<f64> = self.samples.iter().map(|s| s.1).filter(|g| *g > 0.0 && *g < 0.5 * peak).collect();
+            let level = 0.5 * (peak + haze.iter().sum::<f64>() / haze.len().max(1) as f64);
+            let gives = |s: &&[(f64, f64, f64)]| s.iter().map(|s| s.2).sum::<f64>();
+            let structures: Vec<_> = self.samples.split(|s| s.1 < level).filter(|s| !s.is_empty()).collect();
+            let most = structures.iter().max_by(|a, b| gives(a).total_cmp(&gives(b)))?;
+            if gives(most) >= SEEN {
+                return structures.iter().find(|s| gives(s) >= SHARE).unwrap_or(most).first().map(|s| s.0);
+            }
+            below = level;
+        }
     }
 }
 
@@ -311,6 +310,32 @@ mod tests {
         assert!(pick(&s, None, RECT.center()).is_some());
         s.2.opacity = 0.2;
         assert_eq!(pick(&s, None, RECT.center()), None);
+    }
+
+    /// As in a real image at its automatic window: noise that is drawn all the way to the vessel,
+    /// in places as bright as half of it, and gives the pixel more than the vessel does.
+    #[test]
+    fn volume_goes_to_the_vessel_through_the_noise_before_it() {
+        for seed in 0..12 {
+            let noise = |p: DVec3| {
+                let h = (p.x * 12.9898 + p.y * 78.233 + p.z * 37.719 + seed as f64).sin() * 43758.5453;
+                75.0 * h.rem_euclid(1.0)
+            };
+            let s = scene([32, 100, 32], |p| if (p.y - 40.0).hypot(p.x - 15.0) < 5.0 { 300.0 } else { noise(p) });
+            let hit = pick(&s, None, RECT.center()).expect("the vessel");
+            assert!((hit.voxel.y - 45.0).abs() < 1.5, "{seed}: {hit:?}");
+            // Beside it there is only noise: somewhere in that.
+            let beside = s.2.project(&s.0, RECT, DVec3::new(27.0, 40.0, 16.0)).unwrap();
+            assert_eq!(pick(&s, None, beside).expect("noise").hit, Hit::Opacity);
+        }
+    }
+
+    /// Something very bright behind, of which next to nothing is seen, is not what is clicked.
+    #[test]
+    fn volume_stays_at_what_hides_something_brighter() {
+        let s = scene([32, 160, 32], |p| if slab(p.y, 20.0, 150.0) { 45.0 } else if slab(p.y, 4.0, 6.0) { 100.0 } else { 0.0 });
+        let hit = pick(&s, None, RECT.center()).unwrap();
+        assert!((hit.voxel.y - 150.5).abs() < 1.5, "{hit:?}");
     }
 
     #[test]
