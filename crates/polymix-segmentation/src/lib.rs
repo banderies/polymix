@@ -2372,7 +2372,8 @@ impl SegmentationWorkspace {
                 self.points = p;
             }
         }
-        if live {
+        // (Side by side there is one window: the scan in use's graph, or else the other's.)
+        if live || !self.scans.other.as_ref().is_some_and(|o| o.measure.profile.open) {
             self.profile_window(ui, vol, maps);
         }
     }

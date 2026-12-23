@@ -388,6 +388,10 @@ impl SegmentationWorkspace {
         if let Some(o) = self.scans.other.as_mut().filter(|o| o.measure.tool != tool) {
             o.measure.choose(tool);
         }
+        // One graph of values for both: the one opened last, which is always the scan in use's.
+        if let Some(o) = self.scans.other.as_mut().filter(|_| self.measure.profile.open) {
+            o.measure.profile.open = false;
+        }
         // What the keys, the panels and scripts changed goes to the other scan before either is
         // drawn, and what the mouse does in one before the other is.
         let held = ui.input(|i| i.pointer.any_down());
@@ -420,6 +424,27 @@ impl SegmentationWorkspace {
             self.scans.pair.enlarge(k);
             ui.ctx().request_repaint();
         }
+        self.menu_beside(ui.ctx());
+    }
+
+    /// A measurement of the scan not in use was right-clicked: that scan is in use from now on, so
+    /// that the keys act on the measurement whose menu is open, and nothing else is selected.
+    fn menu_beside(&mut self, ctx: &egui::Context) {
+        if !self.scans.other.as_ref().is_some_and(|o| o.measure.menu_open()) {
+            return;
+        }
+        match self.activate_other() {
+            Ok(said) if said.contains(';') => self.say(said, false),
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(o) = self.scans.other.as_mut() {
+                    o.measure.cancel_pending();
+                    o.measure.deselect();
+                }
+                self.say(e, false);
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// The scan whose view was pressed, while a button is down, or is under the pointer: it is
@@ -2507,5 +2532,86 @@ pub(crate) mod tests {
         let at = rig.ws.vessels.path.as_ref().unwrap().path.at(rig.ws.vessels.s);
         assert!(rig.state(1).frames.unwrap()[k][2].dot(at.tangent).abs() > 1.0 - 1e-9);
         same(&mut rig);
+    }
+
+    /// Scan `n` (lent) with a distance level on the screen in its axial view, `up` points above the
+    /// middle; where its line is.
+    fn ruler(rig: &mut Rig, n: usize, up: f32) -> Pos2 {
+        let rect = rig.view(n, 0);
+        let ends = [vec2(-60.0, -up), vec2(60.0, -up)].map(|d| rect.center() + d);
+        rig.ws.measure.choose(Some(polymix_imaging::MeasureTool::Ruler));
+        rig.idle(1);
+        for p in ends {
+            rig.point(p);
+            rig.button(p, PointerButton::Primary, true);
+            rig.button(p, PointerButton::Primary, false);
+        }
+        rig.ws.measure.choose(None);
+        rig.idle(2);
+        ends[0].lerp(ends[1], 0.25)
+    }
+
+    fn right_click(rig: &mut Rig, p: Pos2) {
+        rig.point(p);
+        rig.button(p, PointerButton::Secondary, true);
+        rig.button(p, PointerButton::Secondary, false);
+        rig.idle(2);
+    }
+
+    #[test]
+    fn a_measurement_right_clicked_in_the_other_scan_is_the_one_the_keys_act_on() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        ruler(&mut rig, 1, 45.0);
+        assert_eq!((rig.ws.in_use(), rig.ws.measure.items.len()), (1, 1));
+        let first = ruler(&mut rig, 0, 70.0);
+        assert_eq!((rig.ws.in_use(), rig.ws.measure.items.len()), (0, 1));
+        let second = rig.view(1, 0).center() + vec2(-30.0, -45.0);
+        // One selected in scan 1, then scan 2's right-clicked: Backspace is for that one.
+        rig.click(first);
+        assert_eq!(rig.ws.measure.selected(), Some(0));
+        // (A right drag pans, and changes nothing else.)
+        rig.drag(second, vec2(9.0, 9.0), PointerButton::Secondary, Modifiers::NONE);
+        rig.drag(second + vec2(9.0, 9.0), vec2(-9.0, -9.0), PointerButton::Secondary, Modifiers::NONE);
+        assert_eq!((rig.ws.in_use(), rig.ws.measure.selected()), (0, Some(0)));
+        right_click(&mut rig, second);
+        assert_eq!((rig.ws.in_use(), rig.ws.measure.selected()), (1, Some(0)), "in use, and selected");
+        assert!(rig.ws.scans.other.as_ref().unwrap().measure.selected().is_none());
+        rig.text("Delete");
+        rig.key(Key::Backspace);
+        rig.idle(1);
+        assert!(rig.ws.measure.items.is_empty() && rig.ws.scans.other.as_ref().unwrap().measure.items.len() == 1);
+        // Esc closes the menu, and leaves the points placed for the effect in the other scan.
+        rig.ws.effect = Some(crate::Effect::GuidedVessel);
+        rig.idle(1);
+        rig.ws.markers = vec![DVec3::splat(12.0), DVec3::splat(20.0)];
+        right_click(&mut rig, first);
+        assert!(rig.ws.in_use() == 0 && rig.ws.measure.menu_open());
+        rig.key(Key::Escape);
+        assert!(!rig.ws.measure.menu_open() && rig.ws.scans.other.as_ref().unwrap().markers.len() == 2);
+        assert_eq!(rig.ws.effect, Some(crate::Effect::GuidedVessel));
+    }
+
+    const GRAPH: &str = "Values along the line";
+
+    #[test]
+    fn the_graph_of_a_distance_is_shown_whichever_scan_it_is_in() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        let second = ruler(&mut rig, 1, 45.0);
+        let first = ruler(&mut rig, 0, 70.0);
+        let graph = |rig: &Rig| rig.texts.iter().filter(|t| t.0 == GRAPH).count();
+        right_click(&mut rig, second);
+        let at = rig.text(GRAPH);
+        rig.click(at);
+        rig.idle(2);
+        assert_eq!((graph(&rig), rig.ws.in_use()), (1, 1));
+        // The other scan pressed: it stays.
+        let p = rig.view(0, 2).center() + vec2(8.0, 8.0);
+        rig.click(p);
+        assert_eq!((graph(&rig), rig.ws.in_use()), (1, 0));
+        // One opened there takes its place.
+        right_click(&mut rig, first);
+        rig.ws.measure.show_profile(0);
+        rig.idle(2);
+        assert!(graph(&rig) >= 1 && rig.ws.measure.profile.open && !rig.ws.scans.other.as_ref().unwrap().measure.profile.open);
     }
 }

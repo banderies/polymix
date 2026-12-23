@@ -1021,6 +1021,11 @@ impl Measurements {
         self.selected
     }
 
+    /// The menu of one of them is open.
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// Backspace or Delete: drop the measurement being made, or delete the one selected (only
     /// while a view shows it).
     pub fn delete_key(&mut self, ctx: &egui::Context) {
