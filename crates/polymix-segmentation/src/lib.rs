@@ -1824,7 +1824,12 @@ impl SegmentationWorkspace {
                 if src.volumes > 1 {
                     info += &format!(" · first of {} volumes", src.volumes);
                 }
-                ui.weak(info);
+                // (With two scans the row is full: the rest is in the tip.)
+                if self.scans.other.is_some() {
+                    ui.weak(format!("{:.2} × {:.2} × {:.2} mm", g.spacing[0], g.spacing[1], g.spacing[2])).on_hover_text(info);
+                } else {
+                    ui.weak(info);
+                }
                 let oblique = g.obliquity_deg();
                 if oblique > 1.0 {
                     ui.colored_label(WARN, format!("⚠ oblique {oblique:.0}°")).on_hover_text("The views follow the voxel grid: each shows the patient plane nearest to it");

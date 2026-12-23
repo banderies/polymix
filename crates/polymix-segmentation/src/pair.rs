@@ -1883,10 +1883,13 @@ mod tests {
             rig.frame(vec![L_UP]);
             rig.idle(2);
             assert!(rig.texts.iter().any(|t| t.0.contains("mm apart")) && rig.ws.scans.pair.rects == was, "{look:?}");
-            // All of the toolbar is there at this width.
-            if look == Look::Current {
+            // All of the toolbar is there at this width, one over the other too.
+            for on in [true, false] {
+                rig.ws.set_side_by_side(on).unwrap();
+                rig.ws.set_mpr(true);
+                rig.idle(3);
                 let at = rig.text("Smooth");
-                assert!(at.x < rig.size.x - 20.0, "{at}");
+                assert!(at.x < rig.size.x - 24.0, "{look:?} {on}: {at}");
             }
         }
     }

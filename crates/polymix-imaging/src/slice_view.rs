@@ -1221,6 +1221,15 @@ impl SliceView {
         if state.mpr {
             mpr::paint(ui, &map, &scouts, state, busy, hot, self.grab.as_ref(), ui.ctx().pointer_latest_pos());
         }
+        // (Over the crosshair's and MPR's lines, which may cross there.)
+        if let Some(name) = opts.beside.filter(|_| missed && opts.info) {
+            let mm = if map.gap < 10.0 { format!("{:.1}", map.gap) } else { format!("{:.0}", map.gap) };
+            let painter = ui.painter_at(rect);
+            let text = painter.layout_no_wrap(format!("{name} ends {mm} mm from here"), FontId::proportional(14.0), Color32::from_gray(170));
+            let at = Rect::from_center_size(rect.center(), text.size());
+            painter.rect_filled(at.expand2(Vec2::new(8.0, 4.0)), 3.0, Color32::BLACK);
+            painter.galley(at.min, text, Color32::from_gray(170));
+        }
         // Above the slice position in the bottom left corner.
         let key = (volume_id(vol), vol.range.0.to_bits(), vol.range.1.to_bits());
         // (And above the opacity slider, while two images are blended.)
@@ -1436,12 +1445,8 @@ impl SliceView {
         let (rect, img) = (map.rect, map.image);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
-        if let Some(name) = opts.beside.filter(|_| map.gap > 0.0) {
-            if opts.info {
-                let mm = if map.gap < 10.0 { format!("{:.1}", map.gap) } else { format!("{:.0}", map.gap) };
-                painter.text(rect.center(), Align2::CENTER_CENTER, format!("{name} ends {mm} mm from here"), FontId::proportional(14.0), Color32::from_gray(150));
-            }
-        } else if let Some(t) = &self.texture {
+        let missed = opts.beside.is_some() && map.gap > 0.0;
+        if let Some(t) = self.texture.as_ref().filter(|_| !missed) {
             painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         // The wipe's divider.
@@ -1524,6 +1529,11 @@ impl SliceView {
                 let w = vol.geometry.world(state.cursor);
                 let slab = if state.slab.mode == SlabMode::Off { String::new() } else { format!("   {} {:.0} mm", state.slab.mode.label(), state.slab.mm.max(g.px)) };
                 format!("R {:.1}  A {:.1}  S {:.1} mm{slab}", w.x, w.y, w.z)
+            }
+            // (No slice is shown: where the plane is.)
+            None if missed => {
+                let (world_axis, letter) = slice_world_axis(self.plane);
+                format!("{letter} {:.1} mm", vol.geometry.world(state.cursor)[world_axis])
             }
             None => {
                 let n = vol.dims[axes.slice];
@@ -2325,6 +2335,7 @@ mod tests {
         // (Slices of 2 mm: 6.5 past the last one's far side.)
         let (gap, (texts, pictures)) = frame(&mut at(46.0), beside);
         assert!((gap - 13.0).abs() < 1e-9 && pictures == 0 && texts.iter().any(|t| t == "Scan 2 ends 13 mm from here"), "{gap} {texts:?} {pictures}");
+        assert!(!texts.iter().any(|t| t.contains("/ 40")), "no slice is claimed: {texts:?}");
         let hidden = frame(&mut at(46.0), SliceOptions { info: false, ..beside });
         assert!(hidden.1 == (vec![], 0), "{:?}", hidden.1);
         let (gap, (texts, pictures)) = frame(&mut at(39.4), beside);
