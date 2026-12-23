@@ -158,6 +158,14 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
             "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
         })),
+        "vessel_view": ws.vessels.path.as_ref().map(|p| json!({
+            "to_the_tip_of_branch": p.key.2 + 1,
+            "from": crate::vessel_path::start_key(p.key.1),
+            "at_mm": round(ws.vessels.s, 2),
+            "length_mm": round(p.path.length(), 2),
+            "following": ws.vessels.following.is_some(),
+            "cross_section_view": ws.across().map(|k| format!("{:?}", PLANES[k]).to_lowercase()),
+        })),
         "comparison": ws.compare.result.as_ref().map(|r| json!({
             "reference": r.reference,
             "test": r.test_kind,
@@ -525,14 +533,20 @@ pub fn actions() -> Vec<Action> {
         .required(&["points"]),
         Action::new(
             "go_to_section",
-            "Move the crosshair to a cross-section of the last centerline (branch number, distance along it in mm; default the narrowest), turning the planes with the vessel there unless align is false: the view most nearly across it (axial for a vessel running up, sagittal for one running left to right) shows its cross-section, the other two run along it",
+            "Move the crosshair to a cross-section of the last centerline (branch number, distance along it in mm; default the narrowest), turning the planes with the vessel there unless align is false, from where they follow it (step_along): the view most nearly across it (axial for a vessel running up, sagittal for one running left to right) shows its cross-section, the other two run along it",
             json!({"branch": arg::integer("Branch (1 = the first)"), "distance_mm": arg::number("Distance along the path to the branch's tip, mm: from where the branch leaves its parent, unless vessel_view chose another start"), "align": arg::boolean("Turn the planes with the vessel (default true)")}),
         ),
         Action::new(
             "vessel_view",
             "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. Says where on the path the views are, and the diameter there",
-            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm")}),
+            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it")}),
         ),
+        Action::new(
+            "step_along",
+            "Go on along the path shown (vessel_view) by `mm`, towards its end (negative: back), the planes following the vessel unless that was turned off. The picture of the cross-section does not turn on the way",
+            json!({"mm": arg::number("How far, mm")}),
+        )
+        .required(&["mm"]),
         Action::new(
             "engrave",
             "Engrave: `text` (A–Z, 0–9, - . + / :) centred on `at` in the slice of `plane` through it, reading left to right as the view shows it, `height_mm` tall and `depth_mm` deep through the slices; cut from the selected segment, or raised from it with emboss",
@@ -907,9 +921,18 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
         }
         "vessel_view" => {
             choose_path(ws, a)?;
+            if let Some(on) = a.opt_bool("follow") {
+                ws.set_following(on);
+            }
             if let Some(mm) = a.opt_f64("at_mm") {
                 ws.go_along(mm);
             }
+            at_on_path(ws)
+        }
+        "step_along" => {
+            choose_path(ws, a)?;
+            let was = ws.vessels.s;
+            ws.go_along(was + a.f64("mm")?);
             at_on_path(ws)
         }
         "guided_vessel" => {
@@ -1592,6 +1615,7 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
             }
         }
         state.frames = Some(f);
+        ws.vessels.following = None;
         ws.set_mpr(true);
         ws.planes_moved();
     }

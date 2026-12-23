@@ -71,13 +71,15 @@ pub struct Nav {
     wheel: f32,
     /// Slices moved by the current left drag (undone if it turns into window / level).
     gesture_slices: i32,
+    /// The same, not rounded to slices ([`NavEvents::dragged`]).
+    gesture_dragged: f32,
     /// The tool's drag in progress: where it was pressed, and the latest total.
     tool: Option<(Pos2, Vec2)>,
 }
 
 impl Default for Nav {
     fn default() -> Self {
-        Self { zoom: 1.0, pan: Vec2::ZERO, shift: Vec2::ZERO, tool_secondary: false, gesture: None, slice_drag: 0.0, wheel: 0.0, gesture_slices: 0, tool: None }
+        Self { zoom: 1.0, pan: Vec2::ZERO, shift: Vec2::ZERO, tool_secondary: false, gesture: None, slice_drag: 0.0, wheel: 0.0, gesture_slices: 0, gesture_dragged: 0.0, tool: None }
     }
 }
 
@@ -86,6 +88,10 @@ impl Default for Nav {
 pub struct NavEvents {
     /// Slices to move (positive = towards the next slice).
     pub slices: i32,
+    /// What the wheel and a left drag ask for, in slices not rounded to whole ones: for a view
+    /// that moves along something smoothly. (`slices` counts the same movement.)
+    pub wheel: f32,
+    pub dragged: f32,
     /// Window / level drag in points: x widens the window, y (down) lowers the level.
     pub window: Option<Vec2>,
     /// An ⌥ / Alt + left drag: the pointer before and after this frame's movement.
@@ -155,6 +161,7 @@ impl Nav {
             self.gesture = None;
             self.slice_drag = 0.0;
             self.gesture_slices = 0;
+            self.gesture_dragged = 0.0;
         } else if active {
             if primary && secondary {
                 if self.gesture != Some(Gesture::Window) {
@@ -162,6 +169,7 @@ impl Nav {
                     // Undo the slices scrolled before the second button went down.
                     ev.slices -= self.gesture_slices;
                     self.gesture_slices = 0;
+                    ev.dragged -= std::mem::take(&mut self.gesture_dragged);
                     self.gesture = Some(Gesture::Window);
                 }
             } else if self.gesture.is_none() && r.dragged() {
@@ -206,6 +214,8 @@ impl Nav {
                     self.slice_drag -= n as f32 * DRAG_PER_SLICE;
                     ev.slices += n;
                     self.gesture_slices += n;
+                    ev.dragged -= delta.y / DRAG_PER_SLICE;
+                    self.gesture_dragged -= delta.y / DRAG_PER_SLICE;
                 }
                 Some(Gesture::Rotate) => {
                     if let (Some(b), true) = (pos, delta != Vec2::ZERO) {
@@ -243,10 +253,12 @@ impl Nav {
                         if delta.y == 0.0 {
                             continue;
                         }
-                        match unit {
-                            egui::MouseWheelUnit::Point => self.wheel += delta.y,
-                            _ => self.wheel += delta.y.signum() * SCROLL_PER_SLICE * delta.y.abs().round().max(1.0),
-                        }
+                        let by = match unit {
+                            egui::MouseWheelUnit::Point => delta.y,
+                            _ => delta.y.signum() * SCROLL_PER_SLICE * delta.y.abs().round().max(1.0),
+                        };
+                        self.wheel += by;
+                        ev.wheel += by / SCROLL_PER_SLICE;
                     }
                 }
                 let n = (self.wheel / SCROLL_PER_SLICE).trunc() as i32;

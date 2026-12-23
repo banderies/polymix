@@ -28,6 +28,7 @@ pub use saved::SavedWork;
 pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
+mod vessel_follow;
 mod vessel_path;
 mod vessels;
 
@@ -1375,7 +1376,9 @@ impl SegmentationWorkspace {
             }
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
-        if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
+        if k.slices != 0 && self.over_cross_section() {
+            self.step_along(k.slices as f64);
+        } else if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
             polymix_imaging::step_slices(vol, state, plane, k.slices);
         }
         if k.mpr {
@@ -1611,6 +1614,10 @@ impl SegmentationWorkspace {
                 self.vessels.pieces = n.get(1).map_or(1, |&x| x as usize);
                 self.extract_centerline(ctx);
             }
+            // seg.along:<mm>; seg.step_along:<mm>; seg.follow:on / off
+            "seg.along" => self.go_along(nums(arg).first().copied().unwrap_or(0.0)),
+            "seg.step_along" => self.go_along(self.vessels.s + nums(arg).first().copied().unwrap_or(0.0)),
+            "seg.follow" => self.set_following(arg != "off"),
             // seg.path:<branch from 1>[,junction|start|tip <n>]
             "seg.path" => {
                 let (branch, from) = arg.split_once(',').unwrap_or((arg, "junction"));
@@ -2005,6 +2012,8 @@ impl SegmentationWorkspace {
                     m
                 } else if tool {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
+                } else if self.over_cross_section() {
+                    "Across the vessel — wheel, left drag or ↑ ↓: along the vessel (up: towards its end) · dots: turn the other two planes · R: straighten · M: back to 2D"
                 } else if self.in_mpr() {
                     "MPR — lines: move the planes · dots: turn them · triangles: slab · M: back to 2D · R: straighten · Elsewhere, left drag: slices · Right drag: pan · Wheel: slices"
                 } else {
@@ -2040,8 +2049,10 @@ impl SegmentationWorkspace {
         if let Some(s) = &mut self.state {
             s.mpr |= s.frames.is_some();
         }
+        self.follow_vessel(None, ui.input(|i| i.pointer.any_down()));
         let mut show = self.slice_views(ui, &vol, [self.rects[0], self.rects[2], self.rects[3]], true, None);
         self.slice_input(ui, &vol, &mut show);
+        self.follow_input(&show.responses, ui.ctx());
         self.slice_overlays(ui, &vol, &show.maps, true);
         let toggle = if self.view_3d(ui, render_state, &vol, self.rects[1]) { Some(1) } else { show.toggle };
         if let Some(at) = toggle {
@@ -2097,6 +2108,8 @@ impl SegmentationWorkspace {
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
             info: self.info,
             held: on_point || self.measure.on_one(),
+            turning: self.vessels.following.is_some(),
+            ..Default::default()
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         if live {
@@ -2125,6 +2138,12 @@ impl SegmentationWorkspace {
             let mut place = egui::UiBuilder::new().max_rect(rect);
             if let Some(n) = side {
                 place = place.scope_id(egui::Id::unique(("segmentation.view", n, k)));
+            }
+            let mut opts = opts;
+            if let Some(f) = &mut self.vessels.following {
+                opts.centre = std::mem::take(&mut f.recentre[k]).then_some(state.cursor);
+                opts.along = f.across == k;
+                opts.note = self.vessels.path.as_ref().filter(|_| opts.along).map(|p| [self.vessels.s, p.path.length()]);
             }
             let r = ui.scope_builder(place, |ui| view.ui(ui, vol, state, overlay.as_ref().map(|o| &o.1), &opts)).inner;
             // Not while the left button is a tool's (a double click is two clicks of the tool).

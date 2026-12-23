@@ -104,11 +104,22 @@ pub struct SliceOptions {
     /// The pointer is on something drawn over the view that can be dragged (a measurement, a
     /// seed): it goes before the MPR handles there.
     pub held: bool,
+    /// Put this voxel in the middle of the view (plus its pan): the planes went on along a
+    /// vessel, and the vessel is to stay there.
+    pub centre: Option<DVec3>,
+    /// The planes turn with a vessel as the crosshair moves: where one was moved to in this
+    /// view, it stays under the pointer.
+    pub turning: bool,
+    /// The wheel and a left drag move along something that is not a straight stack of slices:
+    /// they are told ([`SliceResponse::along`]), and the view stays where it is.
+    pub along: bool,
+    /// This view is across a vessel: how far along it, and how long it is, mm.
+    pub note: Option<[f64; 2]>,
 }
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, centre: None, turning: false, along: false, note: None }
     }
 }
 
@@ -124,6 +135,9 @@ pub struct SliceResponse {
     pub left_drag_voxel: Option<DVec3>,
     /// Shift + wheel over the view while a brush is shown, in notches (positive = up).
     pub brush_wheel: f32,
+    /// The wheel and left drag over a view with `along`, in slices (positive = on; fractions of
+    /// one too).
+    pub along: f32,
     /// A tool's ⌘ / Ctrl + right drag (`tool_secondary_drag` on), with the voxel it was
     /// pressed on (over the image only).
     pub tool_drag: Option<(crate::ToolDrag, Option<DVec3>)>,
@@ -907,6 +921,13 @@ impl SliceView {
         self.nav.reset();
     }
 
+    /// The view is to keep something in its middle from now on: the pan made to frame something
+    /// else goes (the zoom stays; 2D gets both back).
+    pub fn drop_pan(&mut self) {
+        self.before_mpr.get_or_insert((self.nav.zoom, self.nav.pan));
+        self.nav.pan = Vec2::ZERO;
+    }
+
     /// Where the view draws its plane in `rect`.
     fn map(&self, vol: &LoadedVolume, grid: &Grid, state: &ViewState, index: usize, rect: Rect) -> ViewMap {
         let slice = nearest(state.cursor[grid.axes.slice], vol.dims[grid.axes.slice]);
@@ -919,15 +940,15 @@ impl SliceView {
         ViewMap { plane: self.plane, axes: grid.axes, slice, step: grid.step, rect, image, size, oblique }
     }
 
-    #[cfg(test)]
-    pub(crate) fn map_now(&self, vol: &LoadedVolume, state: &ViewState, rect: Rect) -> ViewMap {
+    /// Where the view draws its plane in `rect`, as `state` is now.
+    pub fn map_now(&self, vol: &LoadedVolume, state: &ViewState, rect: Rect) -> ViewMap {
         let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
         self.map(vol, &Grid::new(vol, self.plane), state, index, rect)
     }
 
     /// Keep the crosshair where it is on the screen when the plane has been turned (an oblique
     /// image is centred on the volume), and the zoom and pan of before MPR to go back to.
-    fn follow_planes(&mut self, vol: &LoadedVolume, state: &ViewState, index: usize) {
+    fn follow_planes(&mut self, vol: &LoadedVolume, state: &ViewState, index: usize, opts: &SliceOptions) {
         match (state.mpr, self.before_mpr) {
             (true, None) => self.before_mpr = Some((self.nav.zoom, self.nav.pan)),
             (false, Some((zoom, pan))) => {
@@ -943,15 +964,25 @@ impl SliceView {
             return;
         };
         let was = self.turned.replace(now).unwrap_or_else(|| grid_frames(vol)[index]);
-        if was != now && jumped {
+        // The crosshair (or `voxel`) from the volume's middle, across and down the plane `f`.
+        let middle = vol.geometry.world(DVec3::from(vol.dims.map(|n| (n as f64 - 1.0) * 0.5)));
+        let at = |f: &Frame, voxel: DVec3| {
+            let c = vol.geometry.world(voxel) - middle;
+            Vec2::new(c.dot(f[0]) as f32, c.dot(f[1]) as f32)
+        };
+        if let Some(c) = opts.centre {
+            self.nav.shift = -at(&now, c);
+        } else if let (true, Some(g)) = (opts.turning && was != now, self.grab.as_ref().filter(|g| g.moves_planes())) {
+            // A line dragged stays under the pointer, on whatever the planes have turned to.
+            let scale = g.map().points_per_mm(vol.geometry.spacing).max(1e-6);
+            let to = g.map().project(state.cursor).0;
+            self.nav.shift = (to - g.map().rect.center() - self.nav.pan) / scale - at(&now, state.cursor);
+        } else if was != now && jumped && !opts.turning {
             // To another place at another angle (a vessel's next section): nothing to keep in
             // place, and what earlier turns left over does not add up.
             self.nav.shift = Vec2::ZERO;
         } else if was != now {
-            let middle = DVec3::from(vol.dims.map(|n| (n as f64 - 1.0) * 0.5));
-            let c = vol.geometry.world(state.cursor) - vol.geometry.world(middle);
-            let at = |f: &Frame| Vec2::new(c.dot(f[0]) as f32, c.dot(f[1]) as f32);
-            self.nav.shift += at(&was) - at(&now);
+            self.nav.shift += at(&was, state.cursor) - at(&now, state.cursor);
         }
     }
 
@@ -1003,7 +1034,7 @@ impl SliceView {
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let grid = Grid::new(vol, self.plane);
         let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
-        self.follow_planes(vol, state, index);
+        self.follow_planes(vol, state, index, opts);
         let lines = state.mpr && opts.crosshair && opts.info;
         let busy = !opts.left_drag_scrolls;
         let grabbed = if lines {
@@ -1020,7 +1051,8 @@ impl SliceView {
         let ev = if grabbed { NavEvents { hover: response.hover_pos(), ..Default::default() } } else { self.nav.handle(ui, &response) };
 
         // Slices (a tool's left drag does not scroll).
-        if ev.slices != 0 && !tool_drag {
+        let along = if opts.along { ev.wheel + if busy && primary { 0.0 } else { ev.dragged } } else { 0.0 };
+        if ev.slices != 0 && !tool_drag && !opts.along {
             step_slices(vol, state, self.plane, ev.slices as i64);
         }
         if let Some(d) = ev.window {
@@ -1061,7 +1093,7 @@ impl SliceView {
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
         let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
         histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
-        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, map }
+        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, tool_drag, double_clicked: ev.double_clicked, map }
     }
 
     /// Re-make the texture when what it shows has changed: only the part a dirty box covers
@@ -1333,6 +1365,7 @@ impl SliceView {
             (Some(_), false) => format!("{} (oblique)", self.plane.label()),
             (None, false) => self.plane.label().to_string(),
         };
+        let title = opts.note.map_or(title, |[at, length]| format!("{} MPR · across the vessel · {at:.1} of {length:.1} mm", self.plane.label()));
         let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
         painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), colour);
         // Patient directions at the edges.

@@ -219,6 +219,7 @@ impl ScanRef<'_> {
                 // The path shown: to the tip of this branch, from there.
                 "branch": v.branch,
                 "from": crate::vessel_path::start_key(v.start),
+                "follow": v.align,
                 // The segment it was extracted from, as it is.
                 "of": v.result.as_ref().filter(|r| r.version == self.seg.version).map(|r| r.label),
             },
@@ -251,7 +252,7 @@ impl ScanRef<'_> {
         self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
         format!("{:?}", self.masking).hash(h);
         let v = self.vessels;
-        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version)), v.branch, v.start).hash(h);
+        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version)), v.branch, v.start, v.align).hash(h);
     }
 }
 
@@ -316,6 +317,7 @@ fn read_vessels(v: &Value) -> Vessels {
         max_branches: v["max_branches"].as_u64().map(|n| n as usize),
         pieces: v["pieces"].as_u64().map_or(1, |n| n.clamp(1, 50) as usize),
         step_mm: v["step_mm"].as_f64().map_or(d.step_mm, |x| x.clamp(0.1, 10.0)),
+        align: v["follow"].as_bool().unwrap_or(d.align),
         ends: v["ends"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect(),
         ..d
     }

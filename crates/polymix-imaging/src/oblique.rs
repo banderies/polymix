@@ -57,6 +57,30 @@ pub fn along_vessel(tangent: DVec3) -> ([Frame; 3], usize) {
     (out, k)
 }
 
+/// The three views' frames for going along a vessel that runs along `t`, with one of them
+/// containing its direction `d` across it (both unit, at right angles): which is across the
+/// vessel, how it is held and its sides are as in [`along_vessel`]; of the other two, the one
+/// more nearly in the plane of `t` and `d` is put in it, and the last along `t` across that.
+/// Also returns which view is across the vessel.
+///
+/// It chooses views and sides anew at each call, so it is only for where following a vessel
+/// starts: from there on the frames are carried along.
+pub fn vessel_frames(t: DVec3, d: DVec3) -> ([Frame; 3], usize) {
+    let std = PLANES.map(standard_frame);
+    let (mut out, k) = along_vessel(t);
+    let w = t.cross(d).normalize();
+    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+    let (inside, last) = if std[i][2].dot(w).abs() >= std[j][2].dot(w).abs() { (i, j) } else { (j, i) };
+    for (view, n) in [(inside, w), (last, d)] {
+        let n = if n.dot(std[view][2]) < 0.0 { -n } else { n };
+        let hand = std[view][0].dot(std[view][1].cross(std[view][2])).signum();
+        let down = std[view][1] - n * std[view][1].dot(n);
+        let down = if down.length() > 1e-6 { down.normalize() } else { t };
+        out[view] = [down.cross(n) * hand, down, n];
+    }
+    (out, k)
+}
+
 /// Rotate `f` by `angle` (radians) about the axis `axis` (unit).
 pub fn rotated(f: Frame, axis: DVec3, angle: f64) -> Frame {
     let q = glam::DQuat::from_axis_angle(axis, angle);

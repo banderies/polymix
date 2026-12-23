@@ -168,7 +168,7 @@ impl SegmentationWorkspace {
         let v = &mut self.vessels;
         let (Some(vol), Some(r)) = (&self.volume, &v.result) else {
             v.path = None;
-            return;
+            return self.follow_path();
         };
         let key = (r.id, v.start, v.branch);
         if v.path.as_ref().is_some_and(|p| p.key == key) {
@@ -180,6 +180,7 @@ impl SegmentationWorkspace {
         if let (Some(p), Some(at)) = (&v.path, old.or(cursor)) {
             v.s = p.path.nearest(at).0;
         }
+        self.follow_path();
     }
 }
 
@@ -301,7 +302,7 @@ pub(crate) mod tests {
         }
         // Past its end: it stops there. The pointer is still held outside the graph.
         frame(&mut ws, &ctx, vec![Event::PointerMoved(b + egui::vec2(900.0, 90.0))]);
-        assert_eq!(ws.vessels.s, ws.vessels.path.as_ref().unwrap().path.length());
+        assert!((ws.vessels.s - ws.vessels.path.as_ref().unwrap().path.length()).abs() < 1e-5);
         frame(&mut ws, &ctx, vec![Event::PointerMoved(b)]);
         frame(&mut ws, &ctx, vec![button(b, false)]);
         let s = ws.vessels.s;

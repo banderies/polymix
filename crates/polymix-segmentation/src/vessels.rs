@@ -4,6 +4,7 @@
 //! the crosshair), and the centerline drawn in the views.
 
 use crate::effects::Outcome;
+use crate::vessel_follow::Following;
 use crate::vessel_path::{vessel_graph, GraphInput, PathState, LINE, NARROW};
 use crate::SegmentationWorkspace;
 use egui::{Pos2, Rect, RichText, Stroke};
@@ -54,13 +55,15 @@ pub(crate) struct Vessels {
     /// on it, mm from its start.
     pub path: Option<PathState>,
     pub s: f64,
-    /// Going to a section also turns the planes: one across the vessel, two along it.
+    /// Going to a place along the vessel also turns the planes, one across it and two along it,
+    /// and they go on with it from there ([`crate::vessel_follow`]).
     pub align: bool,
+    pub following: Option<Following>,
 }
 
 impl Default for Vessels {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true, following: None }
     }
 }
 
@@ -121,7 +124,7 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let idle = self.running.is_none();
         let mut extract = false;
-        let (mut picked, mut go_to, mut place) = (None, None, None);
+        let (mut picked, mut go_to, mut place, mut follow) = (None, None, None, false);
         self.sync_path();
         let title = match &self.vessels.result {
             Some(r) => format!("Centerline ({} branch{})", r.tree.branches.len(), if r.tree.branches.len() == 1 { "" } else { "es" }),
@@ -222,7 +225,12 @@ impl SegmentationWorkspace {
                 let g = GraphInput { place: v.s };
                 place = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g).place;
                 crate::look::hint(ui, format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)));
-                ui.checkbox(&mut v.align, "Turn the planes with the vessel").on_hover_text("Going to a section (in the graph, or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two");
+                follow = ui.checkbox(&mut v.align, "Follow the vessel").on_hover_text("Going to a place (in the graph, or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two. The wheel, a left drag and the arrow keys over the cross-section then go along the vessel. Off: only the crosshair moves").changed();
+                crate::look::hint(ui, match v.following.as_ref().map(|f| crate::PLANES[f.across].label()) {
+                    Some(view) => format!("Following: the {} view is the cross-section, and its wheel goes along the vessel", view.to_lowercase()),
+                    None if v.align => "Not following now: press in the graph to start".into(),
+                    None => "Only the crosshair goes along".into(),
+                });
             }
             let Some(r) = &v.result else { return };
             if ui.button("Copy sections").on_hover_text("Every cross-section of every branch, as CSV").clicked() {
@@ -251,25 +259,34 @@ impl SegmentationWorkspace {
             self.go_to_section(ras, tangent);
         } else if let Some(mm) = place {
             self.go_along(mm);
+        } else if follow {
+            self.set_following(self.vessels.align);
         }
     }
 
-    /// Go to `mm` along the path shown.
-    pub(crate) fn go_along(&mut self, mm: f64) {
-        self.sync_path();
-        let Some(f) = self.vessels.path.as_ref().map(|p| p.path.at(mm)) else { return };
-        self.go_to_section(f.centre, f.tangent);
-        self.vessels.s = f.s;
+    /// Follow the vessel from the place shown on, or no more (the planes stay as they are).
+    pub(crate) fn set_following(&mut self, on: bool) {
+        self.vessels.align = on;
+        if on {
+            self.go_along(self.vessels.s);
+        } else {
+            self.stop_following("The planes no longer follow the vessel");
+        }
     }
 
-    /// Move the crosshair to a cross-section (RAS), and turn the planes with the vessel there
-    /// (when chosen).
+    /// Go to a cross-section (RAS) of the centerline: along the path shown, or if that does not
+    /// pass there, the crosshair to it and the planes turned with `tangent` (when chosen).
     pub(crate) fn go_to_section(&mut self, ras: DVec3, tangent: DVec3) {
+        self.sync_path();
+        if let Some(p) = &self.vessels.path {
+            let (s, off) = p.path.nearest(ras);
+            if off <= 0.5 * p.path.at(s).radius.max(0.5) {
+                return self.go_along(s);
+            }
+        }
+        self.vessels.following = None;
         let (Some(vol), Some(st)) = (&self.volume, &mut self.state) else { return };
         st.cursor = vol.geometry.matrix().inverse().transform_point3(ras);
-        if let Some(p) = &self.vessels.path {
-            self.vessels.s = p.path.nearest(ras).0;
-        }
         if self.vessels.align {
             st.frames = Some(polymix_imaging::oblique::along_vessel(tangent).0);
             st.mpr = true;
