@@ -264,8 +264,8 @@ Lives in the Volumes tab, which shows the volume selected in Browser. Views are 
       section (`polymix_imaging::{layers, measure, oblique}`).
 - [x] **M14.8 Measuring and view information as in Visage 7**: sixteen tools (distances, angles,
       regions of interest in 2D and 3D, annotations) drawn by dragging or clicking, changed by
-      their ends and a right-click menu; image names and a short opacity slider in the views' top
-      left corner; Space hides everything over the images.
+      their ends and a right-click menu; image names in the views' top left corner and a short
+      opacity slider at the bottom left; Space hides everything over the images.
 - [x] **M14.5 Viewer in the Browser tab**: *Viewer* shows the selected image in three planes
       under the browser, with the same controls and *Compare with* (derived images first:
       before and after N4, denoising, registration).

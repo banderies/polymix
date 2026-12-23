@@ -270,6 +270,7 @@ impl Viewer {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.measure.cancel_pending() {
             self.measure.choose(None);
         }
+        self.measure.delete_key(ui.ctx());
         self.info |= self.measure.take_used();
         self.measure.hidden = !self.info;
         // T swaps the images compared.
@@ -283,7 +284,8 @@ impl Viewer {
         }
         let full = ui.available_rect_before_wrap();
         let rects = Layout::Row.rects(full, 2.0);
-        let opts = SliceOptions { left_drag_scrolls: !self.measure.takes_left(ui.ctx(), &vol, true), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false, info: self.info };
+        let left = self.measure.takes_left(ui.ctx(), &vol, true);
+        let opts = SliceOptions { left_drag_scrolls: !left, held: self.measure.on_one(), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false, info: self.info };
         let mut responses = Vec::new();
         for (view, rect) in self.views.iter_mut().zip([rects[0], rects[2], rects[3]]) {
             let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view.ui(ui, &vol, state, None, &opts)).inner;

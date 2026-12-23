@@ -484,8 +484,8 @@ pub fn actions() -> Vec<Action> {
         .required(&["text", "at"]),
         Action::new(
             "measure",
-            "Measure or annotate in a slice of `plane` (through points[0]). Two points: ruler (distance, mm), vertical (straight down the view), region (circular ROI: centre, a point of its edge), ellipse (centre, a corner of its box), sphere (centre, a point of its surface), arrow (tip, tail), circle (an annotation, not measured). Three: angle (at the second), freehand and freehand_3d (an outline of three points or more). Four, as two lines: perpendicular (long and short axis), ratio, angle_two_lines, cobb. One: point (the value there), text (or two: what it points at, then the text). Regions give area or volume and the image's mean, SD, min and max. What is made is listed and drawn on its slice; clear: remove them all",
-            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "text": arg::text("A text shown with it (required for text)"), "all_slices": arg::boolean("Show it on every slice of the plane, not its own alone"), "clear": arg::boolean("Remove every measurement")}),
+            "Measure or annotate in a slice of `plane` (through points[0]). Two points: ruler (distance, mm), vertical (straight down the view), region (circular ROI: centre, a point of its edge), ellipse (centre, a corner of its box), sphere (centre, a point of its surface), arrow (tip, tail), circle (an annotation, not measured). Three: angle (at the second), freehand and freehand_3d (an outline of three points or more). Four, as two lines: perpendicular (long and short axis), ratio, angle_two_lines, cobb. One: point (the value there), text (or two: what it points at, then the text). Regions give area or volume and the image's mean, SD, min and max. What is made is listed and drawn on its slice. delete: remove one, by its number in segmentation_state's measurements (from 0); clear: remove them all",
+            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "text": arg::text("A text shown with it (required for text)"), "all_slices": arg::boolean("Show it on every slice of the plane, not its own alone"), "delete": arg::integer("Remove this one alone (its number in segmentation_state's measurements, from 0)"), "clear": arg::boolean("Remove every measurement")}),
         ),
         Action::new(
             "centerline",
@@ -874,6 +874,11 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             if a.opt_bool("clear") == Some(true) {
                 ws.measure.clear();
                 return Ok("Measurements removed".into());
+            }
+            if let Some(k) = a.opt_usize("delete") {
+                let what = ws.measure.items.get(k).ok_or_else(|| format!("There is no measurement {k}: there are {}", ws.measure.items.len()))?.tool.label();
+                ws.measure.remove(k);
+                return Ok(format!("Removed measurement {k} ({what})"));
             }
             let tool = polymix_imaging::MeasureTool::ALL.into_iter().find(|t| Some(t.key()) == a.opt_str("tool")).ok_or_else(|| format!("tool is one of {}", polymix_imaging::MeasureTool::ALL.map(|t| t.key()).join(", ")))?;
             let plane = match a.opt_str("plane") {
@@ -2245,6 +2250,9 @@ mod tests {
         let s = state(&mut ws);
         assert_eq!(s["measurements"].as_array().unwrap().len(), 2);
         assert!(run(&mut ws, &ctx, "measure", json!({"tool": "angle", "points": [[1, 1, 1]], "in_voxels": true})).is_err());
+        assert!(run(&mut ws, &ctx, "measure", json!({"delete": 2})).is_err());
+        run(&mut ws, &ctx, "measure", json!({"delete": 0})).unwrap();
+        assert_eq!((ws.measure.items.len(), ws.measure.items[0].tool), (1, polymix_imaging::MeasureTool::Region));
         run(&mut ws, &ctx, "measure", json!({"clear": true})).unwrap();
         assert!(ws.measure.items.is_empty());
     }

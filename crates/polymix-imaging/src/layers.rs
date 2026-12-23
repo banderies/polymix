@@ -532,8 +532,8 @@ pub fn fusion_controls(ui: &mut egui::Ui, id: &str, f: &mut Fusion) -> bool {
     keep
 }
 
-/// What the top left corner of a slice view says besides its plane: the images shown, and how
-/// much of the second.
+/// What a slice view says besides its plane: the images shown (top left), and how much of the
+/// second (a slider, bottom left).
 pub struct Corner<'a> {
     /// The images' names, one below the other, each with how much of it shows (0–1).
     pub names: &'a [(String, f32)],
@@ -541,11 +541,14 @@ pub struct Corner<'a> {
     pub fade: Option<&'a mut f32>,
 }
 
-/// Height of the corner's slider at most.
-const FADE_HEIGHT: f32 = 84.0;
+/// Length of the opacity slider at most, and how far above the view's bottom it stands.
+const FADE_LENGTH: f32 = 110.0;
+const FADE_ABOVE: f32 = 26.0;
+/// How much room it takes above the texts at the bottom of a view.
+pub(crate) const FADE_ROOM: f32 = FADE_ABOVE + 2.0;
 
 /// Draw `corner` over the slice view that fills `view` (after it: the slider takes the pointer
-/// before the view does). Sliding up shows more of the second image; the wheel slides it, and
+/// before the view does). Sliding right shows more of the second image; the wheel slides it, and
 /// a double-click sets half and half. Returns whether the fade changed.
 pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner) -> bool {
     use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke};
@@ -565,24 +568,19 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
         painter.galley(at, galley, colour);
     }
     let Some(value) = corner.fade else { return false };
-    let mut height = FADE_HEIGHT.min(view.bottom() - y - 60.0);
-    if height < 36.0 {
+    // Above the slice's position, clear of the names and of the patient's direction halfway
+    // down the left edge; its value stands to the right.
+    let length = FADE_LENGTH.min(view.width() - 60.0);
+    let rect = Rect::from_min_size(pos2(view.left() + 6.0, view.bottom() - FADE_ABOVE - 22.0), vec2(length, 22.0));
+    if length < 36.0 || rect.top() < (y + 4.0).max(view.center().y + 10.0) {
         return false;
     }
-    // Clear of the patient's direction, halfway down the left edge: above it, or beside it.
-    let (mut x, above) = (view.left() + 6.0, view.center().y - 12.0 - (y + 6.0));
-    if above >= height.min(48.0) {
-        height = height.min(above);
-    } else {
-        x += 18.0;
-    }
-    let rect = Rect::from_min_size(pos2(x, y + 6.0), vec2(22.0, height));
     let response = ui.interact(rect, ui.scope_id().with(("view_fade", id)), Sense::click_and_drag());
-    let track = Rect::from_center_size(rect.center(), vec2(4.0, height - 14.0));
+    let track = Rect::from_center_size(rect.center(), vec2(length - 14.0, 4.0));
     let before = *value;
     let left = ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
     if let Some(p) = response.interact_pointer_pos().filter(|_| (left && response.is_pointer_button_down_on()) || response.clicked()) {
-        *value = ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0);
+        *value = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
     }
     if response.double_clicked() {
         *value = 0.5;
@@ -597,13 +595,13 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
     let accent = Color32::from_rgb(255, 230, 120);
     painter.rect_filled(rect, 5.0, Color32::from_black_alpha(130));
     painter.rect_filled(track, 2.0, Color32::from_gray(90));
-    let knob = pos2(track.center().x, track.bottom() - track.height() * *value);
-    painter.rect_filled(Rect::from_min_max(pos2(track.left(), knob.y), track.max), 2.0, accent.gamma_multiply(0.7));
+    let knob = pos2(track.left() + track.width() * *value, track.center().y);
+    painter.rect_filled(Rect::from_min_max(track.min, pos2(knob.x, track.bottom())), 2.0, accent.gamma_multiply(0.7));
     // A tick at the middle.
-    painter.hline(track.x_range().expand(3.0), track.center().y, Stroke::new(1.0, Color32::from_gray(140)));
+    painter.vline(track.center().x, track.y_range().expand(3.0), Stroke::new(1.0, Color32::from_gray(140)));
     painter.circle(knob, if response.hovered() || response.dragged() { 7.0 } else { 6.0 }, accent, Stroke::new(1.0, Color32::BLACK));
-    painter.text(pos2(rect.right() + 5.0, knob.y), Align2::LEFT_CENTER, format!("{:.0} %", *value * 100.0), FontId::proportional(11.0), Color32::from_gray(200));
-    response.on_hover_text("How much of the second image shows: up, the second alone; down, the first alone · wheel: slide · double-click: half and half · T: one or the other");
+    painter.text(pos2(rect.right() + 5.0, rect.center().y), Align2::LEFT_CENTER, format!("{:.0} %", *value * 100.0), FontId::proportional(11.0), Color32::from_gray(200));
+    response.on_hover_text("How much of the second image shows: right, the second alone; left, the first alone · wheel: slide · double-click: half and half · T: one or the other");
     *value != before
 }
 
@@ -625,7 +623,7 @@ mod tests {
         let vol = LoadedVolume::from_values("t", [60; 3], vec![1.0; 216_000], g);
         let (ctx, mut state, mut view) = (egui::Context::default(), crate::ViewState::new(&vol), crate::SliceView::new(crate::PLANES[0]));
         state.mpr = true;
-        state.cursor.y = 50.0;
+        state.cursor.y = 3.2;
         let (names, mut fade, mut map) = ([("a".to_string(), 0.5), ("b".to_string(), 0.5)], 0.5, None);
         let mut frame = |state: &mut crate::ViewState, fade: &mut f32, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0))), events, ..Default::default() };
@@ -639,8 +637,9 @@ mod tests {
         frame(&mut state, &mut fade, vec![]);
         let map = frame(&mut state, &mut fade, vec![]);
         let line = map.project(state.cursor).0.y;
-        assert!((75.0..135.0).contains(&line), "the line crosses the slider: {line}");
-        let (p, q) = (egui::pos2(map.rect.left() + 17.0, line), egui::pos2(map.rect.left() + 17.0, line + 25.0));
+        let slider = map.rect.bottom() - FADE_ABOVE - 11.0;
+        assert!((line - slider).abs() < 9.0, "the line crosses the slider: {line}, {slider}");
+        let (p, q) = (egui::pos2(map.rect.left() + 40.0, line), egui::pos2(map.rect.left() + 90.0, line - 20.0));
         for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
             let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
             let (cursor, before) = (state.cursor, fade);
@@ -648,6 +647,7 @@ mod tests {
                 frame(&mut state, &mut fade, events);
             }
             assert_eq!((state.cursor, fade != before), (cursor, button == egui::PointerButton::Primary), "{button:?}");
+            assert!(fade >= before, "right shows more");
             assert!(state.frames.is_none());
         }
     }

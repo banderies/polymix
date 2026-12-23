@@ -103,14 +103,14 @@ mesh comes back as a segment from Mesh (right-click an object → *Send to Volum
 
 The image tabs share their display: window presets (CT and automatic), colour maps, thick
 slabs (MIP, MinIP, mean), layouts (four-up, 3D over the planes, planes in a row), *Overlay*
-(another image over this one, with an opacity slider in the views' top left corner), and oblique
+(another image over this one, with an opacity slider in the views' bottom left corner), and oblique
 planes (**⌥ + drag** in a view turns the other two; *Straighten* puts them back).
 
 **Measure ▾** (and the pictures beside it) has Visage's tools for the slice views: distances
 (plain, perpendicular, vertical, ratio), angles (three points, two lines, Cobb's), regions of
 interest (circle, ellipse, freehand, point, sphere, 3D freehand: area or volume, mean ± SD, min,
 max), and arrows, texts and circles. Drag to draw one (or click its points), drag its ends to change
-it, right-click it for the rest.
+it, click it and press Backspace to delete it, right-click it for the rest.
 
 The views name the images they show in their top left corner. **Space** (or *Info* in the toolbar)
 hides everything over the images (names, positions, crosshair, measurements, slider) and brings it

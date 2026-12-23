@@ -1066,7 +1066,7 @@ fn local_histogram_ui(ui: &mut egui::Ui, st: &mut crate::effects::Settings, loca
 /// The points placed (seeds): how many, and taking them back.
 fn points_row(ui: &mut egui::Ui, n: usize, acts: &mut Vec<Act>) {
     ui.horizontal(|ui| {
-        ui.label(format!("{n} point{}", if n == 1 { "" } else { "s" }));
+        ui.label(format!("{n} point{}", if n == 1 { "" } else { "s" })).on_hover_text("In the slice views: drag a point to move it; right-click it (or click it and press Backspace) to delete it");
         if ui.add_enabled(n > 0, egui::Button::new("Remove last")).clicked() {
             acts.push(Act::PopMarker);
         }

@@ -1,7 +1,7 @@
 //! Two scans in Volumes: a second scan (e.g. a cone-beam CT beside a T1 post-contrast MRI)
 //! opened beside the first, each with its own segmentation, views and centerline. One is in the
 //! views and edited at a time; the other is shown over it where the placement puts it, and a
-//! slider in the views' top left corner fades from one scan to the other.
+//! slider in the views' bottom left corner fades from one scan to the other.
 //!
 //! The placement is scan 2's world → scan 1's (RAS mm). It is set by hand (turns and shifts in
 //! the panel, or the Move tool's drags in the slice views) and by registering: the scans'
@@ -717,7 +717,7 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// The top left corner of the slice views: the images shown, by name, and the slider that
+    /// The corners of the slice views: the images shown, by name (top), and the slider (bottom) that
     /// fades between them. With two scans it goes from scan 1 to scan 2, whichever is in the
     /// views.
     pub(crate) fn view_corners(&mut self, ui: &mut egui::Ui, maps: &[polymix_imaging::ViewMap]) {
@@ -971,7 +971,7 @@ impl SegmentationWorkspace {
             }
             let other_n = if self.scans.editing_second { 1 } else { 2 };
             ui.horizontal(|ui| {
-                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' top left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
+                let r = ui.checkbox(&mut self.scans.show, format!("Show scan {other_n} over this one")).on_hover_text("Blend (with the slider in the views' bottom left corner), wipe or toggle: choose how in the overlay bar above the views. T: one scan, then the other");
                 if r.changed() && self.scans.show {
                     self.show_over_overlay();
                 }

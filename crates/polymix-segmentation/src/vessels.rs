@@ -162,7 +162,7 @@ impl SegmentationWorkspace {
                 ui.horizontal(|ui| step(ui, &mut v.step_mm));
             }
             ui.horizontal(|ui| {
-                crate::look::toggle(ui, &mut v.placing, "Place ends").on_hover_text("Click points in the slice views: the centerline starts at the first and reaches the others (none: found automatically)");
+                crate::look::toggle(ui, &mut v.placing, "Place ends").on_hover_text("Click points in the slice views: the centerline starts at the first and reaches the others (none: found automatically). Drag one to move it; right-click it to delete it");
                 ui.label(format!("{} end{}", v.ends.len(), if v.ends.len() == 1 { "" } else { "s" }));
                 if ui.add_enabled(!v.ends.is_empty(), egui::Button::new("Clear")).clicked() {
                     v.ends.clear();
@@ -291,12 +291,16 @@ impl SegmentationWorkspace {
 
     fn paint_ends(&self, ui: &egui::Ui, maps: &[ViewMap]) {
         for (k, e) in self.vessels.ends.iter().enumerate() {
+            let (e, out) = self.points.shown(crate::points::Set::Ends, k, *e);
             for m in maps {
-                let (p, d) = m.project(*e);
+                let (p, d) = m.project(e);
                 if d.abs() > 1.0 {
                     continue;
                 }
                 let painter = ui.painter_at(m.rect);
+                if out && d.abs() <= 0.5 {
+                    crate::points::ring(&painter, p, 4.5);
+                }
                 painter.circle_filled(p, 4.5, LINE);
                 painter.text(p + egui::vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, if k == 0 { "start".to_string() } else { format!("end {k}") }, egui::FontId::proportional(11.0), LINE);
             }

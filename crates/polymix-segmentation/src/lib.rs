@@ -21,6 +21,7 @@ mod lines;
 mod look;
 mod mpr;
 mod planar;
+mod points;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
@@ -259,6 +260,8 @@ pub struct SegmentationWorkspace {
     filter: (String, Option<segmentation::Status>),
     /// Points clicked for Draw tube and Surface cut (voxel coordinates).
     markers: Vec<DVec3>,
+    /// The one of them (or of the centerline's ends) under the pointer, selected or dragged.
+    points: points::Points,
     /// Grow from seeds' or Watershed's result, shown until applied or cancelled.
     seeded: Option<Seeded>,
     /// The brush stroke going on is in the 3D view.
@@ -385,6 +388,7 @@ impl SegmentationWorkspace {
             effects_seen: (None, None),
             filter: (String::new(), None),
             markers: Vec::new(),
+            points: points::Points::default(),
             seeded: None,
             stroke_3d: false,
             scissors_3d: None,
@@ -925,7 +929,7 @@ impl SegmentationWorkspace {
                     self.start_op(e, Some(seed), ctx);
                 }
             }
-            Some(e) if e.takes_points() && clicked => self.markers.push(v),
+            Some(e) if e.takes_points() && clicked => self.place_point(points::Set::Markers, v),
             _ => {}
         }
     }
@@ -945,10 +949,12 @@ impl SegmentationWorkspace {
     fn view_input(&mut self, vol: &LoadedVolume, responses: &[(Plane, SliceResponse)], ctx: &egui::Context) {
         // A measuring tool, or placing the centerline's ends, has the left button: no effect
         // works meanwhile.
-        self.measure.input(vol, responses);
+        if !self.points.took_right_click {
+            self.measure.input(vol, responses);
+        }
         if self.vessels.placing {
             if let Some(v) = responses.iter().find_map(|(_, r)| r.clicked_voxel) {
-                self.vessels.ends.push(v);
+                self.place_point(points::Set::Ends, v);
             }
         }
         let effect = self.effect.filter(|_| self.running.is_none() && self.measure.tool.is_none() && !self.vessels.placing);
@@ -1001,7 +1007,7 @@ impl SegmentationWorkspace {
             Some(e) if e.takes_points() => {
                 self.end_stroke();
                 if let Some(v) = responses.iter().find_map(|(_, r)| r.clicked_voxel) {
-                    self.markers.push(v);
+                    self.place_point(points::Set::Markers, v);
                 }
             }
             Some(Effect::Engrave) => {
@@ -1960,6 +1966,8 @@ impl SegmentationWorkspace {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if over_3d {
                     "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
+                } else if let Some(m) = self.points.mouse_hint() {
+                    m
                 } else if self.vessels.placing {
                     "Click: place an end of the centerline · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
                 } else if let Some(m) = self.measure.mouse_hint().filter(|_| !over_3d) {
@@ -2013,18 +2021,21 @@ impl SegmentationWorkspace {
         let moving = self.scans.move_tool && self.scans.other.is_some();
         let effect = self.effect.filter(|_| self.running.is_none() && self.measure.tool.is_none() && !self.vessels.placing && !moving);
         // What is about to be drawn or placed has to be seen.
+        self.points_before(&ctx);
+        self.measure.delete_key(ui.ctx());
         self.info |= self.measure.take_used() || self.vessels.placing;
         self.measure.hidden = !self.info;
         let tool_drags = moving || self.vessels.placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
         // (A measurement under the pointer has the left button too, to be dragged.)
-        let measuring = self.measure.takes_left(&ctx, &vol, !tool_drags);
+        let measuring = self.measure.takes_left(&ctx, &vol, !tool_drags && !self.points.busy());
         let opts = SliceOptions {
-            left_drag_scrolls: !tool_drags && !measuring,
+            left_drag_scrolls: !tool_drags && !measuring && !self.points.busy(),
             crosshair: self.crosshair,
             smooth: self.smooth,
             brush_mm: matches!(effect, Some(Effect::Paint | Effect::Erase)).then(|| self.settings.as_ref().map_or(5.0, |s| if s.pixel_mode { 0.3 } else { s.brush_mm })),
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
             info: self.info,
+            held: self.points.busy() || self.measure.on_one(),
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         self.update_preview(&vol);
@@ -2066,6 +2077,7 @@ impl SegmentationWorkspace {
         if self.sketch.as_mut().is_some_and(|s| !s.follow(&maps)) {
             self.sketch = None;
         }
+        self.points_input(&vol, &mut responses);
         if moving {
             let shift = ui.input(|i| i.modifiers.shift);
             self.move_input(&vol, &responses, shift);
@@ -2795,6 +2807,94 @@ pub(crate) mod tests {
         ws.set_mpr(true);
         ws.set_mpr(false);
         assert!(!ws.crosshair, "as it was before MPR");
+    }
+
+    #[test]
+    fn points_placed_are_moved_and_deleted_in_the_views() {
+        let mut ws = painting_ws();
+        let vol = ws.volume.clone().unwrap();
+        ws.settings.as_mut().unwrap().threshold = (-1e6, 1e6);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ws.keys(ui.ctx());
+                ws.views_ui(ui, None)
+            });
+        };
+        let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let drag = |ws: &mut SegmentationWorkspace, button, from: egui::Pos2, to: egui::Pos2| {
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+            for e in [egui::Event::PointerMoved(from), press(from, true), egui::Event::PointerMoved(to), press(to, false)] {
+                frame(ws, vec![e]);
+            }
+            frame(ws, Vec::new());
+        };
+        let key = |ws: &mut SegmentationWorkspace, key| {
+            for pressed in [true, false] {
+                frame(ws, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            }
+        };
+        frame(&mut ws, Vec::new());
+        let c = ws.rects[0].center();
+        let (a, b, d) = (c + egui::vec2(-60.0, -20.0), c + egui::vec2(60.0, -20.0), c + egui::vec2(20.0, 70.0));
+        let there = |ws: &mut SegmentationWorkspace, p| {
+            frame(ws, vec![egui::Event::PointerMoved(p)]);
+            ws.hover.expect("over the image").1
+        };
+        let (va, vb, vd) = (there(&mut ws, a), there(&mut ws, b), there(&mut ws, d));
+        for effect in [Some(Effect::ThresholdGrow), Some(Effect::GuidedVessel), Some(Effect::DrawTube), None] {
+            // (With no effect: the centerline's ends.)
+            ws.effect = effect;
+            ws.vessels.placing = effect.is_none();
+            frame(&mut ws, Vec::new());
+            let points = |ws: &SegmentationWorkspace| if effect.is_none() { ws.vessels.ends.clone() } else { ws.markers.clone() };
+            let cursor = ws.state.as_ref().unwrap().cursor;
+            drag(&mut ws, left, a, a);
+            drag(&mut ws, left, b, b);
+            assert_eq!(points(&ws), [va, vb], "{effect:?}");
+            // A click on one adds none; a drag moves it, and it alone.
+            drag(&mut ws, left, a, a);
+            assert_eq!(points(&ws).len(), 2, "{effect:?}");
+            drag(&mut ws, left, b, d);
+            let now = points(&ws);
+            assert!(now.len() == 2 && now[0] == va && now[1].distance(vd) < 1e-6, "{effect:?}: {now:?}, {vd}");
+            // A plain right drag from one pans still; a right click deletes it.
+            let pan = ws.views[0].nav.pan;
+            drag(&mut ws, right, d, d + egui::vec2(30.0, 0.0));
+            assert!(points(&ws).len() == 2 && ws.views[0].nav.pan != pan, "{effect:?}");
+            ws.views[0].nav.pan = pan;
+            drag(&mut ws, right, a, a);
+            assert_eq!(points(&ws).len(), 1, "{effect:?}");
+            // Backspace deletes the one clicked, and then no other.
+            drag(&mut ws, left, a, a);
+            drag(&mut ws, left, d, d);
+            key(&mut ws, egui::Key::Backspace);
+            key(&mut ws, egui::Key::Backspace);
+            assert_eq!(points(&ws), [va], "{effect:?}");
+            assert_eq!(ws.state.as_ref().unwrap().cursor, cursor, "{effect:?}");
+            drag(&mut ws, right, a, a);
+            assert!(points(&ws).is_empty(), "{effect:?}");
+        }
+        // The region grown follows its seed, with the reach it had.
+        ws.vessels.placing = false;
+        ws.effect = Some(Effect::ThresholdGrow);
+        frame(&mut ws, Vec::new());
+        drag(&mut ws, left, a, a);
+        ws.grow.as_mut().unwrap().reach_to(2.0, &vol, ws.seg.as_ref().unwrap());
+        let seed = |v: DVec3| drag::voxel_index(vol.dims, v);
+        assert!(ws.grow.as_ref().unwrap().voxel_list().contains(&seed(va)));
+        drag(&mut ws, left, a, d);
+        let g = ws.grow.as_ref().unwrap();
+        assert!(g.count() > 1 && g.voxel_list().contains(&seed(vd)) && !g.voxel_list().contains(&seed(va)));
+        // The centerline's ends can be moved without *Place ends*.
+        ws.effect = None;
+        ws.vessels.ends = vec![va];
+        frame(&mut ws, Vec::new());
+        let cursor = ws.state.as_ref().unwrap().cursor;
+        drag(&mut ws, left, a, b);
+        assert!(ws.vessels.ends[0].distance(vb) < 1e-6 && ws.state.as_ref().unwrap().cursor == cursor);
     }
 
     #[test]

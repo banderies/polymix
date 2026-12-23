@@ -182,7 +182,7 @@ impl Effect {
     /// own controls only).
     pub fn mouse(self) -> Option<&'static str> {
         Some(match self {
-            Effect::ThresholdGrow => "Click: add a seed · ⌘ right drag anywhere: grow → / shrink ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
+            Effect::ThresholdGrow => "Click: add a seed · Drag a seed: move it · Right-click it: delete · ⌘ right drag anywhere: grow → / shrink ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
             Effect::SelectPart => "Click in a segment: add a seed · ⌘ right drag anywhere: more → / less ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
             Effect::Paint => "Left drag: paint · ⇧ wheel: brush size · 3D view: ⌘ drag · Right drag: pan · Wheel: slices",
             Effect::Erase => "Left drag: erase · ⇧ wheel: brush size · 3D view: ⌘ drag · Right drag: pan · Wheel: slices",
@@ -191,7 +191,7 @@ impl Effect {
             Effect::FloodFill => "Click a structure (a slice or the 3D view): fill it · Right drag: pan · Wheel: slices",
             Effect::Scissors => "Left drag: draw the shape; it cuts when you let go · 3D view: ⌘ drag · Wheel: slices",
             Effect::Islands => "Click an island (Keep or Remove selected, Split) · Right drag: pan · Wheel: slices",
-            Effect::DrawTube | Effect::SurfaceCut | Effect::GuidedVessel => "Click: add a point (a slice or the 3D surface) · Right drag: pan · Wheel: slices",
+            Effect::DrawTube | Effect::SurfaceCut | Effect::GuidedVessel => "Click: add a point (a slice or the 3D surface) · Drag a point: move it · Right-click it: delete · Right drag: pan · Wheel: slices",
             Effect::Engrave => "Click where the text goes · Right drag: pan · Wheel: slices",
             _ => return None,
         })

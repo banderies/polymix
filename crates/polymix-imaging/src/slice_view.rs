@@ -101,11 +101,14 @@ pub struct SliceOptions {
     /// What is written and drawn over the image: the plane's name, the patient's directions,
     /// the position and the window, and the crosshair or MPR lines. Off: the image alone.
     pub info: bool,
+    /// The pointer is on something drawn over the view that can be dragged (a measurement, a
+    /// seed): it goes before the MPR handles there.
+    pub held: bool,
 }
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false }
     }
 }
 
@@ -270,7 +273,7 @@ impl ViewMap {
     }
 
     /// Over the image (not the view's margins).
-    pub(crate) fn on_image(&self, p: Pos2) -> bool {
+    pub fn on_image(&self, p: Pos2) -> bool {
         let (u, v) = ((p.x - self.image.min.x) / self.image.width(), (p.y - self.image.min.y) / self.image.height());
         (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)
     }
@@ -1005,7 +1008,7 @@ impl SliceView {
         let busy = !opts.left_drag_scrolls;
         let grabbed = if lines {
             let map = self.map(vol, &grid, state, index, rect);
-            self.drag_planes(ui, &response, vol, &map, state, busy)
+            !(opts.held && self.grab.is_none()) && self.drag_planes(ui, &response, vol, &map, state, busy)
         } else {
             self.grab = None;
             false
@@ -1045,7 +1048,7 @@ impl SliceView {
         let scouts = if lines { mpr::scouts(&map, vol, state) } else { Vec::new() };
         let hot = match (&self.grab, ev.hover) {
             (Some(g), _) => Some(g.part),
-            (None, Some(p)) if !primary && !secondary => mpr::hit(&scouts, p, busy),
+            (None, Some(p)) if !primary && !secondary && !opts.held => mpr::hit(&scouts, p, busy),
             _ => None,
         };
         self.paint(ui, &map, vol, &grid, state, opts, ev.hover.filter(|_| hot.is_none()));
@@ -1054,7 +1057,10 @@ impl SliceView {
         }
         // Above the slice position in the bottom left corner.
         let key = (volume_id(vol), vol.range.0.to_bits(), vol.range.1.to_bits());
-        histogram::show(ui, response.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.nav.windowing());
+        // (And above the opacity slider, while two images are blended.)
+        let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
+        let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
+        histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
         SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, map }
     }
 

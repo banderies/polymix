@@ -850,7 +850,7 @@ impl Drawn {
         for (k, &p) in self.handles.iter().enumerate() {
             // (An arrow's head marks that end.)
             if !(k == 0 && self.head.is_some()) {
-                painter.circle_filled(p, if hot == Some(k) { 5.0 } else { 2.5 }, colour);
+                painter.circle_filled(p, if hot == Some(k) { 5.0 } else if width >= SELECTED_WIDTH { 4.0 } else { 2.5 }, colour);
             }
         }
         if !text.is_empty() {
@@ -923,6 +923,9 @@ pub struct Measurements {
     /// What is under the pointer: a measurement, and which of its points.
     hot: Option<(usize, Option<usize>)>,
     grab: Option<Grab>,
+    /// The one clicked or drawn last, which Backspace deletes, and whether a view shows it.
+    selected: Option<usize>,
+    seen: bool,
     /// The view the pointer was over.
     over: Option<ViewMap>,
     /// Right-clicked: its menu, and where.
@@ -944,6 +947,8 @@ struct Typing {
 
 const COLOUR: Color32 = Color32::from_rgb(120, 220, 255);
 const HOT: Color32 = Color32::from_rgb(255, 230, 120);
+/// Lines of the one selected.
+const SELECTED_WIDTH: f32 = 2.5;
 /// A press that moves less than this (points) is a click.
 const STILL: f32 = 4.0;
 
@@ -951,6 +956,7 @@ impl Measurements {
     pub fn choose(&mut self, tool: Option<MeasureTool>) {
         if tool != self.tool {
             self.drop_pending();
+            self.selected = None;
         }
         self.used |= tool.is_some();
         self.tool = tool;
@@ -972,7 +978,31 @@ impl Measurements {
         if k < self.items.len() {
             self.items.remove(k);
         }
-        (self.hot, self.grab, self.menu, self.typing, self.open) = (None, None, None, None, None);
+        (self.hot, self.grab, self.menu, self.typing, self.open, self.selected) = (None, None, None, None, None, None);
+    }
+
+    /// The measurement selected (an index into `items`).
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Backspace or Delete: drop the measurement being made, or delete the one selected (only
+    /// while a view shows it).
+    pub fn delete_key(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let any = self.selected.is_some_and(|k| self.seen && k < self.items.len());
+        if (!any && self.pending.is_empty()) || self.grab.is_some() || self.stroke.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace) | i.consume_key(Modifiers::NONE, Key::Delete)) {
+            return;
+        }
+        // (Cobb's last line waits for the next one: that is not a measurement begun.)
+        let begun = !self.pending.is_empty() && !(self.tool == Some(MeasureTool::Cobb) && self.pending.len() == 2 && any);
+        self.drop_pending();
+        if let Some(k) = self.selected.filter(|_| any && !begun) {
+            self.remove(k);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -1009,6 +1039,11 @@ impl Measurements {
         self.tool.is_some() || self.grab.is_some() || (free && self.hot.is_some())
     }
 
+    /// The pointer is on a measurement, or drags one.
+    pub fn on_one(&self) -> bool {
+        self.hot.is_some() || self.grab.is_some()
+    }
+
     /// The left button's clicks and drags in the views, for the tool in use or a measurement
     /// grabbed, and right clicks on measurements.
     pub fn input(&mut self, vol: &LoadedVolume, responses: &[(Plane, SliceResponse)]) {
@@ -1018,7 +1053,12 @@ impl Measurements {
         for (_, r) in responses.iter().filter(|(_, r)| r.response.secondary_clicked()) {
             if let Some(p) = r.response.interact_pointer_pos() {
                 self.menu = self.at(vol, &r.map, p, false).map(|(k, _)| (k, p, ctx.cumulative_frame_nr()));
+                self.selected = self.menu.map(|m| m.0);
             }
+        }
+        // A press selects the one under it, or none.
+        if ctx.input(|i| i.pointer.primary_pressed()) && responses.iter().any(|(_, r)| r.response.is_pointer_button_down_on()) {
+            self.selected = self.hot.map(|h| h.0);
         }
         let dragged = responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v)));
         let clicked = responses.iter().find_map(|(_, r)| r.clicked_voxel.map(|v| (r.map, v)));
@@ -1135,6 +1175,14 @@ impl Measurements {
                 return;
             }
         }
+        // A click on one already there selects it, but for the tools that need no more than a
+        // click (which may mark something on a line).
+        if let (Some((map, v)), true, false) = (clicked, self.pending.is_empty(), matches!(tool, MeasureTool::Point | MeasureTool::Text)) {
+            if let Some((k, _)) = self.at(vol, &map, map.project(v).0, false) {
+                self.selected = Some(k);
+                return;
+            }
+        }
         if let (Some((map, v)), false) = (clicked, tool.freehand()) {
             self.on(&map);
             self.push(vol, tool, &map, v, false);
@@ -1187,6 +1235,7 @@ impl Measurements {
             m.rings.push(points.len());
             m.points.extend(points);
             m.evaluate(vol);
+            self.selected = self.open;
             return;
         }
         self.items.push(match &map.oblique {
@@ -1194,6 +1243,7 @@ impl Measurements {
             None => measure(vol, tool, map.plane, map.slice, points),
         });
         let k = self.items.len() - 1;
+        self.selected = Some(k);
         if tool == MeasureTool::Freehand3d {
             self.open = Some(k);
         }
@@ -1215,12 +1265,13 @@ impl Measurements {
             }
             return true;
         }
-        self.drop_pending()
+        self.drop_pending() || (self.tool.is_none() && self.selected.take().is_some())
     }
 
     /// Draw the measurements on the views showing their slices, and the one being made; and
     /// the menu and the text field of the one they are open for.
     pub fn paint(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], pointer: Option<Pos2>) {
+        self.seen = false;
         if self.hidden {
             (self.menu, self.hot) = (None, None);
             return;
@@ -1232,9 +1283,11 @@ impl Measurements {
             for (k, item) in self.items.iter().enumerate() {
                 let Some((d, off)) = item.shape(vol, m) else { continue };
                 let hot = hot.filter(|h| h.0 == k && off <= 0.5);
-                let colour = if hot.is_some() { HOT } else { COLOUR };
+                let selected = self.selected == Some(k);
+                self.seen |= selected;
+                let colour = if hot.is_some() || selected { HOT } else { COLOUR };
                 let text = if self.typing.as_ref().is_some_and(|t| t.item == k) { String::new() } else { item.lines() };
-                d.paint(&painter, &text, if off <= 0.5 { colour } else { colour.gamma_multiply(0.4) }, 1.5, hot.and_then(|h| h.1));
+                d.paint(&painter, &text, if off <= 0.5 { colour } else { colour.gamma_multiply(0.4) }, if selected { SELECTED_WIDTH } else { 1.5 }, hot.and_then(|h| h.1));
             }
             self.paint_draft(&painter, vol, m, pointer.filter(|p| m.rect.contains(*p)));
         }
@@ -1331,7 +1384,7 @@ impl Measurements {
                     ui.ctx().copy_text(format!("{}\t{}\t{}", m.tool.label(), m.place(), m.text()));
                     close = true;
                 }
-                delete = ui.button("Delete").clicked();
+                delete = ui.button("Delete").on_hover_text("Or Backspace, while it is selected").clicked();
             });
         });
         // A press anywhere else closes it.
@@ -1435,7 +1488,7 @@ impl Measurements {
             }
         })
         .response
-        .on_hover_text("Distances, angles, regions of interest and annotations, drawn in the slice views. Drag their ends to change them; right-click one for more");
+        .on_hover_text("Distances, angles, regions of interest and annotations, drawn in the slice views. Drag their ends to change them; click one and press Backspace to delete it; right-click for more");
     }
 
     /// The list of measurements, each with a button to remove it; Copy puts them on the
@@ -1446,7 +1499,7 @@ impl Measurements {
             ui.weak("Measure ▾ (in the toolbar) has distances, angles, regions of interest and annotations for the slice views.");
             return None;
         }
-        let (mut remove, mut go) = (None, None);
+        let (mut remove, mut go, mut select) = (None, None, None);
         for (k, m) in self.items.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui.small_button("×").on_hover_text("Delete it").clicked() {
@@ -1454,7 +1507,10 @@ impl Measurements {
                 }
                 let text = m.text();
                 let line = format!("{} · {}{}{text}", m.tool.label(), m.place(), if text.is_empty() { "" } else { ": " });
-                if ui.add(egui::Label::new(line).wrap().sense(egui::Sense::click())).on_hover_text("Click: go to it").clicked() {
+                let line = egui::RichText::new(line);
+                let line = if self.selected == Some(k) { line.strong() } else { line };
+                if ui.add(egui::Label::new(line).wrap().sense(egui::Sense::click())).on_hover_text("Click: go to it and select it (Backspace deletes it)").clicked() {
+                    select = Some(k);
                     // (Points beside a turned plane's image are outside it.)
                     let last = DVec3::from(dims.map(|n| n as f64 - 1.0));
                     let inside = |p: &&DVec3| p.cmpge(DVec3::ZERO).all() && p.cmple(last).all();
@@ -1462,6 +1518,7 @@ impl Measurements {
                 }
             });
         }
+        self.selected = select.or(self.selected);
         if let Some(k) = remove {
             self.remove(k);
         }
@@ -1481,7 +1538,7 @@ impl Measurements {
     pub fn mouse_hint(&self) -> Option<&'static str> {
         match (self.tool, self.hot) {
             (Some(t), _) => Some(t.hint()),
-            (None, Some(_)) => Some("Drag: move it (or the end under the pointer) · Right-click: show on all slices, text, delete"),
+            (None, Some(_)) => Some("Click: select it (Backspace deletes it) · Drag: move it, or the end under the pointer · Right-click: more"),
             _ => None,
         }
     }
@@ -1752,6 +1809,7 @@ mod tests {
             let input = egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))), events, ..Default::default() };
             let ctx = self.ctx.clone();
             let _ = ctx.run_ui(input, |ui| {
+                self.m.delete_key(ui.ctx());
                 let left = self.m.takes_left(ui.ctx(), &self.vol, true);
                 let opts = SliceOptions { left_drag_scrolls: !left, ..Default::default() };
                 let r = self.view.ui(ui, &self.vol, &mut self.state, None, &opts);
@@ -1898,6 +1956,74 @@ mod tests {
         b.frame(vec![Bench::press(q, egui::PointerButton::Primary, false)]);
         b.frame(vec![]);
         assert_eq!(b.m.items.len(), 2);
+    }
+
+    #[test]
+    fn the_one_selected_is_deleted_by_backspace() {
+        let mut b = Bench::new();
+        b.frame(vec![]);
+        let backspace = |b: &mut Bench| {
+            for pressed in [true, false] {
+                b.frame(vec![egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+            }
+        };
+        b.m.choose(Some(MeasureTool::Ruler));
+        for y in [10.0, 20.0, 30.0, 40.0] {
+            b.drag(&[(10.0, y), (30.0, y)]);
+        }
+        let ys = |b: &Bench| b.m.items.iter().map(|m| m.points[0].y.round() as i32).collect::<Vec<_>>();
+        // What was just drawn; then nothing is selected any more.
+        assert_eq!(b.m.selected(), Some(3));
+        backspace(&mut b);
+        backspace(&mut b);
+        assert_eq!(ys(&b), [10, 20, 30]);
+        // One clicked while the tool is in use: no point is placed.
+        b.click(20.0, 10.0);
+        assert_eq!((b.m.selected(), b.m.pending.len()), (Some(0), 0));
+        // A line begun goes first, without the one selected.
+        b.click(45.0, 50.0);
+        assert_eq!((b.m.selected(), b.m.pending.len()), (None, 1));
+        backspace(&mut b);
+        assert_eq!((ys(&b).len(), b.m.pending.len()), (3, 0));
+        // Without a tool: a click on it selects and moves nothing; elsewhere it deselects.
+        b.m.choose(None);
+        let cursor = b.state.cursor;
+        b.click(20.0, 20.0);
+        assert_eq!((b.m.selected(), b.state.cursor), (Some(1), cursor));
+        b.click(50.0, 50.0);
+        assert_eq!(b.m.selected(), None);
+        b.click(20.0, 20.0);
+        // Not while no view shows it, or everything over the images is hidden.
+        let z = b.state.cursor.z;
+        b.state.cursor.z += 9.0;
+        b.frame(vec![]);
+        backspace(&mut b);
+        b.state.cursor.z = z;
+        b.m.hidden = true;
+        b.frame(vec![]);
+        backspace(&mut b);
+        b.m.hidden = false;
+        b.frame(vec![]);
+        assert_eq!(ys(&b), [10, 20, 30]);
+        backspace(&mut b);
+        assert_eq!(ys(&b), [10, 30]);
+        // Esc deselects.
+        b.click(20.0, 30.0);
+        assert!(b.m.cancel_pending() && b.m.selected().is_none() && !b.m.cancel_pending());
+        // In a text being typed it takes a letter, not the annotation.
+        b.m.choose(Some(MeasureTool::Text));
+        b.click(50.0, 20.0);
+        b.frame(vec![egui::Event::Text("PICA".into())]);
+        backspace(&mut b);
+        b.click(50.0, 40.0);
+        assert_eq!(b.m.items[2].note, "PIC");
+        // Cobb's angle just drawn goes with the line waiting for the next.
+        b.m.choose(Some(MeasureTool::Cobb));
+        b.drag(&[(5.0, 45.0), (25.0, 48.0)]);
+        b.drag(&[(5.0, 50.0), (25.0, 58.0)]);
+        let n = b.m.items.len();
+        backspace(&mut b);
+        assert_eq!((b.m.items.len(), b.m.pending.len()), (n - 1, 0));
     }
 
     #[test]

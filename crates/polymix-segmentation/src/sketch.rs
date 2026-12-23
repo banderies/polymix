@@ -536,10 +536,14 @@ impl SegmentationWorkspace {
         // slices.
         for m in maps {
             let painter = ui.painter_at(m.rect);
-            for p in &self.markers {
-                let (at, off) = m.project(*p);
+            for (k, p) in self.markers.iter().enumerate() {
+                let (p, out) = self.points.shown(crate::points::Set::Markers, k, *p);
+                let (at, off) = m.project(p);
                 if off.abs() <= 3.0 {
                     let (r, c) = if off.abs() <= 0.5 { (4.0, LINE) } else { (2.5, LINE.gamma_multiply(0.45)) };
+                    if out && off.abs() <= 0.5 {
+                        crate::points::ring(&painter, at, r);
+                    }
                     painter.circle_filled(at, r, c);
                 }
             }
