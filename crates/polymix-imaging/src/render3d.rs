@@ -482,14 +482,25 @@ impl VolumeView3d {
         if let Some(d) = self.navigate(ui, &r, vol) {
             state.window = crate::nav::drag_window(state.window, d);
         }
-        let Some(rs) = render_state else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
-            return r;
-        };
+        let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
+        match render_state {
+            Some(rs) => self.cast(ui, rs, vol, state, labels, over, rect, bg),
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
+            }
+        }
+        self.controls(ui, rect, vol, state, has_labels);
+        let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
+        crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
+        r
+    }
+
+    /// Have the GPU cast the volume into `rect`, and `over` over it.
+    #[allow(clippy::too_many_arguments)]
+    fn cast(&mut self, ui: &egui::Ui, rs: &egui_wgpu::RenderState, vol: &Arc<LoadedVolume>, state: &ViewState, labels: Option<&LabelOverlay>, over: Option<Over>, rect: Rect, bg: Color32) {
         let up = self.sync(rs, vol, labels);
         // Without cached frames to blend, the one that shows more is shown.
         let over = over.map(|o| Over { opacity: if up.offscreen { o.opacity.clamp(0.0, 1.0) } else { o.opacity.round() }, ..o });
-        let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
         let over = over.filter(|o| o.opacity > 0.0);
         let mut uniforms = self.uniforms(vol, state, labels, rect, bg, &up);
         // While the view moves (turned, panned, zoomed, windowed), a MIP takes fewer samples and
@@ -524,10 +535,6 @@ impl VolumeView3d {
             }
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw { id: v.id, rect, uniforms, half, opacity: o.opacity }));
         }
-        self.controls(ui, rect, vol, has_labels);
-        let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
-        crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
-        r
     }
 
     /// Pixels per texel (along the volume's finest axis) at the camera's target, in a view
@@ -832,7 +839,7 @@ impl VolumeView3d {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect, vol: &LoadedVolume, has_labels: bool) {
+    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect, vol: &LoadedVolume, state: &ViewState, has_labels: bool) {
         let bar = Rect::from_min_size(rect.min + egui::vec2(6.0, 6.0), egui::vec2(rect.width() - 12.0, 22.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("volume3d.controls", self.id)));
         egui::ComboBox::from_id_salt(("volume3d.mode", self.id)).selected_text(self.mode.label()).width(80.0).show_ui(&mut child, |ui| {
@@ -843,7 +850,8 @@ impl VolumeView3d {
         match self.mode {
             Mode3d::Surface => {
                 let (lo, hi) = (vol.range.0 as f64, vol.range.1 as f64);
-                let mut t = self.threshold.unwrap_or((lo + hi) * 0.5);
+                // (The one in use: the window's centre until another is chosen.)
+                let mut t = self.threshold.unwrap_or(state.window.0).clamp(lo, hi);
                 let speed = ((hi - lo) / 500.0).max(1e-6);
                 if child.add(egui::DragValue::new(&mut t).range(lo..=hi).speed(speed).prefix("threshold ")).changed() {
                     self.threshold = Some(t);
@@ -1134,6 +1142,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// The texts drawn in `out`.
+    fn texts(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect()
+    }
+
+    /// The threshold shown is the one the picture uses: the window's centre until another is
+    /// chosen, whatever the volume's range.
+    #[test]
+    fn the_threshold_shown_is_the_one_in_use() {
+        let g = mm_volume::geometry::Geometry::from_axes([8, 8, 8, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = Arc::new(LoadedVolume::from_values("t", [8, 8, 8], (0..512).map(|n| n as f32).collect(), g));
+        let mut state = ViewState::new(&vol);
+        state.window = (90.0, 60.0);
+        let mut view = VolumeView3d::new();
+        view.mode = Mode3d::Surface;
+        let ctx = egui::Context::default();
+        let frame = |view: &mut VolumeView3d, state: &mut ViewState| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+            texts(&ctx.run_ui(input, |ui| {
+                view.ui(ui, None, &vol, state, None);
+            }))
+        };
+        frame(&mut view, &mut state);
+        let shown = frame(&mut view, &mut state);
+        assert!(shown.join("").contains("threshold 90"), "{shown:?}");
+        view.threshold = Some(40.0);
+        let shown = frame(&mut view, &mut state);
+        assert!(shown.join("").contains("threshold 40"), "{shown:?}");
+    }
 
     #[test]
     fn picking_finds_the_surface_or_segment_under_the_pointer() {

@@ -14,7 +14,7 @@ smallvec = { version = "1.15", features = ["union", "const_generics"] }
 anyhow = "1"
 thiserror = "2"
 egui = "0.37"
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "persistence", "system_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "persistence", "system_fonts", "clipboard"] }
 log = "0.4"
 
 [profile.dev]

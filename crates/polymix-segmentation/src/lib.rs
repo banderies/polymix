@@ -2254,8 +2254,10 @@ impl SegmentationWorkspace {
         self.input_3d(vol, effect, picked, stroking, clicked, &ctx);
         if rect.is_positive() {
             self.paint_points_3d(ui, vol, rect);
-            // The centerline, over it.
-            self.paint_vessels(ui, &[], Some(rect));
+            // The centerline, over it (it goes with the rest of what is drawn over the images).
+            if self.info {
+                self.paint_vessels(ui, &[], Some(rect));
+            }
         }
         toggle
     }
