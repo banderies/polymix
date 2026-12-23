@@ -677,6 +677,18 @@ mod tests {
     }
 
     #[test]
+    fn there_is_one_picture_menu_in_every_look_and_layout() {
+        for look in Look::ALL {
+            let mut r = Rig::new(look);
+            for paired in [false, true] {
+                r.ws.set_side_by_side(paired).unwrap();
+                r.idle(3);
+                assert_eq!(r.texts().iter().filter(|t| t.0 == "      ▾").count(), 1, "{look:?}, paired {paired}");
+            }
+        }
+    }
+
+    #[test]
     fn the_menu_stays_open_while_choosing_and_the_cameras_are_on_the_views() {
         for look in Look::ALL {
             let mut r = Rig::new(look);
@@ -911,11 +923,15 @@ mod tests {
             assert_eq!(crate::picture::tests::read(&r.dirs[0].join(pictures::FOLDER).join("___ T1 vessel.png")), size(view), "{what}");
             let all: Vec<&String> = r.parts.iter().flat_map(|p| &p.1).collect();
             assert!(all.iter().all(|t| !t.contains("Smith") && !read(t) && !slider(t)), "{what}: {all:?}");
-            assert_eq!(r.parts.len(), if both { 5 } else { 3 }, "{what}");
+            // (With the result of the narrowing selected over them.)
+            assert_eq!(r.parts.len(), if both { 6 } else { 4 }, "{what}");
             for (name, over) in &r.parts {
                 let has = |t: &str| over.iter().any(|o| o.contains(t));
                 assert!(has("N"), "{what}, {name}: the narrowing: {over:?}");
-                if name == "graph" {
+                if name == "result" {
+                    assert!(has(" % by diameter"), "{what}: {over:?}");
+                }
+                if ["graph", "result"].contains(&name.as_str()) {
                     continue;
                 }
                 let scan = if name.ends_with('2') { "2 · \u{2022}\u{2022}\u{2022} CBCT" } else { "1 · \u{2022}\u{2022}\u{2022} T1" };

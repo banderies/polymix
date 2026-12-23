@@ -586,13 +586,13 @@ pub(crate) fn shadowed(painter: &egui::Painter, at: egui::Pos2, text: std::sync:
     rect
 }
 
-/// Draw `corner` over the slice view that fills `view` (after it: the slider takes the pointer
-/// before the view does). Sliding right shows more of the second image; the wheel slides it, and
-/// a double-click sets half and half. Returns whether the fade changed.
-pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner) -> bool {
-    use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke};
-    let painter = ui.painter_at(view);
+/// Where the names of `corner` go in `view`, and its slider where there is room for one.
+type Laid = (Vec<(egui::Pos2, std::sync::Arc<egui::Galley>, Color32)>, Option<egui::Rect>);
+
+fn laid(painter: &egui::Painter, view: egui::Rect, corner: &Corner) -> Laid {
+    use egui::{pos2, vec2, FontId, Rect};
     let mut y = view.top() + 25.0;
+    let mut names = Vec::new();
     for (name, shows) in corner.names {
         // In the left half: the patient's direction stands in the middle.
         let colour = Color32::from_gray(120).lerp_to_gamma(Color32::from_gray(220), shows.clamp(0.0, 1.0));
@@ -601,18 +601,37 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
         let galley = painter.layout_job(job);
         let at = pos2(view.left() + 8.0, y);
         y += galley.size().y + 1.0;
-        shadowed(&painter, at, galley, colour);
+        names.push((at, galley, colour));
     }
-    let Some(value) = corner.fade else { return false };
     // Above the slice's position, clear of the names and of the patient's direction halfway
     // down the left edge; its value stands to the right.
     let length = FADE_LENGTH.min(view.width() - 60.0);
     let rect = Rect::from_min_size(pos2(view.left() + 6.0, view.bottom() - FADE_ABOVE.max(corner.foot + FADE_CLEAR) - 22.0), vec2(length, 22.0));
-    if length < 36.0 || rect.top() < (y + 4.0).max(view.center().y + 10.0) {
-        return false;
+    let fits = length >= 36.0 && rect.top() >= (y + 4.0).max(view.center().y + 10.0);
+    (names, Some(rect).filter(|_| corner.fade.is_some() && fits))
+}
+
+/// What [`view_corner`] covers of `view`: each name, and the slider with its value.
+pub fn corner_covers(painter: &egui::Painter, view: egui::Rect, corner: &Corner) -> Vec<egui::Rect> {
+    let (names, slider) = laid(painter, view, corner);
+    // (Also in a picture, which leaves the slider out: the rest stands where it does on the screen.)
+    let slider = slider.map(|r| egui::Rect::from_min_max(r.min, r.max + egui::vec2(FADE_REACH - 6.0 - FADE_LENGTH, 0.0)));
+    names.iter().map(|(at, g, _)| egui::Rect::from_min_size(*at, g.size())).chain(slider).collect()
+}
+
+/// Draw `corner` over the slice view that fills `view` (after it: the slider takes the pointer
+/// before the view does). Sliding right shows more of the second image; the wheel slides it, and
+/// a double-click sets half and half. Returns whether the fade changed.
+pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner) -> bool {
+    use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke};
+    let painter = ui.painter_at(view);
+    let (names, slider) = laid(&painter, view, &corner);
+    for (at, galley, colour) in names {
+        shadowed(&painter, at, galley, colour);
     }
+    let (Some(value), Some(rect)) = (corner.fade, slider) else { return false };
     let response = ui.interact(rect, ui.scope_id().with(("view_fade", id)), Sense::click_and_drag());
-    let track = Rect::from_center_size(rect.center(), vec2(length - 14.0, 4.0));
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 14.0, 4.0));
     if corner.pictured {
         return false;
     }

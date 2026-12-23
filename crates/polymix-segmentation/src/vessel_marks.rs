@@ -490,6 +490,20 @@ impl SegmentationWorkspace {
         Ok(format!("{} ({}){other}{warned}", x.text(), x.details(i)))
     }
 
+    /// What the vessel view says of measuring along the vessel, and whether that is a result: of
+    /// the item selected, else what to do. `None` where nothing is or can be measured with a click.
+    pub(crate) fn mark_line(&self) -> Option<(String, bool)> {
+        let m = &self.vessels.marks;
+        if let Some((k, i)) = m.selected.and_then(|k| Some((k, m.items.get(k)?))).filter(|_| m.pending.is_empty()) {
+            let title = if i.kind == Kind::Narrowing { "Narrowing" } else { "Length" };
+            return Some((format!("{title}: {}", self.mark_text(k).unwrap_or_else(|e| e)), true));
+        }
+        // (Always something while there are points: the pictures below would jump at a press on one.)
+        let any = self.vessels.result.as_ref().is_some_and(|r| m.items.iter().any(|i| i.label == r.label));
+        let what = m.hint().or(any.then_some("Click a point of a measurement to read it here"))?;
+        Some((what.to_string(), false))
+    }
+
     /// The tools that measure along the vessel.
     pub(crate) fn mark_tools(&mut self, ui: &mut egui::Ui) {
         let label = self.vessels.result.as_ref().map(|r| r.label);
@@ -525,6 +539,7 @@ impl SegmentationWorkspace {
                 look::hint(ui, h);
             }
         }
+        let mask = self.pictures.mask.clone();
         let m = &mut self.vessels.marks;
         let (mut remove, mut go, mut find) = (None, None, None);
         for (k, r) in readings.iter().enumerate() {
@@ -536,7 +551,7 @@ impl SegmentationWorkspace {
                     remove = Some(k);
                 }
                 let title = if i.kind == Kind::Narrowing { "Narrowing" } else { "Length" };
-                let note = if i.note.is_empty() { String::new() } else { format!(" “{}”", i.note) };
+                let note = if i.note.is_empty() { String::new() } else { format!(" “{}”", mask(&i.note)) };
                 let (text, grey) = match &r.found {
                     Ok(x) => (format!("{title}{note}: {}", x.text()), false),
                     Err(why) => (format!("{title}{note}: {why}"), true),
@@ -608,10 +623,16 @@ impl SegmentationWorkspace {
                 (m.rule, m.of, m.average_mm) = (i.rule, i.of, i.average_mm);
             }
             let i = &mut m.items[k];
-            ui.add(egui::TextEdit::singleline(&mut i.note).hint_text("A text for it").desired_width(180.0));
+            // (Masked until it is typed in, as in the row above.)
+            let id = ui.scope_id().with(("segmentation.marks.text", k));
+            let typing = ui.memory(|m| m.has_focus(id));
+            let mut text = if typing { i.note.clone() } else { mask(&i.note) };
+            if ui.add(egui::TextEdit::singleline(&mut text).id(id).hint_text("A text for it").desired_width(180.0)).changed() && typing {
+                i.note = text;
+            }
         }
         if !readings.is_empty() && ui.button("Copy measurements").on_hover_text("What is measured along the vessel, one row each, as CSV").clicked() {
-            ui.ctx().copy_text(csv(&m.items, &readings));
+            ui.ctx().copy_text(csv(&m.items, &readings, &*mask));
         }
         if let Some(k) = remove {
             m.remove(k);
@@ -662,8 +683,8 @@ pub(crate) fn of_key(d: DiameterOf) -> &'static str {
     if d == DiameterOf::Equivalent { "equivalent" } else { "smallest" }
 }
 
-/// One row for each item: no scan's name.
-fn csv(items: &[Item], readings: &[Reading]) -> String {
+/// One row for each item: no scan's name, and `mask` takes patients' names out of the texts.
+fn csv(items: &[Item], readings: &[Reading], mask: &dyn Fn(&str) -> String) -> String {
     let mut out = String::from("kind,text,point_1_mm,point_2_mm,point_3_mm,diameter_mm,reference_diameter_mm,area_mm2,reference_area_mm2,narrowing_diameter_percent,narrowing_area_percent,reference_rule,diameter,averaged_over_mm,length_mm,straight_mm,diameter_min_mm,diameter_max_mm,diameter_mean_mm,why_not\n");
     for (i, r) in items.iter().zip(readings) {
         let number = |x: Option<f64>| x.filter(|x| x.is_finite()).map_or(String::new(), |x| format!("{x:.4}"));
@@ -673,7 +694,7 @@ fn csv(items: &[Item], readings: &[Reading]) -> String {
             Ok(Measured::Length(s)) => (None, Some(s)),
             Err(_) => (None, None),
         };
-        let mut row = vec![i.kind.key().to_string(), text(&i.note)];
+        let mut row = vec![i.kind.key().to_string(), text(&mask(&i.note))];
         row.extend((0..3).map(|k| number(r.places.get(k).copied().flatten())));
         row.extend([n.map(|n| n.diameter_mm), n.map(|n| n.reference_diameter_mm), n.map(|n| n.area_mm2), n.map(|n| n.reference_area_mm2), n.map(|n| n.diameter_percent), n.map(|n| n.area_percent)].map(number));
         let narrowing = i.kind == Kind::Narrowing;
@@ -1168,11 +1189,34 @@ mod tests {
         act(&mut ws, &ctx, "measure_along", json!({"remove": 0})).unwrap();
         assert_eq!(ws.vessels.marks.items.len(), 3);
         // As a table: a row each, the numbers those of the list.
-        let table = csv(&ws.vessels.marks.items, &ws.read_marks(&None));
+        let table = csv(&ws.vessels.marks.items, &ws.read_marks(&None), &|s| s.to_string());
         let rows: Vec<Vec<&str>> = table.lines().map(|l| l.split(',').collect()).collect();
         assert!(rows.len() == 4 && rows.iter().all(|r| r.len() == rows[0].len()), "{table}");
         assert!((rows[1][9].parse::<f64>().unwrap() - narrowing(&ws, 0).diameter_percent).abs() < 1e-3);
         act(&mut ws, &ctx, "measure_along", json!({"clear": true})).unwrap();
         assert!(ws.vessels.marks.items.is_empty());
+    }
+
+    #[test]
+    fn a_text_typed_at_a_measurement_is_masked_with_identifiers_hidden() {
+        let ctx = Context::default();
+        let (mut ws, at) = narrowed(&ctx);
+        ws.set_name_mask(std::sync::Arc::new(|s| s.replace("DOE", "\u{2022}")), true);
+        let (n, a) = (at(&ws, 38.0), at(&ws, 48.0));
+        ws.add_mark(Kind::Narrowing, &[n, a]).unwrap();
+        ws.vessels.marks.items[0].note = "DOE stenosis".into();
+        let shown = frame(&mut ws, &ctx, vec![]);
+        // (In its row and in its field.)
+        assert_eq!(shown.iter().filter(|t| t.0.contains("\u{2022} stenosis")).count(), 2, "{shown:?}");
+        assert!(!shown.iter().any(|t| t.0.contains("DOE")), "{shown:?}");
+        let table = csv(&ws.vessels.marks.items, &ws.read_marks(&None), &*ws.pictures.mask.clone());
+        assert!(table.contains("\u{2022} stenosis") && !table.contains("DOE"), "{table}");
+        // Typed in, it is what was written, and what is typed is kept.
+        click(&mut ws, &ctx, "\u{2022} stenosis");
+        let typing = frame(&mut ws, &ctx, vec![]);
+        assert!(typing.iter().any(|t| t.0 == "DOE stenosis"), "{typing:?}");
+        frame(&mut ws, &ctx, vec![Event::Text("!".into())]);
+        let note = &ws.vessels.marks.items[0].note;
+        assert!(note.contains("DOE") && note.contains('!') && !note.contains('\u{2022}'), "{note}");
     }
 }

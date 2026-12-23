@@ -35,6 +35,8 @@ const GRAPH_FROM: f32 = 150.0;
 const CURVED_FROM: f32 = 90.0;
 /// The straightened vessel's share of the width beside the curved view.
 const LUMEN_WIDE: f32 = 0.62;
+/// The row over the pictures with what is measured.
+const RESULT: f32 = 18.0;
 /// How near the pointer has to be to a point of a measurement to take it, in points.
 const NEAR_MARK: f32 = 8.0;
 
@@ -219,24 +221,27 @@ impl Pane {
     }
 }
 
-/// Text over a picture, on a dark ground so that it is read on any image. Where it stands.
-fn written(painter: &egui::Painter, at: Pos2, anchor: Align2, text: impl Into<String>, colour: Color32) -> Rect {
-    written_clear(painter, at, anchor, text, colour, &[])
-}
-
-/// [`written`], in as many lines higher as keep it off what stands at `taken`.
-fn written_clear(painter: &egui::Painter, at: Pos2, anchor: Align2, text: impl Into<String>, colour: Color32, taken: &[Rect]) -> Rect {
+/// Text over a picture, on a dark ground so that it is read on any image: at the first of
+/// `places` where it stands clear of what is `taken` already, which it then is too. In none of
+/// them it is left out.
+fn written(painter: &egui::Painter, places: &[(Pos2, Align2)], text: impl Into<String>, colour: Color32, taken: &mut Vec<Rect>) -> Option<Rect> {
     let galley = painter.layout_no_wrap(text.into(), FontId::proportional(12.0), colour);
     let clip = painter.clip_rect();
-    let mut of = anchor.anchor_size(at, galley.size());
-    // (Within the view, whatever it stands beside.)
-    of = of.translate(vec2((clip.left() + 3.0 - of.left()).max(0.0) + (clip.right() - 3.0 - of.right()).min(0.0), 0.0));
-    while taken.iter().any(|t| t.expand(2.0).intersects(of)) && of.top() - of.height() > clip.top() {
-        of = of.translate(vec2(0.0, -of.height()));
-    }
+    let at = places.iter().map(|(at, anchor)| {
+        let of = anchor.anchor_size(*at, galley.size());
+        // (Within the view, whatever it stands beside.)
+        of.translate(vec2((clip.left() + 3.0 - of.left()).max(0.0) + (clip.right() - 3.0 - of.right()).min(0.0), 0.0))
+    });
+    let of = at.into_iter().find(|of| clip.expand(1.0).contains_rect(*of) && clear(*of, taken))?;
     painter.rect_filled(of.expand2(vec2(2.0, 0.0)), 2.0, Color32::from_black_alpha(150));
     painter.galley(of.min, galley, colour);
-    of
+    taken.push(of);
+    Some(of)
+}
+
+/// `r` is not on, nor right beside, anything `taken`.
+fn clear(r: Rect, taken: &[Rect]) -> bool {
+    !taken.iter().any(|t| t.expand2(vec2(3.0, 1.0)).intersects(r))
 }
 
 /// A ring seen on bright and on dark.
@@ -258,6 +263,8 @@ struct Over {
     window: (f64, f64),
     /// What is measured at the place shown, for one of the pictures.
     says: Option<String>,
+    /// Where the names and the slider go.
+    taken: Vec<Rect>,
 }
 
 impl SegmentationWorkspace {
@@ -398,6 +405,21 @@ impl SegmentationWorkspace {
             }
             if self.vessels.path.is_none() {
                 return self.pane_empty(ui, body);
+            }
+            self.pane.view = body;
+            // (A picture of the images alone has nothing measured in it.)
+            let line = self.mark_line().filter(|_| self.pictures.snaps.info(true));
+            let row = if line.is_some() && body.height() > 4.0 * RESULT { RESULT } else { 0.0 };
+            let (above, body) = body.split_top_bottom_at_y(body.top() + row);
+            // (What to do next is not for a picture.)
+            if let Some((line, _)) = line.filter(|(_, result)| row > 0.0 && (*result || !self.pictured())) {
+                self.pane.seen("result", above);
+                let label = egui::Label::new(RichText::new(line).size(12.0).color(MARK)).truncate();
+                let within = egui::UiBuilder::new().max_rect(above.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center));
+                ui.scope_builder(within, |ui| {
+                    ui.shrink_clip_rect(above);
+                    ui.add(label);
+                });
             }
             self.pane_pictures(ui, body);
         });
@@ -576,8 +598,12 @@ impl SegmentationWorkspace {
             ("This path is too short to be shown: choose another branch".to_string(), None)
         } else if other {
             (format!("The centerline is scan {}'s: switch to it to see both scans along it", 2 - n), Some(format!("Switch to scan {}", 2 - n)))
+        } else if !self.seg.as_mut().is_some_and(|s| s.counts()[1..].iter().any(|n| *n > 0)) {
+            ("Segment the vessel first (for example with Threshold or Guided vessel), then extract its centerline here".to_string(), None)
+        } else if self.seg.as_ref().is_none_or(|s| s.selected_segment().is_none()) {
+            ("Select the vessel's segment in the list, then extract its centerline here".to_string(), None)
         } else {
-            ("Extract a centerline (Centerline section)".to_string(), Some("Extract centerline".to_string()))
+            ("Extract the centerline of the segment selected".to_string(), Some("Extract centerline".to_string()))
         };
         // (Behind the text and the button: the other views come back from here too.)
         if ui.interact(body, egui::Id::unique("segmentation.vessel_pane.empty"), egui::Sense::click()).double_clicked() {
@@ -664,7 +690,6 @@ impl SegmentationWorkspace {
     /// The pictures and the graph, the mouse in them, and what is drawn over them.
     fn pane_pictures(&mut self, ui: &mut egui::Ui, body: Rect) {
         let Some(grids) = self.pane_grids(ui.ctx()) else { return };
-        self.pane.view = body;
         let here = self.scans.editing_second as usize;
         let both = self.pane.both && self.scan_pair().is_some();
         let sides = if both { vec![0, 1] } else { vec![here] };
@@ -726,14 +751,16 @@ impl SegmentationWorkspace {
             let window = state.map(|s| s.window).unwrap_or_default();
             let place = Some(self.vessels.s).filter(|_| !self.vessels.away);
             let says = place.filter(|_| row == 0 && what.track.is_none()).map(|s| self.place_text(s));
-            if info {
-                self.paint_strip(ui, &r.map, what, &readings, &Over { window, says });
-            } else {
+            if !info {
                 // (A picture of the images alone.)
                 names.clear();
             }
             // (Right of the letter at the left edge; the names start lower in a slice view.)
             let corner = Rect::from_min_max(r.map.rect.min + vec2(14.0, -19.0), r.map.rect.max);
+            if info {
+                let taken = layers::corner_covers(ui.painter(), corner, &layers::Corner { names: &names, fade: fade.as_mut(), foot: 0.0, pictured });
+                self.paint_strip(ui, &r.map, what, &readings, &Over { window, says, taken });
+            }
             let clip = ui.clip_rect();
             ui.set_clip_rect(r.map.rect.intersect(clip));
             let changed = layers::view_corner(ui, &format!("vessel {} {n}", what.name), corner, layers::Corner { names: &names, fade: fade.as_mut(), foot: 0.0, pictured });
@@ -890,9 +917,9 @@ impl SegmentationWorkspace {
             let line: Vec<Pos2> = t.at.iter().map(|a| map.screen(a[1], a[2])).collect();
             painter.line(thinned(&line), Stroke::new(1.0, LINE.gamma_multiply(0.8)));
         }
-        self.paint_strip_marks(&painter, readings, what.track.is_some(), &|mm| what.on_line(map, mm));
         let place = Some(self.vessels.s).filter(|_| !self.vessels.away);
-        let mut taken = self.paint_letters(&painter, map, what, place);
+        let mut taken = over.taken.clone();
+        // (First the names and what is measured here: the rest gives way to them.)
         if let Some(s) = place {
             let c = what.on_line(map, s);
             // (Dark beside it: it crosses what is as bright.)
@@ -908,16 +935,20 @@ impl SegmentationWorkspace {
                 }
             }
             if let Some(text) = &over.says {
-                let right = c.x + 90.0 < map.rect.right();
-                let (at, anchor) = if right { (c.x + 5.0, Align2::LEFT_BOTTOM) } else { (c.x - 5.0, Align2::RIGHT_BOTTOM) };
-                taken.push(written(&painter, pos2(at, map.rect.bottom() - 3.0), anchor, text.clone(), Color32::WHITE));
+                let (right, left) = ((5.0, Align2::LEFT_BOTTOM), (-5.0, Align2::RIGHT_BOTTOM));
+                let sides = if c.x + 90.0 < map.rect.right() { [right, left] } else { [left, right] };
+                // (Higher where neither side is free.)
+                let places: Vec<_> = [3.0, 20.0, 37.0].iter().flat_map(|up| sides.map(|(x, anchor)| (pos2(c.x + x, map.rect.bottom() - up), anchor))).collect();
+                written(&painter, &places, text.clone(), Color32::WHITE, &mut taken);
             }
         }
-        self.paint_scale(&painter, map, over, &taken);
+        self.paint_letters(&painter, map, what, place, &mut taken);
+        self.paint_strip_marks(&painter, readings, what.track.is_some(), &|mm| what.on_line(map, mm), &mut taken);
+        self.paint_scale(&painter, map, over, &mut taken);
     }
 
     /// The points of what is measured along the vessel.
-    fn paint_strip_marks(&self, painter: &egui::Painter, readings: &[Reading], dots: bool, on_line: &dyn Fn(f64) -> Pos2) {
+    fn paint_strip_marks(&self, painter: &egui::Painter, readings: &[Reading], dots: bool, on_line: &dyn Fn(f64) -> Pos2, taken: &mut Vec<Rect>) {
         let Some(p) = &self.vessels.path else { return };
         for m in self.vessels.marks.in_graph(readings, p) {
             let c = on_line(m.mm);
@@ -928,17 +959,16 @@ impl SegmentationWorkspace {
                 }
                 painter.vline(c.x, egui::Rangef::new(c.y - 9.0, c.y + 9.0), Stroke::new(width + if m.selected { 1.0 } else { 0.0 }, colour));
             }
-            written(painter, c + vec2(0.0, -10.0), Align2::CENTER_BOTTOM, m.label, MARK);
+            written(painter, &[(c + vec2(0.0, -10.0), Align2::CENTER_BOTTOM), (c + vec2(0.0, 10.0), Align2::CENTER_TOP)], m.label, MARK, taken);
         }
     }
 
     /// The patient's directions at the top and the bottom: at the place shown, and at the ends of
-    /// what is seen of the vessel. (They are the same all along its course.) Where they stand.
-    fn paint_letters(&self, painter: &egui::Painter, map: &StripMap, what: &Shown, place: Option<f64>) -> Vec<Rect> {
-        let mut stand = Vec::new();
+    /// what is seen of the vessel. (They are the same all along its course.)
+    fn paint_letters(&self, painter: &egui::Painter, map: &StripMap, what: &Shown, place: Option<f64>, taken: &mut Vec<Rect>) {
         let seen = map.rect.intersect(map.image);
         if !seen.is_positive() {
-            return stand;
+            return;
         }
         let at_place = place.filter(|_| what.track.is_none()).map(|s| map.screen(s, 0.0).x - 5.0);
         // (Not one on the other.)
@@ -951,28 +981,37 @@ impl SegmentationWorkspace {
         for (x, anchor) in all.filter(|(x, _)| map.rect.x_range().contains(*x)) {
             let [top, bottom] = what.grid.letters(map.at(pos2(x, 0.0)).0);
             for (letter, y) in [(top, map.rect.top() + 11.0), (bottom, map.rect.bottom() - 11.0)] {
-                stand.push(written(painter, pos2(x, y), anchor, letter, Color32::from_gray(200)));
+                written(painter, &[(pos2(x, y), anchor)], letter, Color32::from_gray(200), taken);
             }
         }
-        stand
     }
 
-    /// Ten millimetres both ways, in the bottom right corner, and the window beside it.
-    fn paint_scale(&self, painter: &egui::Painter, map: &StripMap, over: &Over, taken: &[Rect]) {
+    /// Ten millimetres both ways, or fewer in a small view, at the bottom right, and the window
+    /// beside it: as far left as other writing asks for.
+    fn paint_scale(&self, painter: &egui::Painter, map: &StripMap, over: &Over, taken: &mut Vec<Rect>) {
         let k = map.points_per_mm();
         let most = 0.45 * map.rect.width().min(map.rect.height());
         let grey = Color32::from_gray(210);
         let mut left = map.rect.right() - 26.0;
-        if let Some(mm) = [10.0, 5.0, 2.0, 1.0].into_iter().find(|mm| mm * k <= most && mm * k > 6.0) {
-            let corner = map.rect.right_bottom() - vec2(26.0, 6.0);
-            let stroke = Stroke::new(1.5, grey);
-            painter.line_segment([corner, corner - vec2(mm * k, 0.0)], stroke);
-            painter.line_segment([corner, corner - vec2(0.0, mm * k)], stroke);
-            let of = written_clear(painter, corner - vec2(mm * k + 5.0, -3.0), Align2::RIGHT_BOTTOM, format!("{mm:.0} mm"), grey, taken);
+        let steps = |from: f32| (0..).map(move |n| from - 12.0 * n as f32).take_while(|x| *x > map.rect.left() + 20.0);
+        for mm in [10.0, 5.0, 2.0, 1.0].into_iter().filter(|mm| mm * k <= most && mm * k > 6.0) {
+            let lines = |x: f32| {
+                let corner = pos2(x, map.rect.bottom() - 6.0);
+                [corner - vec2(mm * k, 0.0), corner - vec2(0.0, mm * k)].map(|e| [corner, e])
+            };
+            let free = |x: &f32| lines(*x).iter().all(|l| clear(Rect::from_two_pos(l[0], l[1]), taken));
+            let places: Vec<_> = steps(left).filter(free).map(|x| (pos2(x - mm * k - 5.0, map.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM)).collect();
+            let Some(of) = written(painter, &places, format!("{mm:.0} mm"), grey, taken) else { continue };
+            for l in lines(of.right() + mm * k + 5.0) {
+                painter.line_segment(l, Stroke::new(1.5, grey));
+                taken.push(Rect::from_two_pos(l[0], l[1]));
+            }
             left = of.left() - 10.0;
+            break;
         }
         let (c, w) = over.window;
-        written_clear(painter, pos2(left, map.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, format!("W {w:.0}  L {c:.0}"), Color32::from_gray(170), taken);
+        let places: Vec<_> = steps(left).map(|x| (pos2(x, map.rect.bottom() - 3.0), Align2::RIGHT_BOTTOM)).collect();
+        written(painter, &places, format!("W {w:.0}  L {c:.0}"), Color32::from_gray(170), taken);
     }
 
     // ------------------------------------------------------------------ scripts, saving, agents
@@ -1497,6 +1536,80 @@ mod tests {
     }
 
     #[test]
+    fn what_is_measured_with_clicks_is_read_in_the_pane() {
+        for pair in [false, true] {
+            let mut rig = if pair { Rig::paired(PairLayout::Columns) } else { Rig::new() };
+            let length = rig.length();
+            let says = |rig: &Rig| rig.texts.iter().find(|t| rig.ws.pane.rects.iter().any(|r| r.0 == "result" && r.1.contains(t.1))).map(|t| t.0.clone());
+            assert_eq!(says(&rig), None);
+            rig.ws.vessels.marks.choose(Some(Kind::Narrowing));
+            rig.idle(2);
+            assert!(says(&rig).unwrap().starts_with("Click the narrow place"));
+            rig.click(rig.along(0, length * 0.5));
+            assert!(says(&rig).unwrap().starts_with("Click a normal place"));
+            rig.click(rig.along(0, length * 0.2));
+            let result = says(&rig).unwrap();
+            assert!(result.starts_with("Narrowing: ") && result.contains(" by diameter"), "{result}");
+            rig.ws.vessels.marks.choose(Some(Kind::Length));
+            rig.idle(1);
+            rig.click(rig.along(0, length * 0.3));
+            rig.click(rig.along(0, length * 0.7));
+            assert!(says(&rig).unwrap().starts_with("Length: ") && says(&rig).unwrap().contains(&format!("{:.1} mm", length * 0.4)), "{:?}", says(&rig));
+            // Dragged, it is read on; none selected, the pictures stay where they are.
+            rig.ws.vessels.marks.choose(None);
+            rig.idle(1);
+            let (a, b, at) = (rig.along(0, length * 0.7), rig.along(0, length * 0.8), rig.rect("lumen1"));
+            rig.point(a);
+            rig.press(a, Primary, true);
+            rig.point(a.lerp(b, 0.5));
+            rig.point(b);
+            rig.idle(1);
+            assert!(says(&rig).unwrap().contains(&format!("{:.1} mm", length * 0.5)), "{:?}", says(&rig));
+            rig.press(b, Primary, false);
+            rig.ws.vessels.marks.selected = None;
+            rig.idle(2);
+            assert!(says(&rig).unwrap().contains("to read it here") && rig.rect("lumen1") == at);
+        }
+    }
+
+    /// In narrow panes, with the slider and with points near the names.
+    #[test]
+    fn what_is_written_over_the_pictures_is_not_on_other_writing() {
+        let mut seen = 0;
+        for (size, look, pair) in [(vec2(1100.0, 760.0), Look::Workbench, true), (vec2(1100.0, 760.0), Look::Current, true), (vec2(900.0, 600.0), Look::Sections, false)] {
+            let mut rig = if pair { Rig::paired(PairLayout::Columns) } else { Rig::new() };
+            (rig.size, rig.ws.look.look) = (size, look);
+            let length = rig.length();
+            rig.ws.vessels.marks.choose(Some(Kind::Narrowing));
+            rig.idle(3);
+            for part in [0.5, 0.06, 0.9] {
+                rig.click(rig.along(0, length * part));
+            }
+            rig.ws.vessels.marks.choose(None);
+            for (both, across) in [(false, 20.0), (true, 20.0), (false, 6.0), (true, 6.0)] {
+                rig.ws.pane.both = both;
+                rig.ws.pane.set_across(across);
+                for part in [0.05, 0.3, 0.6, 0.95] {
+                    rig.ws.go_along(length * part);
+                    rig.idle(3);
+                    for n in 0..1 + both as usize {
+                        let view = rig.rect(&format!("lumen{}", n + 1));
+                        // (A shadowed text is there several times, a point aside.)
+                        let over: Vec<&(String, Rect)> = rig.places.iter().filter(|t| view.contains(t.1.center())).collect();
+                        for (k, a) in over.iter().enumerate() {
+                            for b in over[k + 1..].iter().filter(|b| b.0 != a.0) {
+                                assert!(!a.1.shrink(0.5).intersects(b.1.shrink(0.5)), "{look:?} both {both} across {across} at {part}: {a:?} {b:?}");
+                                seen += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 500, "{seen}");
+    }
+
+    #[test]
     fn it_opens_closes_and_fills_without_leaving_the_area_empty() {
         for pair in [false, true] {
             let mut rig = if pair { Rig::paired(PairLayout::Columns) } else { Rig::new() };
@@ -1574,7 +1687,7 @@ mod tests {
                 rig.ws.go_along(length * part);
                 rig.idle(2);
                 let view = rig.rect("lumen1");
-                let of = |start: &str| rig.places.iter().find(|t| t.0.starts_with(start) && view.contains(t.1.center())).unwrap_or_else(|| panic!("no {start}")).1;
+                let of = |start: &str| rig.places.iter().find(|t| t.0.starts_with(start) && view.contains(t.1.center())).unwrap_or_else(|| panic!("no {start}, {width} {across} {part}")).1;
                 let (window, place) = (of("W "), of(&format!("{:.1} mm", length * part)));
                 assert!(!window.intersects(place) && view.contains_rect(window), "{width} {across} {part}: {window} {place}");
             }
@@ -1858,6 +1971,48 @@ mod tests {
         let at = rig.texts.iter().find(|t| t.0 == "Extract centerline" && rig.rect("pane").contains(t.1)).expect("a button").1;
         rig.click(at);
         assert!(rig.ws.running.is_some() || rig.ws.vessels.result.is_some());
+    }
+
+    #[test]
+    fn without_a_segment_it_says_to_make_one_first() {
+        let mut rig = Rig::new();
+        rig.ws.close_second().unwrap();
+        rig.ws.vessels.result = None;
+        let says = |rig: &mut Rig| {
+            rig.idle(3);
+            let pane = rig.rect("pane");
+            let texts: Vec<String> = rig.texts.iter().filter(|t| pane.contains(t.1)).map(|t| t.0.clone()).collect();
+            (texts.iter().any(|t| t == "Extract centerline"), texts.join(" "))
+        };
+        assert!(says(&mut rig).0);
+        rig.ws.seg.as_mut().unwrap().selected = None;
+        let (button, text) = says(&mut rig);
+        assert!(!button && text.contains("Select the vessel's segment in the list"), "{text}");
+        let volume = rig.ws.volume.clone().unwrap();
+        rig.ws.seg = Some(crate::segmentation::Segmentation::new(volume.dims));
+        let (button, text) = says(&mut rig);
+        assert!(!button && text.contains("Segment the vessel first"), "{text}");
+    }
+
+    #[test]
+    fn a_layout_chosen_brings_the_views_back_over_the_vessel_view() {
+        for by in ["menu", "script", "agent"] {
+            let mut rig = Rig::paired(PairLayout::Columns);
+            let ctx = rig.ctx.clone();
+            rig.ws.fill_vessel(true);
+            rig.idle(3);
+            let shown = |rig: &Rig| rig.ws.scans.pair.rects.iter().flatten().any(|r| r.is_positive());
+            assert!(!shown(&rig) && rig.ws.maximized == Some(FULL));
+            // An agent is told that the vessel view is all there is.
+            assert_eq!(crate::agent::tests_state(&mut rig.ws)["maximized_view"], json!("vessel"));
+            match by {
+                "menu" => rig.ws.show_pair(PairLayout::Columns, 0),
+                "script" => assert!(rig.ws.pair_step("seg.pair_layout", "rows")),
+                _ => _ = act(&mut rig.ws, &ctx, "two_scans", json!({"side_layout": "rows"})).unwrap(),
+            }
+            rig.idle(3);
+            assert!(shown(&rig) && rig.ws.maximized.is_none(), "{by}");
+        }
     }
 
     #[test]
