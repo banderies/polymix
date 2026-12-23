@@ -1417,7 +1417,7 @@ impl SegmentationWorkspace {
             }
             return Ok(format!("Scan {n} is in the views already"));
         }
-        let mut done = Vec::new();
+        let mut done = self.pair_act(a)?;
         if let Some(b) = a.opt_bool("show") {
             self.scans.show = b;
             if b {

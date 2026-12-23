@@ -429,7 +429,7 @@ impl SegmentationWorkspace {
             grow: None,
             part: None,
             made_for: None,
-            scans: scans::Scans::default(),
+            scans: scans::Scans { pair: pair::Pair::remembered(storage), ..Default::default() },
             restoring: None,
             offered: None,
             in_project: None,
@@ -1709,6 +1709,7 @@ impl SegmentationWorkspace {
             "seg.straighten" => self.straighten(),
             // seg.maximize:axial|3d|sagittal|coronal — one view fills the view area (anything
             // else: back to four).
+            "seg.maximize" if self.pair_maximize(arg) => {}
             "seg.maximize" => self.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == arg),
             _ if self.pair_step(cmd, arg) => {}
             _ => {
@@ -2468,6 +2469,7 @@ impl Workspace for SegmentationWorkspace {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("segmentation.look", self.look.look.key().to_string());
         storage.set_string("segmentation.info", if self.info { "on" } else { "off" }.to_string());
+        self.scans.pair.remember(storage);
         storage.set_string("segmentation.planes3d", if self.view3d.planes { "on" } else { "off" }.to_string());
     }
 

@@ -12,6 +12,10 @@ use polymix_imaging::oblique::Frame;
 use polymix_imaging::{grid_frames, layers, OtherGrid, Sight, Slab, SliceView, ViewMap, ViewState};
 use std::sync::{Arc, Weak};
 
+mod acts;
+mod kept;
+pub(crate) use acts::with_args;
+
 /// What the scans are called over their views.
 pub(crate) const NAMES: [&str; 2] = ["Scan 1", "Scan 2"];
 /// The strip over each view that says whose tools these are: always there, so that nothing moves
@@ -69,6 +73,10 @@ impl PairLayout {
         }
     }
 
+    fn of_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.key() == key)
+    }
+
     /// One plane at a time (the others are chosen beside the layout).
     fn one_plane(self) -> bool {
         matches!(self, PairLayout::Plane | PairLayout::PlaneAnd3d)
@@ -119,6 +127,12 @@ pub(crate) struct Links {
     pub window: bool,
 }
 
+impl Default for Links {
+    fn default() -> Self {
+        Self { place: true, zoom: true, angle: true, window: false }
+    }
+}
+
 /// How one scan's views stand: a change of it is what the other scan's follow.
 #[derive(Clone, Copy, PartialEq)]
 struct Stand {
@@ -150,6 +164,8 @@ pub(crate) struct Pair {
     pub layout: PairLayout,
     /// The layout a double click on the one plane shown goes back to.
     before: PairLayout,
+    /// The last layout with all three planes.
+    grid: PairLayout,
     /// The plane shown where one is (its index in [`PLANES`]).
     pub plane: usize,
     /// The plane last under the pointer.
@@ -198,13 +214,14 @@ impl Default for Pair {
             on: false,
             layout: PairLayout::Plane,
             before: PairLayout::Columns,
+            grid: PairLayout::Columns,
             plane: 0,
             pointed: 0,
             rects: [[Rect::NOTHING; 3]; 2],
             widgets: Default::default(),
             hover: None,
             over: None,
-            links: Links { place: true, zoom: true, angle: true, window: false },
+            links: Links::default(),
             linked: true,
             offset: DVec3::ZERO,
             held: None,
@@ -228,6 +245,9 @@ impl Pair {
             self.before = self.layout;
         }
         (self.layout, self.plane) = (layout, plane.min(2));
+        if !layout.one_plane() {
+            self.grid = layout;
+        }
     }
 
     /// The scan in use leads anew, placed by `pose`, and nothing is kept apart.
@@ -973,8 +993,8 @@ impl SegmentationWorkspace {
             // seg.pair_layout:plane|plane_3d|columns|rows[,axial|sagittal|coronal]
             "seg.pair_layout" => {
                 let (layout, plane) = arg.split_once(',').unwrap_or((arg, ""));
-                let plane = ["axial", "sagittal", "coronal"].iter().position(|p| *p == plane).unwrap_or(self.scans.pair.plane);
-                if let Some(l) = PairLayout::ALL.into_iter().find(|l| l.key() == layout) {
+                let plane = kept::PLANE_KEYS.iter().position(|p| *p == plane).unwrap_or(self.scans.pair.plane);
+                if let Some(l) = PairLayout::of_key(layout) {
                     self.scans.pair.show(l, plane);
                 }
             }
@@ -982,15 +1002,8 @@ impl SegmentationWorkspace {
             "seg.link" => {
                 let (what, on) = arg.rsplit_once(',').unwrap_or(("", arg));
                 let (on, pair) = (on != "off", &mut self.scans.pair);
-                match what {
-                    "position" => pair.links.place = on,
-                    "zoom" => pair.links.zoom = on,
-                    "angle" => pair.links.angle = on,
-                    "window" => pair.links.window = on,
-                    _ => pair.linked = on,
-                }
-                if !what.is_empty() {
-                    pair.stood = None;
+                if !pair.set_link(what, on) {
+                    pair.linked = on;
                 }
             }
             "seg.align_again" => self.align_again(),
@@ -1104,7 +1117,7 @@ fn same_grid(a: &LoadedVolume, b: &LoadedVolume, to: DMat4) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::look::Look;
     use crate::scans::tests::{scan, segment_vessels};
@@ -1113,12 +1126,12 @@ mod tests {
 
     /// The Volumes tab with an MRI-like scan and a finer one on turned axes, side by side or not,
     /// and what one frame of it drew.
-    struct Rig {
-        ws: SegmentationWorkspace,
-        ctx: egui::Context,
-        time: f64,
-        size: egui::Vec2,
-        texts: Vec<(String, Pos2)>,
+    pub(crate) struct Rig {
+        pub ws: SegmentationWorkspace,
+        pub ctx: egui::Context,
+        pub time: f64,
+        pub size: egui::Vec2,
+        pub texts: Vec<(String, Pos2)>,
     }
 
     fn texts(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
@@ -1130,7 +1143,7 @@ mod tests {
     }
 
     impl Rig {
-        fn new(look: Look) -> Self {
+        pub(in crate::pair) fn new(look: Look) -> Self {
             let ctx = egui::Context::default();
             let mut ws = SegmentationWorkspace::new(&ctx, None);
             let truth = DMat4::from_translation(DVec3::new(2.5, -1.5, 1.0)) * DMat4::from_axis_angle(DVec3::new(0.3, -0.5, 1.0).normalize(), 0.09);
@@ -1150,8 +1163,15 @@ mod tests {
             rig
         }
 
+        /// With nothing open.
+        pub(in crate::pair) fn blank() -> Self {
+            let ctx = egui::Context::default();
+            let ws = SegmentationWorkspace::new(&ctx, None);
+            Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new() }
+        }
+
         /// Side by side in `layout`, from the first frame.
-        fn paired(layout: PairLayout) -> Self {
+        pub(in crate::pair) fn paired(layout: PairLayout) -> Self {
             let mut rig = Self::new(Look::Current);
             rig.ws.set_side_by_side(true).unwrap();
             rig.ws.scans.pair.show(layout, 0);
@@ -1160,7 +1180,7 @@ mod tests {
         }
 
         /// A frame as the workspace draws it.
-        fn frame(&mut self, events: Vec<Event>) {
+        pub(in crate::pair) fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.1;
             let input = egui::RawInput { time: Some(self.time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), events, ..Default::default() };
             let ws = &mut self.ws;
@@ -1182,52 +1202,52 @@ mod tests {
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut self.texts));
         }
 
-        fn idle(&mut self, n: usize) {
+        pub(in crate::pair) fn idle(&mut self, n: usize) {
             (0..n).for_each(|_| self.frame(vec![]));
         }
 
-        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+        pub(in crate::pair) fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
             self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
         }
 
-        fn point(&mut self, p: Pos2) {
+        pub(in crate::pair) fn point(&mut self, p: Pos2) {
             self.frame(vec![Event::PointerMoved(p)]);
         }
 
-        fn click(&mut self, p: Pos2) {
+        pub(in crate::pair) fn click(&mut self, p: Pos2) {
             self.point(p);
             self.button(p, PointerButton::Primary, true);
             self.button(p, PointerButton::Primary, false);
             self.idle(4);
         }
 
-        fn key(&mut self, key: Key) {
+        pub(in crate::pair) fn key(&mut self, key: Key) {
             let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
             self.frame(vec![event(true)]);
             self.frame(vec![event(false)]);
         }
 
-        fn text(&self, text: &str) -> Pos2 {
+        pub(in crate::pair) fn text(&self, text: &str) -> Pos2 {
             self.texts.iter().find(|t| t.0 == text).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts)).1
         }
 
         /// The texts drawn in scan `n`'s slice views.
-        fn over(&self, n: usize) -> Vec<&str> {
+        pub(in crate::pair) fn over(&self, n: usize) -> Vec<&str> {
             let views = self.ws.scans.pair.rects[n];
             self.texts.iter().filter(|t| views.iter().any(|r| r.is_positive() && r.contains(t.1))).map(|t| t.0.as_str()).collect()
         }
 
-        fn view(&self, n: usize, k: usize) -> Rect {
+        pub(in crate::pair) fn view(&self, n: usize, k: usize) -> Rect {
             self.ws.scans.pair.rects[n][k]
         }
 
-        fn wheel(&mut self, p: Pos2, notches: f32) {
+        pub(in crate::pair) fn wheel(&mut self, p: Pos2, notches: f32) {
             self.point(p);
             self.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, notches), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE, source: egui::MouseWheelSource::Wheel }]);
         }
 
         /// A drag in a few steps, `modifiers` held.
-        fn drag(&mut self, from: Pos2, by: Vec2, button: PointerButton, modifiers: Modifiers) {
+        pub(in crate::pair) fn drag(&mut self, from: Pos2, by: Vec2, button: PointerButton, modifiers: Modifiers) {
             self.point(from);
             self.idle(1);
             let press = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers };
@@ -1240,22 +1260,22 @@ mod tests {
             self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         }
 
-        fn state(&mut self, n: usize) -> &mut ViewState {
+        pub(in crate::pair) fn state(&mut self, n: usize) -> &mut ViewState {
             let [a, b] = self.ws.sides().unwrap();
             if n == 0 { a.state } else { b.state }
         }
 
         /// How far scan 2's crosshair as it is drawn lies from scan 1's (mm).
-        fn apart(&mut self) -> f64 {
+        pub(in crate::pair) fn apart(&mut self) -> f64 {
             self.ws.apart_now().length()
         }
 
-        fn stood(&mut self) -> [Stand; 2] {
+        pub(in crate::pair) fn stood(&mut self) -> [Stand; 2] {
             self.ws.sides().unwrap().map(|s| Stand::of(s.state, s.views))
         }
 
         /// Every plane shown is looked at alike in both scans.
-        fn alike(&mut self, what: &str) {
+        pub(in crate::pair) fn alike(&mut self, what: &str) {
             let rects = self.ws.scans.pair.rects;
             let sides = self.ws.sides().unwrap();
             let looks = [0, 1].map(|n| (0..3).filter(|&k| rects[n][k].is_positive()).map(move |k| (n, k)).collect::<Vec<_>>());
@@ -2047,7 +2067,7 @@ mod tests {
     }
 
     /// A point of plane `k` of scan `n`'s view over the vessels, away from the crosshair.
-    fn beside_middle(rig: &Rig, n: usize, k: usize) -> Pos2 {
+    pub(in crate::pair) fn beside_middle(rig: &Rig, n: usize, k: usize) -> Pos2 {
         rig.view(n, k).center() + vec2(37.0, 24.0)
     }
 

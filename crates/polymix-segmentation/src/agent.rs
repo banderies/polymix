@@ -168,7 +168,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "window": {"centre": round(f.window.0, 3), "width": round(f.window.1, 3)},
         })),
         "overlay_loading": ws.overlay_loading(),
-        "two_scans": ws.volume.is_some().then(|| ws.scans_json()),
+        "two_scans": ws.volume.is_some().then(|| ws.scans_state()),
         "centerline": ws.vessels.result.as_ref().map(|r| json!({
             "branches": r.tree.branches.len(),
             "share_of_segment_in_pieces_not_traced": round(r.tree.left_out, 3),
@@ -196,7 +196,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Browser workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
         "running": ws.running.as_ref().map(|r| r.what.clone()),
         "message": ws.message.as_ref().map(|(text, error)| json!({"text": polymix_workspace::guard::scrub_paths(text), "error": error})),
-        "maximized_view": ws.maximized.map(|k| match k {
+        "maximized_view": ws.maximized.filter(|_| !ws.side_by_side()).map(|k| match k {
             1 => "3d".to_string(),
             k => format!("{:?}", PLANES[[0, 0, 1, 2][k.min(3)]]).to_lowercase(),
         }),
@@ -797,7 +797,7 @@ pub fn actions() -> Vec<Action> {
                 "crosshair": arg::boolean("Show the crosshair"),
                 "info": arg::boolean("Show what is written and drawn over the slice views (names, positions, directions, crosshair, measurements, opacity slider; the user's Space key)"),
                 "smooth_slices": arg::boolean("Interpolate the slices"),
-                "maximize": arg::choice(&["axial", "sagittal", "coronal", "3d", "none"], "The view filling the view area (none: all four)"),
+                "maximize": arg::choice(&["axial", "sagittal", "coronal", "3d", "none"], "The view filling the view area (none: all four). With two scans side by side: that plane of both, 3d the plane over the 3D view, none all planes of both"),
                 "colour_map": arg::choice(&polymix_imaging::ColourMap::ALL.map(|m| m.key()), "Colours of the image"),
                 "window_preset": arg::choice(&polymix_imaging::layers::CT_PRESETS.map(|p| p.0), "A CT window (Hounsfield units)"),
                 "slab": arg::choice(&polymix_imaging::SlabMode::ALL.map(|m| m.key()), "Thick slabs in the slice views: max (MIP), min (MinIP), mean, or off"),
@@ -861,8 +861,8 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "two_scans",
-            "A second scan beside this one (e.g. a cone-beam CT beside an MRI), each with its own segmentation: open it (`open`: a name or number from segmentation_state two_scans.scan_2_choices; read in the background: app_wait), bring one or the other into the views (`switch_to`: every other action then works on that scan), place scan 2 on scan 1 by hand (turn_deg, shift_mm, scale_percent: about scan 2's centre, R A S; or reset, centre, invert, undo) or by registering the segments segmented in each (`register`; scan_1_segments / scan_2_segments: visible, or a segment; motion; search_mm for a rough start; then app_wait and segmentation_state two_scans.registration.fit), measure how well they fit (`measure_fit`), show the other scan over this one (`show`; fade 0 = scan 1 alone … 1 = scan 2 alone; compare), save or load the placement as an ITK .tfm (fixed: scan 1), or close scan 2. Compare along the centerline can then compare with the other scan's segment (compare source other_scan)",
-            json!({
+            "A second scan beside this one (e.g. a cone-beam CT beside an MRI), each with its own segmentation: open it (`open`: a name or number from segmentation_state two_scans.scan_2_choices; read in the background: app_wait), bring one or the other into the views (`switch_to`: every other action then works on that scan), place scan 2 on scan 1 by hand (turn_deg, shift_mm, scale_percent: about scan 2's centre, R A S; or reset, centre, invert, undo) or by registering the segments segmented in each (`register`; scan_1_segments / scan_2_segments: visible, or a segment; motion; search_mm for a rough start; then app_wait and segmentation_state two_scans.registration.fit), measure how well they fit (`measure_fit`), show the other scan over this one (`show`; fade 0 = scan 1 alone … 1 = scan 2 alone; compare) or each in views of its own, moving together (`side_by_side`; switch_to then moves nothing, and in_views is the scan in use), save or load the placement as an ITK .tfm (fixed: scan 1), or close scan 2. Compare along the centerline can then compare with the other scan's segment (compare source other_scan). To look at both: open, register, then side_by_side true with side_layout plane and side_plane axial, then go_to",
+            crate::pair::with_args(json!({
                 "open": {"description": "Name or index in scan_2_choices: opened as scan 2 (replacing one open)"},
                 "switch_to": arg::integer("1 or 2: the scan in the views (its segmentation is the one edited)"),
                 "close": arg::boolean("Close scan 2"),
@@ -901,7 +901,7 @@ pub fn actions() -> Vec<Action> {
                 "overwrite": arg::boolean("Replace the .tfm if it exists"),
                 "load_transform": arg::text("Absolute path of a .tfm (scan 2 registered to scan 1) to place scan 2 by"),
                 "meshes_on_scan_1": arg::boolean("Make mesh from scan 2 places its surfaces on scan 1 as the scans are placed (default true), so both scans' meshes line up in the Mesh tab; false: scan 2's own space"),
-            }),
+            })),
         ),
         Action::new(
             "answer_volume_switch",
@@ -1770,10 +1770,16 @@ fn effect(ws: &mut SegmentationWorkspace, vol: &LoadedVolume, action: &str, a: &
 
 /// `go_to` and `display`.
 fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolume) -> Result<String, String> {
+    if a.has("layout") && ws.side_by_side() {
+        return Err("The scans are side by side: choose their layout with two_scans side_layout (or side_by_side false first)".into());
+    }
     let state = ws.state.as_mut().ok_or("No volume")?;
     if action == "go_to" {
         let v = voxel(vol, a.point("at")?, a.opt_bool("in_voxels") == Some(true))?;
         state.cursor = v;
+        // (Side by side the other scan's slices may be shown: the nearest of them.)
+        ws.link();
+        let v = ws.state.as_ref().map_or(v, |s| s.cursor);
         let ras = vol.geometry.world(v);
         return Ok(format!("Crosshair at voxel ({:.0}, {:.0}, {:.0}), RAS ({:.1}, {:.1}, {:.1}) mm", v.x, v.y, v.z, ras.x, ras.y, ras.z));
     }
@@ -1792,15 +1798,17 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
     if let Some(s) = a.opt_bool("smooth_slices") {
         ws.smooth = s;
     }
-    if let Some(m) = a.opt_str("maximize") {
-        ws.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == m);
-    }
     if let Some(m) = a.opt_str("colour_map") {
         state.colour_map = polymix_imaging::ColourMap::ALL.into_iter().find(|x| x.key() == m).ok_or("unknown colour map")?;
     }
     if let Some(p) = a.opt_str("window_preset") {
         let (_, c, w) = polymix_imaging::layers::CT_PRESETS.into_iter().find(|x| x.0 == p).ok_or("unknown window preset")?;
         state.window = (c, w);
+    }
+    if let Some(m) = a.opt_str("maximize") {
+        if !ws.pair_maximize(m) {
+            ws.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == m);
+        }
     }
     // As the switch, the keys and the lines do it: a stroke or shape in progress ends.
     if let Some(on) = a.opt_bool("mpr") {

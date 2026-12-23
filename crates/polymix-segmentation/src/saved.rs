@@ -142,7 +142,7 @@ fn geometry(scan: &Value) -> Result<Geometry> {
 }
 
 /// The numbers of a JSON array, when it has just `N`.
-fn nums<const N: usize>(v: &Value) -> Option<[f64; N]> {
+pub(crate) fn nums<const N: usize>(v: &Value) -> Option<[f64; N]> {
     v.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()
 }
 
@@ -444,6 +444,7 @@ impl SegmentationWorkspace {
         s.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
         (s.measure.key(), s.image_params.search, s.image_params.max_turn_deg.to_bits()).hash(&mut h);
         s.points.iter().for_each(|p| hash_points(p, &mut h));
+        s.pair.hash(&mut h);
         Some(h.finish() | LIVE)
     }
 
@@ -501,6 +502,7 @@ impl SegmentationWorkspace {
                 "matched_points_ras": s.points.iter().map(|p| p.iter().map(|p| p.to_array()).collect::<Vec<_>>()).collect::<Vec<_>>(),
                 "show": s.show,
                 "fade": s.look.fade,
+                "side_by_side": s.pair.json(),
             })),
         });
         Some(SavedWork { about, labels: scans.iter().map(|s| s.seg.label_blocks()).collect(), version, content: self.content(), unsaved: self.has_unsaved_work() })
@@ -552,7 +554,7 @@ impl SegmentationWorkspace {
     fn close_work(&mut self) {
         self.offered = None;
         self.restoring = None;
-        self.scans = crate::scans::Scans::default();
+        self.scans = crate::scans::Scans { pair: self.scans.pair.like(), ..Default::default() };
         self.forget_volume(false);
         self.source = None;
         self.loading = None;
@@ -659,6 +661,7 @@ impl SegmentationWorkspace {
                     (self.view3d.planes, self.view3d.crop) = in_3d;
                 }
             }
+            self.restore_pair(&t["side_by_side"]);
         }
         // Left in MPR: as when it is switched on, with the lines it is worked by.
         if let Some(s) = self.state.as_mut().filter(|s| s.mpr) {
