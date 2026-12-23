@@ -298,8 +298,8 @@ impl SegmentationWorkspace {
                     continue;
                 }
                 let painter = ui.painter_at(m.rect);
-                if out && d.abs() <= 0.5 {
-                    crate::points::ring(&painter, p, 4.5);
+                if d.abs() <= 0.5 {
+                    crate::points::ring(&painter, p, 4.5, out);
                 }
                 painter.circle_filled(p, 4.5, LINE);
                 painter.text(p + egui::vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, if k == 0 { "start".to_string() } else { format!("end {k}") }, egui::FontId::proportional(11.0), LINE);

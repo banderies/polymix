@@ -185,7 +185,7 @@ fn oblique_values(vol: &LoadedVolume, g: &ObliqueGrid, outline: &[(f64, f64)], l
     values
 }
 
-const LINE: Color32 = Color32::from_rgb(255, 230, 120);
+pub(crate) const LINE: Color32 = Color32::from_rgb(255, 230, 120);
 
 /// How `plane` cuts `vol`, and the voxel step along its slice axis towards the patient's
 /// superior, anterior or right (as the views show it).
@@ -541,8 +541,8 @@ impl SegmentationWorkspace {
                 let (at, off) = m.project(p);
                 if off.abs() <= 3.0 {
                     let (r, c) = if off.abs() <= 0.5 { (4.0, LINE) } else { (2.5, LINE.gamma_multiply(0.45)) };
-                    if out && off.abs() <= 0.5 {
-                        crate::points::ring(&painter, at, r);
+                    if off.abs() <= 0.5 {
+                        crate::points::ring(&painter, at, r, out);
                     }
                     painter.circle_filled(at, r, c);
                 }

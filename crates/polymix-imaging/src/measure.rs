@@ -832,7 +832,8 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn paint(&self, painter: &egui::Painter, text: &str, colour: Color32, width: f32, hot: Option<usize>) {
+    /// Returns where its text was written.
+    fn paint(&self, painter: &egui::Painter, text: &str, colour: Color32, width: f32, hot: Option<usize>) -> Option<Rect> {
         let stroke = Stroke::new(width, colour);
         // Dark under the line, so that it stands out from bone and air alike.
         let under = Stroke::new(width + 1.5, Color32::from_black_alpha(colour.a() / 2));
@@ -863,7 +864,9 @@ impl Drawn {
             }
             painter.rect_filled(at.expand(2.0), 2.0, Color32::from_black_alpha((160 * colour.a() as u32 / 255) as u8));
             painter.galley(at.min, galley, colour);
+            return Some(at.expand(2.0));
         }
+        None
     }
 
     /// The handle at `p`, or the line there (`None` in `Some`).
@@ -926,6 +929,8 @@ pub struct Measurements {
     /// The one clicked or drawn last, which Backspace deletes, and whether a view shows it.
     selected: Option<usize>,
     seen: bool,
+    /// Where the views wrote the texts of those on their slices: part of them for the pointer.
+    texts: Vec<(Plane, usize, Rect)>,
     /// The view the pointer was over.
     over: Option<ViewMap>,
     /// Right-clicked: its menu, and where.
@@ -979,6 +984,11 @@ impl Measurements {
             self.items.remove(k);
         }
         (self.hot, self.grab, self.menu, self.typing, self.open, self.selected) = (None, None, None, None, None, None);
+        self.texts.clear();
+    }
+
+    pub fn deselect(&mut self) {
+        self.selected = None;
     }
 
     /// The measurement selected (an index into `items`).
@@ -1024,7 +1034,8 @@ impl Measurements {
         let drawn = |k: usize| self.items[k].shape(vol, m).filter(|(_, off)| *off <= 0.5);
         // The last drawn lies on top; a point goes before a line.
         let find = |handles: bool| (0..self.items.len()).rev().find_map(|k| Some((k, drawn(k)?.0.hit(p, handles)?)));
-        find(true).or_else(|| if handles_only { None } else { find(false) })
+        let text = || self.texts.iter().rev().find(|(plane, k, r)| *plane == m.plane && *k < self.items.len() && r.contains(p)).map(|t| (t.1, None));
+        find(true).or_else(|| if handles_only { None } else { find(false).or_else(text) })
     }
 
     /// Before the views are drawn: whether the left button is for the measurements this frame
@@ -1057,7 +1068,8 @@ impl Measurements {
             }
         }
         // A press selects the one under it, or none.
-        if ctx.input(|i| i.pointer.primary_pressed()) && responses.iter().any(|(_, r)| r.response.is_pointer_button_down_on()) {
+        // (Pressed and let go within one frame, a tap is a click only.)
+        if ctx.input(|i| i.pointer.primary_pressed()) && responses.iter().any(|(_, r)| r.response.is_pointer_button_down_on() || r.response.clicked()) {
             self.selected = self.hot.map(|h| h.0);
         }
         let dragged = responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v)));
@@ -1178,7 +1190,9 @@ impl Measurements {
         // A click on the line of one already there selects it, but for the tools that need no
         // more than a click (which may mark something on a line). On its end, a new one starts
         // where it ended.
-        if let (Some((map, v)), true, false) = (clicked, self.pending.is_empty(), matches!(tool, MeasureTool::Point | MeasureTool::Text)) {
+        // (Cobb's last line waits for the next one: that is not a measurement begun.)
+        let free = self.pending.is_empty() || (tool == MeasureTool::Cobb && self.pending.len() == 2);
+        if let (Some((map, v)), true, false) = (clicked, free, matches!(tool, MeasureTool::Point | MeasureTool::Text)) {
             if let Some((k, None)) = self.at(vol, &map, map.project(v).0, false) {
                 self.selected = Some(k);
                 return;
@@ -1266,13 +1280,14 @@ impl Measurements {
             }
             return true;
         }
-        self.drop_pending() || (self.tool.is_none() && self.selected.take().is_some())
+        self.drop_pending() || (self.tool.is_none() && self.selected.take().is_some() && self.seen)
     }
 
     /// Draw the measurements on the views showing their slices, and the one being made; and
     /// the menu and the text field of the one they are open for.
     pub fn paint(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], pointer: Option<Pos2>) {
         self.seen = false;
+        self.texts.clear();
         if self.hidden {
             (self.menu, self.hot) = (None, None);
             return;
@@ -1288,7 +1303,8 @@ impl Measurements {
                 self.seen |= selected;
                 let colour = if hot.is_some() || selected { HOT } else { COLOUR };
                 let text = if self.typing.as_ref().is_some_and(|t| t.item == k) { String::new() } else { item.lines() };
-                d.paint(&painter, &text, if off <= 0.5 { colour } else { colour.gamma_multiply(0.4) }, if selected { SELECTED_WIDTH } else { 1.5 }, hot.and_then(|h| h.1));
+                let at = d.paint(&painter, &text, if off <= 0.5 { colour } else { colour.gamma_multiply(0.4) }, if selected { SELECTED_WIDTH } else { 1.5 }, hot.and_then(|h| h.1));
+                self.texts.extend(at.filter(|_| off <= 0.5).map(|r| (m.plane, k, r)));
             }
             self.paint_draft(&painter, vol, m, pointer.filter(|p| m.rect.contains(*p)));
         }
@@ -2023,6 +2039,20 @@ mod tests {
         backspace(&mut b);
         b.click(50.0, 40.0);
         assert_eq!(b.m.items[2].note, "PIC");
+        // Clicked on its words, or tapped (press and release in one frame).
+        b.m.choose(None);
+        b.click(5.0, 5.0);
+        assert_eq!(b.m.selected(), None);
+        let words = b.m.texts.iter().find(|t| t.1 == 2).unwrap().2.center();
+        b.frame(vec![egui::Event::PointerMoved(words)]);
+        b.frame(vec![Bench::press(words, egui::PointerButton::Primary, true), Bench::press(words, egui::PointerButton::Primary, false)]);
+        assert_eq!(b.m.selected(), Some(2));
+        // Out of sight, it does not use up Esc.
+        b.state.cursor.z += 9.0;
+        b.frame(vec![]);
+        assert!(!b.m.cancel_pending());
+        b.state.cursor.z = z;
+        b.frame(vec![]);
         // Cobb's angle just drawn goes with the line waiting for the next.
         b.m.choose(Some(MeasureTool::Cobb));
         b.drag(&[(5.0, 45.0), (25.0, 48.0)]);
@@ -2030,6 +2060,11 @@ mod tests {
         let n = b.m.items.len();
         backspace(&mut b);
         assert_eq!((b.m.items.len(), b.m.pending.len()), (n - 1, 0));
+        // Its waiting line does not keep a click from selecting.
+        b.drag(&[(5.0, 45.0), (25.0, 48.0)]);
+        b.drag(&[(5.0, 50.0), (25.0, 58.0)]);
+        b.click(20.0, 10.0);
+        assert_eq!((b.m.selected(), b.m.items.len()), (Some(0), n));
     }
 
     #[test]

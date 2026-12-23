@@ -501,6 +501,7 @@ impl SegmentationWorkspace {
         self.sketch = None;
         self.traced = None;
         self.markers.clear();
+        self.points = Default::default();
         self.seeded = None;
         self.local = None;
         self.stats = None;
@@ -1969,7 +1970,7 @@ impl SegmentationWorkspace {
                 } else if let Some(m) = self.points.mouse_hint() {
                     m
                 } else if self.vessels.placing {
-                    "Click: place an end of the centerline · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
+                    "Click: place an end of the centerline · Drag one: move it · Right-click it: delete · Right drag: pan · Middle drag: zoom · Wheel: slices · Esc: stop placing"
                 } else if let Some(m) = self.measure.mouse_hint().filter(|_| !over_3d) {
                     m
                 } else if let Some(m) = mouse {
@@ -2109,11 +2110,15 @@ impl SegmentationWorkspace {
         let paints = matches!(effect, Some(Effect::Paint | Effect::Erase));
         let scissors = effect == Some(Effect::Scissors);
         view3d.tool_drags = paints || scissors;
+        view3d.held = self.points.in_3d();
+        let (aim, mut over_3d) = (self.points.aim_3d(&ctx), None);
         let (mut picked, mut stroking, mut clicked) = (None, false, false);
         let mut cut_3d = None;
         if self.rects[1].is_positive() {
             let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(self.rects[1]), |ui| view3d.ui_with(ui, render_state, &vol, state, labels3d.as_ref(), over)).inner;
-            if r3.double_clicked() {
+            let on_point = aim.and_then(|p| view3d.pick(&vol, state, labels3d.as_ref(), r3.rect, p));
+            over_3d = Some((r3.clone(), on_point));
+            if r3.double_clicked() && !self.points.in_3d() {
                 toggle = Some(1);
             }
             let command = ui.input(|i| i.modifiers.command);
@@ -2157,7 +2162,13 @@ impl SegmentationWorkspace {
         if let Some((polygon, project)) = cut_3d {
             self.cut_3d(&vol, &polygon, project);
         }
+        if over_3d.is_some_and(|(r, under)| self.points_input_3d(&r, under)) {
+            (picked, clicked) = (None, false);
+        }
         self.input_3d(&vol, effect, picked, stroking, clicked, &ctx);
+        if self.rects[1].is_positive() {
+            self.paint_points_3d(ui, &vol, self.rects[1]);
+        }
         // The centerline over the slice views and the 3D view (drawn after it).
         self.paint_vessels(ui, if self.info { &maps } else { &[] }, self.rects[1].is_positive().then_some(self.rects[1]));
         if let Some(at) = toggle {
@@ -2888,6 +2899,36 @@ pub(crate) mod tests {
         drag(&mut ws, left, a, d);
         let g = ws.grow.as_ref().unwrap();
         assert!(g.count() > 1 && g.voxel_list().contains(&seed(vd)) && !g.voxel_list().contains(&seed(va)));
+        // Pressed and let go within a frame, a tap on it selects it and adds none.
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: left, pressed, modifiers: egui::Modifiers::NONE };
+        let seeds = ws.markers.clone();
+        frame(&mut ws, vec![egui::Event::PointerMoved(d), press(d, true), press(d, false)]);
+        frame(&mut ws, Vec::new());
+        assert_eq!(ws.markers, seeds);
+        // One selection at a time: a measurement right-clicked takes it from the seed.
+        ws.measure.items = vec![polymix_imaging::measure::measure(&vol, polymix_imaging::MeasureTool::Ruler, Plane::Axial, va.z.round() as usize, vec![va, vb])];
+        frame(&mut ws, Vec::new());
+        drag(&mut ws, right, a.lerp(b, 0.5), a.lerp(b, 0.5));
+        assert_eq!(ws.measure.selected(), Some(0));
+        key(&mut ws, egui::Key::Backspace);
+        assert_eq!((ws.measure.items.len(), &ws.markers), (0, &seeds));
+        // In the 3D view: placed on what is seen there, moved over it, deleted.
+        frame(&mut ws, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        ws.markers.clear();
+        (ws.view3d.mode, ws.view3d.threshold) = (polymix_imaging::render3d::Mode3d::Surface, Some(-1.0));
+        frame(&mut ws, Vec::new());
+        let v3 = ws.rects[1];
+        let (p, q) = (v3.center(), v3.center() + egui::vec2(24.0, 18.0));
+        drag(&mut ws, left, p, p);
+        assert_eq!(ws.markers.len(), 1, "a click places one");
+        let at = |ws: &SegmentationWorkspace| ws.view3d.project(&vol, v3, ws.markers[0]).unwrap();
+        assert!(at(&ws).distance(p) < 2.0);
+        drag(&mut ws, left, p, p);
+        assert_eq!(ws.markers.len(), 1, "a click on it adds none");
+        drag(&mut ws, left, p, q);
+        assert!(ws.markers.len() == 1 && at(&ws).distance(q) < 3.0, "{:?} for {q:?} (the camera stays)", at(&ws));
+        drag(&mut ws, right, q, q);
+        assert!(ws.markers.is_empty());
         // The centerline's ends can be moved without *Place ends*.
         ws.effect = None;
         ws.vessels.ends = vec![va];

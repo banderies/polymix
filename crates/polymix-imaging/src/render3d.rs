@@ -105,6 +105,9 @@ pub struct VolumeView3d {
     pub label_smoothing: u8,
     /// A tool takes ⌘ / Ctrl + left drags (they do not turn the camera).
     pub tool_drags: bool,
+    /// Something drawn over the view has the left button (a seed under the pointer, or
+    /// dragged): the camera does not turn.
+    pub held: bool,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -433,7 +436,7 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
     }
 
     pub fn reset_camera(&mut self) {
@@ -577,7 +580,9 @@ impl VolumeView3d {
             (true, (Some(a), Some(b))) => b - a,
             _ => r.drag_delta(),
         };
-        if r.dragged_by(egui::PointerButton::Primary) && !(self.tool_drags && ui.input(|i| i.modifiers.command)) {
+        if r.dragged_by(egui::PointerButton::Primary) && self.held {
+            // (Not the camera's.)
+        } else if r.dragged_by(egui::PointerButton::Primary) && !(self.tool_drags && ui.input(|i| i.modifiers.command)) {
             // As if the front of the volume were grabbed: dragging right turns the face right,
             // dragging down tips the top towards the viewer (the camera rises).
             self.yaw += d.x * 0.01;

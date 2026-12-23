@@ -570,6 +570,7 @@ impl SegmentationWorkspace {
         self.sketch = None;
         self.traced = None;
         self.markers.clear();
+        self.points = Default::default();
         self.seeded = None;
         self.local = None;
         self.grow = None;

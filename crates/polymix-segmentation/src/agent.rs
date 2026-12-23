@@ -864,6 +864,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             st.threshold = (lo.min(hi), lo.max(hi));
             ws.effect = Some(Effect::GuidedVessel);
             ws.markers = points;
+            ws.points = Default::default();
             ws.start_guided(ctx);
             if let Some((m, true)) = &ws.message {
                 return Err(m.clone());
@@ -908,6 +909,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
         "centerline" => {
             let in_voxels = a.opt_bool("in_voxels") == Some(true);
             if a.has("ends") {
+                ws.points = Default::default();
                 ws.vessels.ends = a.points("ends")?.into_iter().map(|p| voxel(&vol, p, in_voxels)).collect::<Result<_, _>>()?;
             }
             if let Some(n) = a.opt_f64("max_branches") {
@@ -982,6 +984,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             }
             ws.effect = Some(effect);
             ws.markers = points;
+            ws.points = Default::default();
             ws.apply_markers(effect);
             match &ws.message {
                 Some((m, true)) => Err(m.clone()),

@@ -183,7 +183,7 @@ impl Effect {
     pub fn mouse(self) -> Option<&'static str> {
         Some(match self {
             Effect::ThresholdGrow => "Click: add a seed · Drag a seed: move it · Right-click it: delete · ⌘ right drag anywhere: grow → / shrink ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
-            Effect::SelectPart => "Click in a segment: add a seed · ⌘ right drag anywhere: more → / less ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
+            Effect::SelectPart => "Click in a segment: add a seed · Drag a seed: move it · Right-click it: delete · ⌘ right drag anywhere: more → / less ← · Right drag: pan · Wheel: slices · Esc: clear the seeds",
             Effect::Paint => "Left drag: paint · ⇧ wheel: brush size · 3D view: ⌘ drag · Right drag: pan · Wheel: slices",
             Effect::Erase => "Left drag: erase · ⇧ wheel: brush size · 3D view: ⌘ drag · Right drag: pan · Wheel: slices",
             Effect::Draw => "Click: add a point · Drag: draw a line · Double-click or Enter: fill · x: take back a point · Esc: start again",
