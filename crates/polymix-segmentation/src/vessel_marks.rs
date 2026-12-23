@@ -151,6 +151,16 @@ impl Marks {
         self.drag.is_some() && self.moved
     }
 
+    /// What a press on a point can change, to be put back.
+    pub fn as_they_are(&self) -> (Vec<Item>, Option<usize>) {
+        (self.items.clone(), self.selected)
+    }
+
+    /// The press on a point was not meant for it: all as it was, and the point let go.
+    pub fn put_back(&mut self, (items, selected): (Vec<Item>, Option<usize>)) {
+        (self.items, self.selected, self.drag, self.moved) = (items, selected, None, false);
+    }
+
     /// Esc: drop the points placed, then the tool. False when there was neither.
     pub fn cancel(&mut self) -> bool {
         let placing = self.open.is_some() || !self.pending.is_empty();

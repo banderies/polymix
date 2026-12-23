@@ -1135,9 +1135,12 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             at_on_path(ws)
         }
         "vessel_view" => {
-            let shows = ws.pane_act(a)?;
+            let shows = ws.pane_act(a)? || a.has("turn_deg");
             // (Opened, closed and set without a centerline too.)
             if ws.vessels.result.is_none() && shows && !["branch", "from", "at_mm", "follow"].iter().any(|k| a.has(k)) {
+                if let Some(deg) = a.opt_f64("turn_deg") {
+                    ws.turn_vessel(deg);
+                }
                 return Ok(format!("The vessel view is {}; there is no centerline to show in it yet: centerline first", if ws.vessel_shown() { "open" } else { "closed" }));
             }
             choose_path(ws, a)?;

@@ -549,9 +549,11 @@ impl SegmentationWorkspace {
         // The list is made again for the new volume.
         self.overlay_choices.clear();
         self.wants_choices = true;
+        self.pane.let_go();
         if !keep {
             self.measure.clear();
             self.vessels = vessels::Vessels::default();
+            self.forget_vessel_view();
         }
         if !keep {
             self.seg = None;
@@ -1426,12 +1428,8 @@ impl SegmentationWorkspace {
         } else if k.straighten {
             self.straighten();
         }
-        // T swaps the images compared (the second over the first, or back).
-        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|_| k.toggle) {
-            match f.compare {
-                polymix_imaging::Compare::Toggle => f.showing = !f.showing,
-                _ => f.opacity = if f.opacity > 0.0 { 0.0 } else { 1.0 },
-            }
+        if k.toggle {
+            self.swap_compared();
         }
         if k.intensity {
             self.masking.intensity = match self.masking.intensity {

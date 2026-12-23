@@ -7,11 +7,11 @@
 //! The place shown is the one the graph, the slices and the keys share ([`crate::vessels::Vessels::s`]).
 
 use crate::vessel_follow::Following;
-use crate::vessel_marks::{Reading, MARK};
+use crate::vessel_marks::{Item, Reading, MARK};
 use crate::vessel_path::{smallest, vessel_graph, GraphAnswer, GraphInput, GraphMark, PathKey, LINE};
 use crate::{mpr, OverlayKey, SegmentationWorkspace};
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, UiBuilder};
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use mm_segment::PathStart;
 use polymix_imaging::{drag_window, layers, strip, Compare, Fusion, LabelOverlay, Nav, Sight, StripGrid, StripImage, StripMap, StripView, Track, VesselGeom, ViewState};
 use polymix_workspace::agent::Args;
@@ -128,9 +128,13 @@ impl Shown<'_> {
 /// another path (or scan) is shown, whose turns count from another direction.
 struct Held {
     key: PathKey,
+    /// How far along that path.
+    s: f64,
     /// In scan 2's millimetres.
     second: bool,
     at: DVec3,
+    /// Along the vessel there.
+    along: DVec3,
     down: DVec3,
 }
 
@@ -140,8 +144,10 @@ struct Before {
     away: bool,
     seen: Option<DVec3>,
     following: Option<Following>,
+    /// (Without its second image, which it would keep in memory.)
     state: ViewState,
     views: [Nav; 3],
+    marks: (Vec<Item>, Option<usize>),
 }
 
 impl Pane {
@@ -182,6 +188,12 @@ impl Pane {
     /// Show the whole vessel again.
     pub fn fit(&mut self) {
         self.lumen.iter_mut().chain(&mut self.curve).for_each(|v| v.nav.reset());
+    }
+
+    /// Let go of what the pictures were read from; their zoom and pan stay.
+    pub fn let_go(&mut self) {
+        self.lumen.iter_mut().chain(&mut self.curve).for_each(StripView::let_go);
+        self.before = None;
     }
 
     pub fn set_across(&mut self, mm: f64) {
@@ -252,6 +264,9 @@ impl SegmentationWorkspace {
     /// empty, nor the pane open behind another view.
     pub(crate) fn show_vessel(&mut self, on: bool) {
         self.pane.show = on;
+        if !on {
+            self.pane.let_go();
+        }
         let fills = self.maximized == Some(FULL);
         if fills != on && (fills || !self.side_by_side()) {
             self.maximized = None;
@@ -264,6 +279,15 @@ impl SegmentationWorkspace {
             self.show_vessel(true);
         }
         self.maximized = on.then_some(FULL);
+    }
+
+    /// Another image is opened, which has nothing to do with this one: the vessel is not turned,
+    /// all of it is shown, and the pane does not stand in front of the image.
+    pub(crate) fn forget_vessel_view(&mut self) {
+        self.pane.let_go();
+        self.pane.fit();
+        (self.pane.held, self.pane.turn_deg) = (None, 0.0);
+        self.maximized = self.maximized.filter(|m| *m != FULL);
     }
 
     /// The toolbar's button (side by side it is in the row under it, which has the room).
@@ -300,26 +324,35 @@ impl SegmentationWorkspace {
         let by = (deg - self.pane.turn_deg).to_radians();
         self.pane.turn_deg = deg;
         self.turn_following(by);
+        if self.vessels.path.is_none() {
+            // (The turn is that of the next path, not what the last one was held at.)
+            self.pane.held = None;
+        }
         self.carry_turn();
     }
 
     /// Keep the direction the pictures are held in when another path or scan is shown: turns
-    /// count from where a path starts, so the same number there would spin the picture.
+    /// count from where a path starts, so the same number there would spin the picture. It is
+    /// turned as little as brings the one vessel's course to the other's, as the slices are
+    /// ([`Following`]): so they stay together, and going there and back undoes itself.
     pub(crate) fn carry_turn(&mut self) {
         let second = self.scans.editing_second;
         let Some(p) = &self.vessels.path else { return };
-        if let Some(h) = self.pane.held.as_ref().filter(|h| h.key != p.key) {
+        // (Away from the vessel the place says nothing: it is held where it was last seen.)
+        let mut s = self.vessels.s;
+        if let Some(h) = self.pane.held.as_ref().filter(|h| h.key == p.key) {
+            s = if self.vessels.away { h.s } else { s };
+        } else if let Some(h) = &self.pane.held {
             let to = if h.second == second { glam::DMat4::IDENTITY } else { self.scans.to_other_world().inverse() };
-            let f = p.path.at(p.path.nearest(to.transform_point3(h.at)).0);
-            let down = to.transform_vector3(h.down).normalize_or_zero();
-            let (u, v) = (down.dot(f.u), down.dot(f.v));
-            // (Along this vessel it says nothing of how to hold it.)
-            if u.hypot(v) > 0.1 {
-                self.pane.turn_deg = Pane::turned(v.atan2(u).to_degrees());
-            }
+            let there = p.path.nearest(to.transform_point3(h.at)).0;
+            let f = p.path.at(there);
+            let [along, down] = [h.along, h.down].map(|x| to.transform_vector3(x).normalize());
+            let down = DQuat::from_rotation_arc(along, f.tangent * along.dot(f.tangent).signum()) * down;
+            self.pane.turn_deg = Pane::turned(down.dot(f.v).atan2(down.dot(f.u)).to_degrees());
+            s = if self.vessels.away { there } else { s };
         }
-        let f = p.path.at(self.vessels.s);
-        self.pane.held = Some(Held { key: p.key, second, at: f.centre, down: f.dir(self.pane.turn_deg.to_radians()) });
+        let f = p.path.at(s);
+        self.pane.held = Some(Held { key: p.key, s, second, at: f.centre, along: f.tangent, down: f.dir(self.pane.turn_deg.to_radians()) });
     }
 
     // ------------------------------------------------------------------ the pane
@@ -399,6 +432,7 @@ impl SegmentationWorkspace {
             ui.selectable_value(&mut self.pane.both, false, "Blended").on_hover_text("The other scan over this one, as the slider between them has it");
             ui.selectable_value(&mut self.pane.both, true, "Both").on_hover_text("Scan 1 above scan 2, at the same places along the vessel, each with its own window and segments");
         }
+        self.pane_compare(ui);
         ui.toggle_value(&mut self.pane.curved, "Curved").on_hover_text("Its course beside it, stretched out flat: every length in that picture is true. Turn turns it about the line from its start to the point farthest from it");
         let mut follow = self.vessels.align;
         if ui.toggle_value(&mut follow, "Follow").on_hover_text("The slices follow the vessel: one view its cross-section, the other two along it").clicked() {
@@ -419,6 +453,46 @@ impl SegmentationWorkspace {
         ui.add(egui::Label::new(RichText::new("ⓘ").weak()).sense(egui::Sense::hover())).on_hover_text(ABOUT);
         if self.vessels.result.as_ref().zip(self.seg.as_ref()).is_some_and(|(r, s)| r.version != s.version) {
             ui.colored_label(crate::WARN, "⚠ segments changed").on_hover_text("The segments changed since the centerline was extracted: the outline is as they are now, the path and the diameters are not. Extract the centerline again");
+        }
+    }
+
+    /// The other scan lies over this one in the vessel view alone: side by side, where the
+    /// slices show each by itself and there is no bar for how the two are shown together.
+    pub(crate) fn blended_here_alone(&self) -> bool {
+        self.side_by_side() && self.vessel_shown() && !self.pane.both && self.state.as_ref().is_some_and(|s| s.fusion.is_none())
+    }
+
+    /// How the two scans are shown together, where only the pane shows them so.
+    fn pane_compare(&mut self, ui: &mut egui::Ui) {
+        let Some(was) = self.other_over().filter(|_| self.blended_here_alone()) else { return };
+        let mut f = was.clone();
+        ui.menu_button(format!("{} ▾", f.compare.label()), |ui| {
+            for c in Compare::ALL {
+                if ui.selectable_label(f.compare == c, c.label()).clicked() {
+                    f.compare = c;
+                }
+            }
+        })
+        .response
+        .on_hover_text("How the two scans are shown together: blended by the slider in the picture, scan 1 or 2 on either side of a divider, or one at a time (T)");
+        match f.compare {
+            Compare::Blend => {}
+            Compare::Wipe => {
+                ui.add(egui::DragValue::from_get_set(|v| {
+                    f.wipe = v.map_or(f.wipe, |v| (v / 100.0) as f32);
+                    f.wipe as f64 * 100.0
+                }).speed(0.5).range(0.0..=100.0).max_decimals(0).prefix("Divider ").suffix(" %"))
+                .on_hover_text("Where the divider stands, from the left");
+            }
+            Compare::Toggle => {
+                let n = if f.showing != self.scans.editing_second { 2 } else { 1 };
+                if ui.button(format!("Scan {n} shown")).on_hover_text("Show the other one (T)").clicked() {
+                    f.showing = !f.showing;
+                }
+            }
+        }
+        if f != was {
+            self.scans.look.set(&f, self.scans.editing_second);
         }
     }
 
@@ -483,6 +557,11 @@ impl SegmentationWorkspace {
         } else {
             ("Extract a centerline (Centerline section)".to_string(), Some("Extract centerline".to_string()))
         };
+        // (Behind the text and the button: the other views come back from here too.)
+        if ui.interact(body, egui::Id::unique("segmentation.vessel_pane.empty"), egui::Sense::click()).double_clicked() {
+            self.fill_vessel(self.maximized != Some(FULL));
+            ui.ctx().request_repaint();
+        }
         let at = Rect::from_center_size(body.center(), vec2(body.width(), 60.0_f32.min(body.height())));
         let clicked = ui.scope_builder(UiBuilder::new().max_rect(at), |ui| {
             ui.vertical_centered(|ui| {
@@ -644,7 +723,8 @@ impl SegmentationWorkspace {
             return (names, None);
         }
         if self.side_by_side() && fusion.is_some_and(|f| self.scans.is_ours(f)) {
-            let fade = self.scans.look.fade;
+            let shows = fusion.map_or(0.0, crate::scans::shows);
+            let fade = if self.scans.editing_second { 1.0 - shows } else { shows };
             return (vec![(format!("1 · {first}"), 1.0 - fade), (format!("2 · {second}"), fade)], fusion.is_some_and(|f| f.compare == Compare::Blend).then_some(fade));
         }
         self.corner_names()
@@ -717,7 +797,7 @@ impl SegmentationWorkspace {
 
     fn as_it_was(&self) -> Option<Box<Before>> {
         let (v, state) = (&self.vessels, self.state.as_ref()?);
-        Some(Box::new(Before { s: v.s, away: v.away, seen: v.seen, following: v.following.clone(), state: state.clone(), views: std::array::from_fn(|k| self.views[k].nav.clone()) }))
+        Some(Box::new(Before { s: v.s, away: v.away, seen: v.seen, following: v.following.clone(), state: ViewState { fusion: None, ..state.clone() }, views: std::array::from_fn(|k| self.views[k].nav.clone()), marks: v.marks.as_they_are() }))
     }
 
     /// The press turned out to be the first button of a window / level drag: what it moved is
@@ -726,6 +806,7 @@ impl SegmentationWorkspace {
         let Some(b) = self.pane.before.take() else { return };
         let v = &mut self.vessels;
         (v.s, v.away, v.seen, v.following) = (b.s, b.away, b.seen, b.following);
+        v.marks.put_back(b.marks);
         if self.in_mpr() && !b.state.mpr {
             self.set_mpr(false);
         }
@@ -1480,7 +1561,8 @@ mod tests {
         assert!(there.dot(held) > 0.95, "{there} {held}");
         rig.ws.switch_scan().unwrap();
         rig.idle(3);
-        assert!(down(&rig, false).dot(held) > 0.95, "{} {held}, {deg} {}", down(&rig, false), rig.ws.pane.turn_deg);
+        let off = |rig: &Rig| (rig.ws.pane.turn_deg - deg + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(off(&rig).abs() < 0.2, "{}", off(&rig));
         // From the other end the vessel runs the other way: what is down stays down.
         let starts = rig.ws.vessels.starts(0);
         let tip = starts.iter().find(|s| matches!(s.0, PathStart::Tip(_))).expect("another tip").0;
@@ -1489,6 +1571,198 @@ mod tests {
         assert!(rig.ws.vessels.path.as_ref().unwrap().key.1 == tip);
         let s = rig.ws.vessels.s;
         assert!(down(&rig, false).dot(held) > 0.8 || rig.ws.vessels.away, "at {s}: {} {held}", down(&rig, false));
+    }
+
+    #[test]
+    fn going_from_scan_to_scan_does_not_turn_the_vessel_little_by_little() {
+        // The second scan's line leans 15 degrees to the first's, on a bend; and once more
+        // running the other way.
+        for back in [false, true] {
+            for follow in [false, true] {
+                let mut rig = Rig::new();
+                let bend = |lean: f64, back: bool| {
+                    let q = DQuat::from_axis_angle(DVec3::Y, lean.to_radians());
+                    let mut line: Vec<DVec3> = (0..=60).map(|k| k as f64 / 60.0).map(|a| q * DVec3::new(14.0 * (1.0 - a.cos()), 2.0 * a, 14.0 * a.sin() - 6.0)).collect();
+                    if back {
+                        line.reverse();
+                    }
+                    line
+                };
+                rig.ws.scans.set_pose(DMat4::IDENTITY);
+                for (n, lean) in [(0, 0.0), (1, 15.0)] {
+                    rig.ws.on_side(n, |ws| {
+                        ws.vessels = crate::vessels::Vessels { align: follow, ..Default::default() };
+                        ws.vessels.result = Some(crate::vessel_follow::tests::line(ws.volume.as_ref().unwrap(), &bend(lean, back && n == 1), 900 + n as u64));
+                    });
+                }
+                rig.idle(2);
+                rig.ws.go_along(7.0);
+                rig.ws.turn_vessel(75.0);
+                rig.idle(2);
+                assert_eq!(rig.ws.across().is_some(), follow);
+                let (deg, frames) = (rig.ws.pane.turn_deg, rig.ws.state.as_ref().unwrap().frames);
+                for k in 0..20 {
+                    rig.ws.switch_scan().unwrap();
+                    rig.idle(2);
+                    if k % 2 == 0 {
+                        assert_eq!(rig.ws.across().is_some(), follow);
+                        continue;
+                    }
+                    let off = (rig.ws.pane.turn_deg - deg + 180.0).rem_euclid(360.0) - 180.0;
+                    assert!(off.abs() < 1.0, "back {back} follow {follow}, there and back {} times: {off} degrees", k / 2 + 1);
+                }
+                // The slices are where they were too, and with the picture.
+                if let (Some(a), Some(b)) = (frames, rig.ws.state.as_ref().unwrap().frames) {
+                    assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.dot(*b) > 1f64.to_radians().cos()), "back {back}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_drag_begun_on_a_point_leaves_the_measurement_as_it_was() {
+        for pair in [false, true] {
+            let mut rig = if pair { Rig::paired(PairLayout::Columns) } else { Rig::new() };
+            let length = rig.length();
+            rig.ws.add_mark(Kind::Narrowing, &[length * 0.3, length * 0.6]).unwrap();
+            rig.ws.add_mark(Kind::Length, &[length * 0.1, length * 0.8]).unwrap();
+            rig.idle(2);
+            let was = rig.ws.vessels.marks.as_they_are();
+            let at = rig.along(0, length * 0.6);
+            rig.point(at + vec2(2.0, 0.0));
+            rig.press(at + vec2(2.0, 0.0), Primary, true);
+            rig.point(at + vec2(12.0, 1.0));
+            assert!(rig.ws.vessels.marks.moving() && rig.ws.vessels.marks.items != was.0, "the point is dragged so far");
+            rig.press(at + vec2(12.0, 1.0), PointerButton::Secondary, true);
+            for x in [30.0, 60.0] {
+                rig.point(at + vec2(x, 9.0));
+            }
+            rig.press(at + vec2(60.0, 9.0), PointerButton::Secondary, false);
+            rig.point(at + vec2(70.0, 9.0));
+            rig.press(at + vec2(70.0, 9.0), Primary, false);
+            rig.idle(2);
+            assert!(rig.ws.vessels.marks.as_they_are() == was && !rig.ws.vessels.marks.moving(), "pair {pair}");
+        }
+    }
+
+    #[test]
+    fn another_image_starts_with_a_vessel_view_of_its_own() {
+        let mut rig = Rig::new();
+        rig.ws.pane.set_across(33.0);
+        rig.ws.turn_vessel(70.0);
+        rig.ws.pane.lumen[0].nav.zoom = 5.0;
+        rig.ws.fill_vessel(true);
+        rig.idle(2);
+        // The same segments on another image of the grid: as it was.
+        rig.ws.forget_volume(true);
+        assert!(rig.ws.pane.turn_deg == 70.0 && rig.ws.maximized == Some(FULL));
+        rig.ws.forget_volume(false);
+        rig.ws.finish_loading(Ok(scan("next", [40, 44, 48], 0.7, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO, DMat4::IDENTITY)), false);
+        rig.idle(3);
+        assert!(rig.ws.vessel_shown() && rig.ws.rects.iter().any(|r| r.is_positive()), "the image is seen");
+        assert_eq!(rig.ws.pane.lumen[0].nav.zoom, 1.0);
+        rig.ws.vessels.result = Some(crate::vessel_follow::tests::line(rig.ws.volume.as_ref().unwrap(), &[DVec3::new(0.0, 0.0, -8.0), DVec3::new(1.0, 4.0, 8.0)], 901));
+        rig.idle(3);
+        assert_eq!((rig.ws.pane.turn_deg, rig.ws.pane.across_mm), (0.0, 33.0), "turned by nobody; what is set stays");
+    }
+
+    #[test]
+    fn a_double_click_in_the_empty_pane_brings_the_views_back() {
+        let mut rig = Rig::new();
+        rig.ws.vessels.result = None;
+        rig.ws.fill_vessel(true);
+        rig.idle(3);
+        let at = rig.rect("pane").center() + vec2(0.0, 150.0);
+        rig.double_click(at);
+        assert!(rig.ws.maximized.is_none() && rig.ws.rects.iter().any(|r| r.is_positive()) && rig.ws.vessel_shown());
+        rig.double_click(rig.rect("pane").left_bottom() + vec2(30.0, -20.0));
+        assert_eq!(rig.ws.maximized, Some(FULL));
+    }
+
+    #[test]
+    fn a_scan_closed_is_let_go_by_the_pane() {
+        for (pair, both, shown) in [(false, false, true), (false, false, false), (false, true, true), (true, false, true), (true, true, false)] {
+            let mut rig = if pair { Rig::paired(PairLayout::Columns) } else { Rig::new() };
+            rig.ws.pane.both = both;
+            // (Either scan in the views: each is held over the other.)
+            for _ in 0..2 {
+                rig.idle(2);
+                rig.click(rig.along(rig.ws.scans.editing_second as usize, 5.0));
+                rig.ws.switch_scan().unwrap();
+            }
+            rig.idle(2);
+            let second = std::sync::Arc::downgrade(rig.ws.scans.other_volume().unwrap());
+            rig.ws.show_vessel(shown);
+            rig.ws.close_second().unwrap();
+            assert_eq!(second.strong_count(), 0, "pair {pair} both {both} shown {shown}");
+            rig.idle(2);
+            let first = std::sync::Arc::downgrade(rig.ws.volume.as_ref().unwrap());
+            rig.ws.forget_volume(true);
+            assert_eq!(first.strong_count(), 0, "pair {pair} both {both} shown {shown}");
+        }
+    }
+
+    #[test]
+    fn side_by_side_the_blended_picture_has_its_own_choice_of_wipe_and_toggle() {
+        let mut rig = Rig::new();
+        rig.ws.scans.look.compare = Compare::Toggle;
+        rig.ws.scans.look.showing_second = false;
+        rig.ws.set_side_by_side(true).unwrap();
+        for second in [false, true] {
+            if rig.ws.scans.editing_second != second {
+                rig.ws.switch_scan().unwrap();
+            }
+            rig.idle(3);
+            assert!(rig.ws.state.as_ref().unwrap().fusion.is_none());
+            let says = |rig: &Rig, text: &str| rig.texts.iter().find(|t| t.0 == text && rig.rect("pane").contains(t.1)).map(|t| t.1);
+            // Which is shown: T and the button change it, whichever scan is in use.
+            let n = |rig: &Rig| if says(rig, "Scan 2 shown").is_some() { 2 } else { says(rig, "Scan 1 shown").map_or(0, |_| 1) };
+            let shown = |rig: &Rig| if rig.ws.pane_fusion().unwrap().showing != second { 2 } else { 1 };
+            let was = n(&rig);
+            assert!(was > 0 && shown(&rig) == was, "{:?}", rig.texts);
+            rig.key(Key::T);
+            assert!(n(&rig) == 3 - was && shown(&rig) == 3 - was);
+            let button = says(&rig, &format!("Scan {} shown", 3 - was)).unwrap();
+            rig.click(button);
+            assert_eq!((n(&rig), shown(&rig)), (was, was));
+        }
+        // Another way to show them, from the menu; T then goes from one end of the slider to the
+        // other, as in the slices.
+        let menu = rig.texts.iter().find(|t| t.0 == "Toggle ▾").unwrap().1;
+        rig.click(menu);
+        let blend = rig.texts.iter().filter(|t| t.0 == "Blend").next_back().expect("a menu").1;
+        rig.click(blend);
+        assert_eq!(rig.ws.scans.look.compare, Compare::Blend);
+        rig.key(Key::T);
+        let fade = rig.ws.scans.look.fade;
+        rig.key(Key::T);
+        assert!((fade - rig.ws.scans.look.fade).abs() == 1.0, "{fade} {}", rig.ws.scans.look.fade);
+        // One above the other there is nothing to choose, and T does nothing.
+        rig.ws.pane.both = true;
+        rig.idle(2);
+        let look = rig.ws.scans.look;
+        rig.key(Key::T);
+        assert!(rig.ws.scans.look == look && !rig.texts.iter().any(|t| t.0 == "Blend ▾"));
+    }
+
+    #[test]
+    fn option_and_a_drag_turn_the_vessel_and_go_nowhere() {
+        for pair in [false, true] {
+            let mut rig = if pair { Rig::paired(PairLayout::Rows) } else { Rig::new() };
+            let p = rig.along(0, 6.0);
+            rig.click(p);
+            let (s, deg) = (rig.ws.vessels.s, rig.ws.pane.turn_deg);
+            let alt = Modifiers::ALT;
+            let button = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: Primary, pressed, modifiers: alt };
+            rig.frame(vec![Event::ModifiersChanged(alt), Event::PointerMoved(p), button(p, true)]);
+            for y in [15.0, 40.0] {
+                rig.point(p - vec2(0.0, y));
+            }
+            rig.frame(vec![button(p - vec2(0.0, 40.0), false), Event::ModifiersChanged(Modifiers::NONE)]);
+            rig.idle(3);
+            assert!((Pane::turned(rig.ws.pane.turn_deg - deg) - 20.0).abs() < 1e-3, "pair {pair}: {deg} {}", rig.ws.pane.turn_deg);
+            assert!((rig.ws.vessels.s - s).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -1586,8 +1860,14 @@ mod tests {
         // Without a centerline it is opened all the same.
         rig.ws.vessels.result = None;
         rig.idle(2);
-        act(&mut rig.ws, &ctx, "vessel_view", json!({"show": true})).unwrap();
-        assert!(rig.ws.vessel_shown());
+        let (_, before) = (rig.ws.turn_vessel(10.0), rig.ws.pane.turn_deg);
+        act(&mut rig.ws, &ctx, "vessel_view", json!({"show": true, "turn_deg": 40.0})).unwrap();
+        assert!(rig.ws.vessel_shown() && before == 10.0 && rig.ws.pane.turn_deg == 40.0);
+        act(&mut rig.ws, &ctx, "vessel_view", json!({"turn_deg": 55.0})).unwrap();
+        // (Kept by the centerline then extracted.)
+        rig.centerline();
+        rig.idle(2);
+        assert_eq!(rig.ws.pane.turn_deg, 55.0);
         assert!(rig.ws.vessel_log().starts_with(" vessel=on"));
     }
 }

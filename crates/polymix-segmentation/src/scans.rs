@@ -158,6 +158,26 @@ pub(crate) struct Look {
     pub colour_map: ColourMap,
 }
 
+impl Look {
+    /// As `f`, the other scan over the one in the views, has it (`second`: scan 2 is in them).
+    pub(crate) fn set(&mut self, f: &Fusion, second: bool) {
+        self.fade = if second { 1.0 - f.opacity } else { f.opacity };
+        self.compare = f.compare;
+        self.wipe = f.wipe;
+        self.showing_second = f.showing != second;
+        self.colour_map = f.colour_map;
+    }
+}
+
+/// How much of the second image shows (0–1).
+pub(crate) fn shows(f: &Fusion) -> f32 {
+    match f.compare {
+        Compare::Blend => f.opacity,
+        Compare::Wipe => 0.5,
+        Compare::Toggle => f.showing as u8 as f32,
+    }
+}
+
 /// The second scan, where it lies on the first, and how the two are shown.
 pub(crate) struct Scans {
     /// The scan not in the views (scan 2 while scan 1 is edited, and the other way round).
@@ -517,6 +537,7 @@ impl SegmentationWorkspace {
         let Some(first) = self.volume.clone() else { return };
         let same_grid = self.scans.other_volume().is_some_and(|o| crate::same_grid(&o.geometry, Some(&vol.geometry)));
         self.drop_ours();
+        self.pane.let_go();
         // Segments a project brought without their image go over it now.
         let waiting = self.scans.other.take().filter(|o| same_grid && o.source.as_ref().is_some_and(|s| s.missing));
         let mut scan = Scan::loaded(vol, source);
@@ -702,6 +723,7 @@ impl SegmentationWorkspace {
             self.switch_scan()?;
         }
         self.drop_ours();
+        self.pane.let_go();
         self.scans.loading = None;
         self.scans.other = None;
         self.scans.fit = None;
@@ -855,15 +877,23 @@ impl SegmentationWorkspace {
         if !matches!((&other.volume, &f.placed), (Some(v), Some(p)) if Arc::ptr_eq(v, &p.volume)) {
             return;
         }
-        let second = self.scans.editing_second;
-        let l = &mut self.scans.look;
-        l.fade = if second { 1.0 - f.opacity } else { f.opacity };
-        l.compare = f.compare;
-        l.wipe = f.wipe;
-        l.showing_second = f.showing != second;
-        l.colour_map = f.colour_map;
+        self.scans.look.set(f, self.scans.editing_second);
         if let Some(s) = &mut other.state {
             s.window = f.window;
+        }
+    }
+
+    /// T: the second image over the first, or back.
+    pub(crate) fn swap_compared(&mut self) {
+        let swap = |f: &mut Fusion| match f.compare {
+            Compare::Toggle => f.showing = !f.showing,
+            _ => f.opacity = if f.opacity > 0.0 { 0.0 } else { 1.0 },
+        };
+        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
+            swap(f);
+        } else if let Some(mut f) = self.other_over().filter(|_| self.blended_here_alone()) {
+            swap(&mut f);
+            self.scans.look.set(&f, self.scans.editing_second);
         }
     }
 
@@ -874,11 +904,7 @@ impl SegmentationWorkspace {
         let fusion = self.state.as_ref().and_then(|s| s.fusion.as_ref());
         let blended = fusion.is_some_and(|f| f.compare == Compare::Blend);
         let ours = fusion.is_some_and(|f| self.scans.is_ours(f));
-        let shows = fusion.map_or(0.0, |f| match f.compare {
-            Compare::Blend => f.opacity,
-            Compare::Wipe => 0.5,
-            Compare::Toggle => f.showing as u8 as f32,
-        });
+        let shows = fusion.map_or(0.0, shows);
         let fade = if ours && self.scans.editing_second { 1.0 - shows } else { shows };
         let mut names = Vec::new();
         if self.scans.other.is_some() {
