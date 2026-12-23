@@ -438,7 +438,9 @@ impl SegmentationWorkspace {
         self.ready_to_place()?;
         let (tool, placing) = (self.measure.tool, self.vessels.placing);
         let to = self.scans.to_other_world();
+        let in_3d = self.shown_in_3d(&to);
         self.swap_in()?;
+        self.show_in_3d(in_3d);
         self.vessels.placing = placing;
         if self.measure.tool != tool {
             self.measure.choose(tool);
@@ -1699,7 +1701,8 @@ mod tests {
             rig.point(p);
             rig.button(p, PointerButton::Primary, true);
             // (The landmarks' numbers lie where the volume it is drawn with puts them.)
-            let numbers = |rig: &Rig| rig.texts.iter().filter(|t| ["1", "2"].contains(&t.0.as_str()) && rig.ws.rects[1].contains(t.1)).cloned().collect::<Vec<_>>();
+            // (Not the smoothing beside its slider, at the top.)
+            let numbers = |rig: &Rig| rig.texts.iter().filter(|t| ["1", "2"].contains(&t.0.as_str()) && rig.ws.rects[1].contains(t.1) && t.1.y > rig.ws.rects[1].top() + 60.0).cloned().collect::<Vec<_>>();
             let at_once = numbers(&rig);
             assert!(rig.ws.in_use() == n && at_once.len() == 3, "{at_once:?}");
             rig.idle(1);
@@ -2256,6 +2259,56 @@ mod tests {
                 let at = rig.text("Smooth");
                 assert!(at.x < rig.size.x - 24.0, "{look:?} {on}: {at}");
             }
+        }
+    }
+
+    #[test]
+    fn the_3d_view_works_as_one_whichever_scan_is_in_use() {
+        use polymix_imaging::{Crop3d, CropBox, Cut};
+        let mut rig = Rig::paired(PairLayout::PlaneAnd3d);
+        let world = |ws: &SegmentationWorkspace| {
+            let p = ws.volume.as_ref().unwrap().geometry.world(ws.state.as_ref().unwrap().cursor);
+            if ws.in_use() == 0 { p } else { ws.scans.pose.transform_point3(p) }
+        };
+        let vol = rig.ws.volume.clone().unwrap();
+        let whole = CropBox::whole(&vol);
+        rig.ws.view3d.crop = Crop3d { bounds: Some(CropBox { half: whole.half * 0.6, ..whole }), cut: Cut::None };
+        rig.ws.view3d.planes = false;
+        rig.idle(2);
+        let rect = rig.ws.rects[1];
+        assert!(rect.is_positive());
+        let kept = |ws: &SegmentationWorkspace| {
+            let b = ws.view3d.crop.bounds.unwrap();
+            (if ws.in_use() == 0 { b.centre } else { ws.scans.pose.transform_point3(b.centre) }, b.half)
+        };
+        let before = kept(&rig.ws);
+        // Each scan alone, by the slider of the 3D view, is what a click there finds.
+        for fade in [0.0, 1.0] {
+            rig.ws.scans.look.fade = fade;
+            rig.idle(1);
+            let seen = |ws: &mut SegmentationWorkspace| {
+                let v = ws.volume.clone().unwrap();
+                let p = ws.seen_3d(&v, rect, rect.center()).expect("something is seen");
+                let w = v.geometry.world(p.voxel);
+                (p.other, if ws.in_use() == 0 { w } else { ws.scans.pose.transform_point3(w) })
+            };
+            let (other, at) = seen(&mut rig.ws);
+            assert_eq!(other, fade > 0.5);
+            rig.ws.activate_other().unwrap();
+            rig.idle(2);
+            let (other, there) = seen(&mut rig.ws);
+            assert_eq!(other, fade < 0.5);
+            // (Sight goes in steps of half a voxel, from where the volume begins.)
+            assert!(at.distance(there) < 0.8, "{at} {there}");
+            // The crop came along, at the same place.
+            let now = kept(&rig.ws);
+            assert!(now.0.distance(before.0) < 1e-6 && now.1.distance(before.1) < 1e-6 && !rig.ws.view3d.planes);
+            // A click there takes both scans' slices to it.
+            rig.ws.go_to_seen(&rig.ws.volume.clone().unwrap(), rect, rect.center());
+            rig.idle(2);
+            assert!(world(&rig.ws).distance(at) < 0.8 && rig.apart() < 1e-6);
+            rig.ws.activate_other().unwrap();
+            rig.idle(2);
         }
     }
 }

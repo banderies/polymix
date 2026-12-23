@@ -106,7 +106,7 @@ impl Scan {
         }
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         self.source.as_ref().map_or_else(|| "the other scan".into(), |s| s.label.clone())
     }
 }
@@ -636,7 +636,9 @@ impl SegmentationWorkspace {
         };
         // MPR stays on, its planes through the same anatomy.
         let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
+        let in_3d = self.shown_in_3d(&to_other);
         self.swap_in()?;
+        self.show_in_3d(in_3d);
         if let (Some(v), Some(s), Some(p)) = (&self.volume, &mut self.state, at) {
             let ijk = v.geometry.matrix().inverse().transform_point3(p);
             if (0..3).all(|a| ijk[a] >= -0.5 && ijk[a] <= v.dims[a] as f64 - 0.5) {
@@ -780,6 +782,13 @@ impl SegmentationWorkspace {
         self.fusion_job.is_some() || self.scans.other.as_ref().is_some_and(|o| o.fusion_job.is_some())
     }
 
+    /// Voxel coordinates of the scan in the views → the other scan's, where the placement puts
+    /// it (shown or not).
+    pub(crate) fn other_to_voxel(&self) -> Option<DMat4> {
+        let (vol, other) = (self.volume.as_ref()?, self.scans.other_volume()?);
+        Some(other.geometry.matrix().inverse() * self.scans.to_other_world() * vol.geometry.matrix())
+    }
+
     /// Show the other scan over the one in the views, where the placement puts it (each frame,
     /// before the toolbar and the views); not while the Overlay menu's image is shown.
     pub(crate) fn place_other(&mut self) {
@@ -789,9 +798,10 @@ impl SegmentationWorkspace {
             self.drop_ours();
             return;
         }
+        let to_voxel = self.other_to_voxel();
         let sc = &self.scans;
-        let (Some(other), Some(vol), Some(state)) = (sc.other.as_ref(), &self.volume, self.state.as_mut()) else { return };
-        let (Some(ov), Some(os)) = (&other.volume, &other.state) else { return };
+        let (Some(other), Some(state)) = (sc.other.as_ref(), self.state.as_mut()) else { return };
+        let (Some(ov), Some(os), Some(to_voxel)) = (&other.volume, &other.state, to_voxel) else { return };
         let ours = state.fusion.as_ref().map(|f| sc.is_ours(f));
         if !sc.show {
             if ours == Some(true) {
@@ -802,7 +812,6 @@ impl SegmentationWorkspace {
         if ours == Some(false) {
             return;
         }
-        let to_voxel = ov.geometry.matrix().inverse() * sc.to_other_world() * vol.geometry.matrix();
         let l = sc.look;
         let f = Fusion {
             opacity: if sc.editing_second { 1.0 - l.fade } else { l.fade },
@@ -2019,7 +2028,7 @@ pub(crate) mod tests {
     }
 
     /// Scan 1 in the views, scan 2 beside it a little off and on another grid, each with a segment.
-    fn two_scans() -> SegmentationWorkspace {
+    pub(crate) fn two_scans() -> SegmentationWorkspace {
         let mut ws = SegmentationWorkspace::new(&egui::Context::default(), None);
         let axes = [DVec3::X, DVec3::Y, DVec3::Z];
         ws.finish_loading(Ok(scan("mri", [28, 26, 20], 1.6, axes, DVec3::ZERO, DMat4::IDENTITY)), false);

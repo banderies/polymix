@@ -495,6 +495,27 @@ mod tests {
         assert_eq!(shown(&ws), (2, 1));
     }
 
+    /// The centerline over the 3D view goes and comes with everything drawn over the images.
+    #[test]
+    fn the_centerline_in_3d_goes_with_the_rest() {
+        let ctx = egui::Context::default();
+        let mut ws = vessel_and_bone(&ctx);
+        ws.seg.as_mut().unwrap().selected = Some(0);
+        ws.extract_centerline(&ctx);
+        finish(&mut ws, &ctx);
+        let lines = |ws: &mut SegmentationWorkspace, info: bool| {
+            ws.info = info;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+            let view = ws.rects[1];
+            let is_line = |s: &egui::Shape| matches!(s, egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(LINE));
+            out.shapes.iter().filter(|s| view.contains_rect(s.clip_rect) && is_line(&s.shape)).count()
+        };
+        assert_eq!(lines(&mut ws, true), 2, "a line per branch");
+        assert_eq!(lines(&mut ws, false), 0);
+        assert_eq!(lines(&mut ws, true), 2);
+    }
+
     #[test]
     fn sections_and_stations_are_whole_where_the_centerline_crosses_a_cavity() {
         let ctx = egui::Context::default();

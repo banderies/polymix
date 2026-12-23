@@ -5,6 +5,7 @@
 
 use mm_volume::load::{load_volume, LoadedVolume};
 use mm_volume::model::Volume;
+use polymix_imaging::profile::ProfileImage;
 use polymix_imaging::{layers, ColourMap, Fusion, Layout, Measurements, SliceOptions, SliceView, ViewState, PLANES};
 use polymix_workspace::jobs::Job;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,9 @@ pub struct Viewer {
     /// The own names (not masked) of the image shown and of the one loading.
     name: String,
     loading_name: String,
+    /// The unit of their values.
+    unit: &'static str,
+    loading_unit: &'static str,
     pub error: Option<String>,
     smooth: bool,
     crosshair: bool,
@@ -70,7 +74,7 @@ pub struct Viewer {
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), error: None, smooth: true, crosshair: true, info: true }
+        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), unit: "", loading_unit: "", error: None, smooth: true, crosshair: true, info: true }
     }
 }
 
@@ -108,6 +112,7 @@ impl Viewer {
         self.failed = None;
         self.error = None;
         self.loading_name.clone_from(&v.name);
+        self.loading_unit = ProfileImage::unit_of(&v);
         // (No progress is shown for it: only the stop.)
         self.loading = Some((k, Load::spawn("Loading the viewer's image", ctx, move |go_on| load_volume(&v, MAX_VOXELS, go_on))));
     }
@@ -171,6 +176,7 @@ impl Viewer {
                     self.state = Some(state);
                     self.volume = Some((k, v));
                     self.name = std::mem::take(&mut self.loading_name);
+                    self.unit = self.loading_unit;
                     self.stale = false;
                     // A comparison still loading was resampled onto the image just replaced:
                     // it stops instead of landing over this one.
@@ -295,6 +301,13 @@ impl Viewer {
         self.measure.input(&vol, &responses);
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos());
+        if self.measure.profile.open {
+            let mut images = vec![ProfileImage::own(mask(&self.name), self.unit, vol.clone())];
+            images.extend(state.fusion.as_ref().map(|f| ProfileImage::over(f, choices)));
+            if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
+                state.cursor = at;
+            }
+        }
         if self.info {
             let shows = state.fusion.as_ref().map_or(0.0, |f| match f.compare {
                 polymix_imaging::Compare::Blend => f.opacity,
@@ -353,6 +366,56 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
             v.tick();
         }
+    }
+
+    /// The values along a distance, graphed in a window over the viewer: under the image's masked
+    /// name, a click in it moving the crosshair, gone with what is drawn over the images.
+    #[test]
+    fn a_distance_is_graphed_over_the_viewer() {
+        let g = Geometry::from_axes([20, 20, 20, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = Arc::new(LoadedVolume::from_values("ramp", [20, 20, 20], (0..8000).map(|k| (k % 20) as f32).collect(), g));
+        let (a, b) = (DVec3::new(2.0, 9.0, 9.0), DVec3::new(17.0, 9.0, 9.0));
+        let line = polymix_imaging::measure::measure(&vol, polymix_imaging::MeasureTool::Ruler, mm_volume::slice::Plane::Axial, 9, vec![a, b]);
+        let state = ViewState::new(&vol);
+        let mut v = Viewer { open: true, volume: Some((1, vol)), state: Some(state), name: "Smith^Jane".into(), ..Viewer::default() };
+        v.measure.items.push(line);
+        v.measure.show_profile(0);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |v: &mut Viewer, events: Vec<egui::Event>| {
+            time += 0.12;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+            let out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                v.ui_with(ui, "image", &[], &|_| "Image 1".into());
+            });
+            let mut texts = Vec::new();
+            fn add(s: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| add(s, texts)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| add(&s.shape, &mut texts));
+            texts
+        };
+        (0..4).for_each(|_| drop(frame(&mut v, Vec::new())));
+        let texts = frame(&mut v, Vec::new());
+        let title = texts.iter().find(|t| t.0 == "Values along the line").expect("the window").1;
+        assert!(!texts.iter().any(|t| t.0.contains("Smith")), "{texts:?}");
+        assert!(texts.iter().filter(|t| t.0.contains("Image 1")).count() > 3, "in the views' corners and over the graph: {texts:?}");
+        // In the graph, right of its middle.
+        let before = v.state.as_ref().unwrap().cursor;
+        let at = title.center() + egui::vec2(60.0, 120.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for e in [egui::Event::PointerMoved(at), button(true), button(false)] {
+            frame(&mut v, vec![e]);
+        }
+        let cursor = v.state.as_ref().unwrap().cursor;
+        assert!(cursor != before && cursor.x > 9.5 && cursor.x < 17.0 && (cursor.y, cursor.z) == (9.0, 9.0), "{cursor}");
+        v.info = false;
+        frame(&mut v, Vec::new());
+        assert!(!frame(&mut v, Vec::new()).iter().any(|t| t.0 == "Values along the line"));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! Another volume can be faded over it ([`Over`]), seen by the same camera from its own cached
 //! frame, so that fading casts no rays.
 
+use crate::crop3d::{self, Crop3d};
 use crate::slice_view::{LabelOverlay, ViewState};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, wgpu};
@@ -30,7 +31,9 @@ const MAX_TEXELS: usize = 160_000_000;
 /// Edge (in texels) of the bricks whose value ranges and occupancy let rays skip empty space.
 const BRICK: usize = 8;
 /// Samples per texel along the ray.
-const RATE: f32 = 1.5;
+pub(crate) const RATE: f32 = 1.5;
+/// Opacity of the brightest voxel in Volume, at opacity 1.
+pub(crate) const OPACITY: f32 = 0.12;
 /// Samples per texel of a MIP while the view moves.
 const MOVING_MIP_RATE: f32 = 1.0;
 /// Pixels per texel from which a moving view is drawn at half size: below it, the rays of a
@@ -73,12 +76,14 @@ struct Uniforms {
     background: [f32; 4],
     light: [f32; 4],
     bricks: [f32; 4],
+    clip: [[f32; 4]; crop3d::MOST],
     palette: [[f32; 4]; 256],
 }
 
-/// The ray-casting pipeline that draws `u`: one per mode, with segments shown or not.
+/// The ray-casting pipeline that draws `u`: one per mode, with segments shown or not, and with
+/// or without a crop.
 fn pipeline_slot(u: &Uniforms) -> usize {
-    (u.window[3] as usize).min(2) * 2 + (u.labels[0] > 0.5) as usize
+    (u.window[3] as usize).min(2) * 2 + (u.labels[0] > 0.5) as usize + if u.light[3] > 0.0 { 6 } else { 0 }
 }
 
 /// Where a frame drawn into a view's cache texture goes ([`Draw::paint`]).
@@ -108,6 +113,14 @@ pub struct VolumeView3d {
     /// Something drawn over the view has the left button (a seed under the pointer, or
     /// dragged): the camera does not turn.
     pub held: bool,
+    /// Show the slice planes and the crosshair ([`crate::planes3d`]).
+    pub planes: bool,
+    /// What of the volume is shown ([`crate::crop3d`]).
+    pub crop: Crop3d,
+    /// Draw the crop's box, and its handles.
+    pub lines: bool,
+    pub handles: bool,
+    pub(crate) crop_drag: Option<crop3d::Drag>,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -211,7 +224,7 @@ struct Gpu {
     pipeline_layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     /// Ray casting for each [`pipeline_slot`], made when first needed.
-    pipelines: [Option<wgpu::RenderPipeline>; 6],
+    pipelines: [Option<wgpu::RenderPipeline>; 12],
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Showing cached frames; `None` on an sRGB target (whose frames are drawn directly, as a
@@ -298,7 +311,7 @@ impl Gpu {
 /// The ray caster specialised for [`pipeline_slot`] `slot`; `skip` off walks every sample (to
 /// check that skipping changes nothing).
 fn ray_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, slot: usize, skip: bool) -> wgpu::RenderPipeline {
-    let constants = [("MODE", (slot / 2) as f64), ("LABELS", (slot % 2) as f64), ("SKIP", skip as u8 as f64)];
+    let constants = [("MODE", (slot % 6 / 2) as f64), ("LABELS", (slot % 2) as f64), ("CLIP", (slot / 6) as f64), ("SKIP", skip as u8 as f64)];
     render_pipeline(device, shader, layout, format, "fs", &constants, None)
 }
 
@@ -447,7 +460,11 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, crop: Crop3d::default(), lines: true, handles: true, crop_drag: None, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+    }
+
+    pub(crate) fn crop_id(&self) -> u64 {
+        self.id
     }
 
     pub fn reset_camera(&mut self) {
@@ -485,8 +502,21 @@ impl VolumeView3d {
         ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1.0))
     }
 
+    /// How the camera is turned (radians: about the patient's axis from in front of the face,
+    /// and up) and zoomed.
+    pub fn aim(&self) -> (f32, f32, f32) {
+        (self.yaw, self.pitch, self.zoom)
+    }
+
+    /// Turn and zoom the camera, as far as the mouse can.
+    pub fn set_aim(&mut self, yaw: f32, pitch: f32, zoom: f32) {
+        if yaw.is_finite() && pitch.is_finite() && zoom.is_finite() {
+            (self.yaw, self.pitch, self.zoom) = (yaw, pitch.clamp(-1.55, 1.55), zoom.clamp(0.1, 40.0));
+        }
+    }
+
     /// The camera in `vol`'s own world.
-    fn camera(&self, vol: &LoadedVolume) -> Camera {
+    pub(crate) fn camera(&self, vol: &LoadedVolume) -> Camera {
         let (eye, target, up, fov) = self.room_camera(vol);
         let Some(m) = self.room.map(|r| r.to_own) else { return (eye, target, up, fov) };
         let at = |p: Vec3| m.transform_point3(p.as_dvec3()).as_vec3();
@@ -506,7 +536,7 @@ impl VolumeView3d {
 
     /// The planes a camera's rays run between, about `vol` wherever it is: `placed` maps the
     /// camera's world to `vol`'s, when that is another.
-    fn depths(&self, &(eye, target, _, _): &Camera, placed: Option<DMat4>, vol: &LoadedVolume) -> (f32, f32) {
+    pub(crate) fn depths(&self, &(eye, target, _, _): &Camera, placed: Option<DMat4>, vol: &LoadedVolume) -> (f32, f32) {
         let (centre, r) = Self::bounds(vol);
         let dist = (eye - target).length();
         // (A camera set in another volume's space does not look at this one's middle.)
@@ -534,17 +564,31 @@ impl VolumeView3d {
         let r = ui.allocate_rect(rect, Sense::click_and_drag());
         // Dark whatever the theme, as medical viewers have it.
         let bg = Color32::from_rgb(12, 14, 18);
-        if let Some(d) = self.navigate(ui, &r, vol) {
+        if let Some(d) = self.navigate(ui, &r, rect, vol) {
             state.window = crate::nav::drag_window(state.window, d);
         }
-        let Some(rs) = render_state else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
-            return r;
-        };
+        let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
+        match render_state {
+            Some(rs) => self.cast(ui, rs, vol, state, labels, over, rect, bg),
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
+            }
+        }
+        if let Some(d) = self.crop_handles(ui, vol, rect) {
+            state.window = crate::nav::drag_window(state.window, d);
+        }
+        self.controls(ui, rect, vol, state, has_labels);
+        let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
+        crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
+        r
+    }
+
+    /// Have the GPU cast the volume into `rect`, and `over` over it.
+    #[allow(clippy::too_many_arguments)]
+    fn cast(&mut self, ui: &egui::Ui, rs: &egui_wgpu::RenderState, vol: &Arc<LoadedVolume>, state: &ViewState, labels: Option<&LabelOverlay>, over: Option<Over>, rect: Rect, bg: Color32) {
         let up = self.sync(rs, vol, labels);
         // Without cached frames to blend, the one that shows more is shown.
         let over = over.map(|o| Over { opacity: if up.offscreen { o.opacity.clamp(0.0, 1.0) } else { o.opacity.round() }, ..o });
-        let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
         let over = over.filter(|o| o.opacity > 0.0);
         let mut uniforms = self.uniforms(vol, state, labels, rect, bg, &up);
         // While the view moves (turned, panned, zoomed, windowed), a MIP takes fewer samples and
@@ -567,7 +611,7 @@ impl VolumeView3d {
             let (v, l) = (o.view, o.labels.as_ref());
             (v.mode, v.opacity, v.show_labels, v.label_smoothing) = (self.mode, self.opacity, self.show_labels, self.label_smoothing);
             let up = v.sync(rs, o.volume, l);
-            let mut uniforms = v.uniforms_from(&camera, Some(o.to_world), o.volume, o.window, l, rect, bg, &up);
+            let mut uniforms = v.uniforms_from(&camera, Some(o.to_world), o.volume, o.window, &self.crop.planes(vol, state), l, rect, bg, &up);
             // (It moves with the camera, and by itself while it is being placed.)
             let moving = v.moving(ui.ctx().cumulative_frame_nr(), &uniforms);
             let half = moving && up.offscreen && Self::pixels_per_texel(&camera, o.volume, height_px, up.stride) >= HALF_SIZE_MAGNIFICATION;
@@ -579,10 +623,6 @@ impl VolumeView3d {
             }
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw { id: v.id, rect, uniforms, half, opacity: o.opacity }));
         }
-        self.controls(ui, rect, vol, has_labels);
-        let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
-        crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
-        r
     }
 
     /// Pixels per texel (along the volume's finest axis) at the camera's target, in a view
@@ -605,9 +645,10 @@ impl VolumeView3d {
         seen.before.is_some_and(|b| bytemuck::bytes_of(&b) != bytemuck::bytes_of(u))
     }
 
-    /// Turn, pan and zoom the camera; a left + right drag is window / level instead (its
+    /// Turn, pan and zoom the camera of the view in `rect` with what `r` (the view, or a handle
+    /// on it) has of the mouse; a left + right drag is window / level instead (its
     /// movement returned: across widens the window, down lowers the level).
-    fn navigate(&mut self, ui: &egui::Ui, r: &Response, vol: &LoadedVolume) -> Option<Vec2> {
+    pub(crate) fn navigate(&mut self, ui: &egui::Ui, r: &Response, rect: Rect, vol: &LoadedVolume) -> Option<Vec2> {
         let (primary, secondary, any, delta) = ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.any_down(), i.pointer.delta()));
         let active = r.is_pointer_button_down_on() || r.dragged();
         if !any {
@@ -645,7 +686,7 @@ impl VolumeView3d {
         } else if r.dragged_by(egui::PointerButton::Secondary) {
             // The point at the target's depth follows the cursor.
             let (eye, target, up, fov) = self.room_camera(vol);
-            let per_point = 2.0 * (eye - target).length() * (fov * 0.5).tan() / r.rect.height().max(1.0);
+            let per_point = 2.0 * (eye - target).length() * (fov * 0.5).tan() / rect.height().max(1.0);
             let fwd = (target - eye).normalize();
             let right = fwd.cross(up).normalize();
             let up2 = right.cross(fwd);
@@ -719,6 +760,9 @@ impl VolumeView3d {
         if t0 > t1 {
             return None;
         }
+        // Only what the crop leaves.
+        let world = vol.geometry.matrix();
+        let (t0, t1, _) = crop3d::clip_span(&crop3d::cutting(&self.crop.planes(vol, state), vol, None), world.transform_point3(a), world.transform_point3(b), t0, t1)?;
         let steps = ((t1 - t0) * d.length() * 2.0).ceil().max(1.0) as usize;
         let (c, _) = state.window;
         let level = match self.mode {
@@ -824,13 +868,13 @@ impl VolumeView3d {
     }
 
     fn uniforms(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
-        self.uniforms_from(&self.camera(vol), None, vol, state.window, labels, rect, bg, up)
+        self.uniforms_from(&self.camera(vol), None, vol, state.window, &self.crop.planes(vol, state), labels, rect, bg, up)
     }
 
     /// `vol` seen by `camera`, which is in `vol`'s own world, or in another that `placed` maps
-    /// to it.
+    /// to it. `planes`: what is kept, in the camera's world ([`Crop3d::planes`]).
     #[allow(clippy::too_many_arguments)]
-    fn uniforms_from(&self, camera: &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
+    fn uniforms_from(&self, camera: &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), planes: &[glam::DVec4], labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
         let &(eye, target, up_dir, fov) = camera;
         let (near, far) = self.depths(camera, placed, vol);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
@@ -856,6 +900,7 @@ impl VolumeView3d {
         }
         let bgc = bg.to_normalized_gamma_f32();
         let light = (eye - target).normalize();
+        let (clip, clips) = crop3d::clip_uniforms(&crop3d::cutting(planes, vol, placed), world_to_tex);
         let nb = brick_dims(up.tex_dims);
         Uniforms {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -864,42 +909,58 @@ impl VolumeView3d {
             dims: [up.tex_dims[0] as f32, up.tex_dims[1] as f32, up.tex_dims[2] as f32, RATE],
             window: [norm(c - w * 0.5), norm(c + w * 0.5), norm(threshold), match self.mode { Mode3d::Mip => 0.0, Mode3d::Volume => 1.0, Mode3d::Surface => 2.0 }],
             // Opacity per sample, which stands for `stride` voxels along the ray.
-            labels: [if self.show_labels && labels.is_some() { 1.0 } else { 0.0 }, labels.map(|l| l.opacity.max(0.5)).unwrap_or(1.0), 0.12 * self.opacity * up.stride as f32, if vol.invert { 1.0 } else { 0.0 }],
+            labels: [if self.show_labels && labels.is_some() { 1.0 } else { 0.0 }, labels.map(|l| l.opacity.max(0.5)).unwrap_or(1.0), OPACITY * self.opacity * up.stride as f32, if vol.invert { 1.0 } else { 0.0 }],
             background: [bgc[0], bgc[1], bgc[2], 1.0],
-            light: [light.x, light.y, light.z, 0.0],
+            light: [light.x, light.y, light.z, clips],
             bricks: [nb[0] as f32, nb[1] as f32, nb[2] as f32, BRICK as f32],
+            clip,
             palette,
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect, vol: &LoadedVolume, has_labels: bool) {
+    fn controls(&mut self, ui: &mut egui::Ui, rect: Rect, vol: &LoadedVolume, state: &mut ViewState, has_labels: bool) {
+        // (On more than one row where the view is narrow.)
         let bar = Rect::from_min_size(rect.min + egui::vec2(6.0, 6.0), egui::vec2(rect.width() - 12.0, 22.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("volume3d.controls", self.id)));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)).id_salt(("volume3d.controls", self.id)));
+        child.spacing_mut().slider_width = 64.0;
         egui::ComboBox::from_id_salt(("volume3d.mode", self.id)).selected_text(self.mode.label()).width(80.0).show_ui(&mut child, |ui| {
             for m in Mode3d::ALL {
                 ui.selectable_value(&mut self.mode, m, m.label());
             }
         });
+        self.crop_menu(&mut child, vol, state);
         match self.mode {
             Mode3d::Surface => {
                 let (lo, hi) = (vol.range.0 as f64, vol.range.1 as f64);
-                let mut t = self.threshold.unwrap_or((lo + hi) * 0.5);
+                // (The one in use: the window's centre until another is chosen.)
+                let mut t = self.threshold.unwrap_or(state.window.0).clamp(lo, hi);
                 let speed = ((hi - lo) / 500.0).max(1e-6);
                 if child.add(egui::DragValue::new(&mut t).range(lo..=hi).speed(speed).prefix("threshold ")).changed() {
                     self.threshold = Some(t);
                 }
             }
             Mode3d::Volume => {
+                room_for_slider(&mut child, 164.0);
                 child.add(egui::Slider::new(&mut self.opacity, 0.1..=5.0).logarithmic(true).text("opacity"));
             }
             Mode3d::Mip => {}
         }
+        child.checkbox(&mut self.planes, "Planes").on_hover_text("The slice planes and the crosshair, outlined where they cut the volume");
         if has_labels {
             child.checkbox(&mut self.show_labels, "Segments");
             if self.show_labels {
+                room_for_slider(&mut child, 184.0);
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
+    }
+}
+
+/// A new row where a slider, `wide` with its number and its word, does not fit on this one.
+/// (Sliders do not wrap by themselves.)
+fn room_for_slider(ui: &mut egui::Ui, wide: f32) {
+    if ui.available_size_before_wrap().x < wide {
+        ui.end_row();
     }
 }
 
@@ -1175,6 +1236,36 @@ mod tests {
 
     use super::*;
 
+    /// The texts drawn in `out`.
+    fn texts(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect()
+    }
+
+    /// The threshold shown is the one the picture uses: the window's centre until another is
+    /// chosen, whatever the volume's range.
+    #[test]
+    fn the_threshold_shown_is_the_one_in_use() {
+        let g = mm_volume::geometry::Geometry::from_axes([8, 8, 8, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = Arc::new(LoadedVolume::from_values("t", [8, 8, 8], (0..512).map(|n| n as f32).collect(), g));
+        let mut state = ViewState::new(&vol);
+        state.window = (90.0, 60.0);
+        let mut view = VolumeView3d::new();
+        view.mode = Mode3d::Surface;
+        let ctx = egui::Context::default();
+        let frame = |view: &mut VolumeView3d, state: &mut ViewState| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+            texts(&ctx.run_ui(input, |ui| {
+                view.ui(ui, None, &vol, state, None);
+            }))
+        };
+        frame(&mut view, &mut state);
+        let shown = frame(&mut view, &mut state);
+        assert!(shown.join("").contains("threshold 90"), "{shown:?}");
+        view.threshold = Some(40.0);
+        let shown = frame(&mut view, &mut state);
+        assert!(shown.join("").contains("threshold 40"), "{shown:?}");
+    }
+
     #[test]
     fn picking_finds_the_surface_or_segment_under_the_pointer() {
         // A bright cube (voxels 8…11) in a 20³ volume; the camera looks from anterior (+y).
@@ -1387,10 +1478,11 @@ mod tests {
         use wgpu::naga;
         let module = naga::front::wgsl::parse_str(include_str!("shaders/volume3d.wgsl")).expect("parses");
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("validates");
-        for slot in 0..6 {
+        for slot in 0..12 {
             for skip in [true, false] {
                 let mut constants = naga::back::PipelineConstants::default();
-                constants.insert("MODE".into(), (slot / 2) as f64);
+                constants.insert("MODE".into(), (slot % 6 / 2) as f64);
+                constants.insert("CLIP".into(), (slot / 6) as f64);
                 constants.insert("LABELS".into(), (slot % 2) as f64);
                 constants.insert("SKIP".into(), skip as u8 as f64);
                 naga::back::pipeline_constants::process_overrides(&module, &info, Some((naga::ShaderStage::Fragment, "fs")), &constants).unwrap_or_else(|e| panic!("slot {slot}, skip {skip}: {e}"));
@@ -1671,10 +1763,10 @@ mod tests {
             let up = view.sync_with(&device, &queue, TARGET, &mut res, &first, None, 2048);
             let below = Draw { id: view.id, rect, uniforms: view.uniforms(&first, &state, None, rect, bg, &up), half: false, opacity: 1.0 };
             let up = over.sync_with(&device, &queue, TARGET, &mut res, &second, Some(&overlay), 2048);
-            let uniforms = over.uniforms_from(&camera, Some(pose.inverse()), &second, state.window, Some(&overlay), rect, bg, &up);
+            let uniforms = over.uniforms_from(&camera, Some(pose.inverse()), &second, state.window, &[], Some(&overlay), rect, bg, &up);
             let above = |opacity| Draw { id: over.id, rect, uniforms, half: false, opacity };
             let up = same.sync_with(&device, &queue, TARGET, &mut res, &there, Some(&overlay), 2048);
-            let uniforms = same.uniforms_from(&camera, Some(DMat4::IDENTITY), &there, state.window, Some(&overlay), rect, bg, &up);
+            let uniforms = same.uniforms_from(&camera, Some(DMat4::IDENTITY), &there, state.window, &[], Some(&overlay), rect, bg, &up);
             let scanned_there = Draw { id: same.id, rect, uniforms, half: false, opacity: 1.0 };
 
             let a = render(&device, &queue, &mut res, &[&below], screen, ppp);
@@ -1733,5 +1825,162 @@ mod tests {
             b.reset_camera();
             assert!(b.room.is_none());
         }
+    }
+
+    /// Balls apart from each other in air, one cut by nothing the crops below cut, and segments
+    /// (1 on two of them); the same with only what `keep` keeps.
+    fn balls(keep: impl Fn(DVec3) -> bool) -> (Arc<LoadedVolume>, Vec<u8>) {
+        let dims = [48usize, 48, 48];
+        let g = mm_volume::geometry::Geometry::from_axes([48, 48, 48, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let centres = [10.0, 24.0, 38.0];
+        let (mut values, mut labels) = (vec![0f32; 48 * 48 * 48], vec![0u8; 48 * 48 * 48]);
+        for (i, (v, l)) in values.iter_mut().zip(&mut labels).enumerate() {
+            let p = DVec3::new((i % 48) as f64, (i / 48 % 48) as f64, (i / 2304) as f64);
+            let c = DVec3::from([p.x, p.y, p.z].map(|x| centres.into_iter().min_by(|a, b| (x - a).abs().total_cmp(&(x - b).abs())).unwrap()));
+            // (A smooth edge, so that where a ray's samples fall matters little.)
+            let r = p.distance(c);
+            if keep(c) {
+                *v = (100.0 * (4.5 - r)).clamp(0.0, 100.0) as f32;
+                *l = (r < 3.5 && c.x < 30.0) as u8;
+            }
+        }
+        // (The same range of values, whatever is kept.)
+        (values[0], values[1]) = (0.0, 100.0);
+        (Arc::new(LoadedVolume::from_values("balls", dims, values, g)), labels)
+    }
+
+    #[test]
+    fn a_crop_draws_what_is_left_and_nothing_else() {
+        use crate::crop3d::{Crop3d, CropBox, Cut};
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let (vol, labels) = balls(|_| true);
+        let colours = [Color32::TRANSPARENT, Color32::from_rgb(220, 60, 50)];
+        let overlay = LabelOverlay { labels: &labels, colours: &colours, opacity: 1.0, version: 1 };
+        let mut state = ViewState::new(&vol);
+        state.window = (50.0, 100.0);
+        state.cursor = DVec3::new(24.0, 31.0, 24.0);
+        state.slab.mm = 13.0;
+        let (screen, rect, bg) = ([160, 160], Rect::from_min_size(Pos2::ZERO, egui::vec2(160.0, 160.0)), Color32::from_rgb(12, 14, 18));
+        let whole = CropBox::whole(&vol);
+        let middle = CropBox { centre: DVec3::splat(24.0), half: DVec3::new(7.0, 7.0, 30.0), ..whole };
+        let coronal = crate::PLANES.iter().position(|p| p.label() == "Coronal").unwrap();
+        let axial = 0;
+        type Keep = fn(DVec3) -> bool;
+        let crops: [(Crop3d, Keep); 5] = [
+            (Crop3d { bounds: Some(middle), cut: Cut::None }, |c| c.x == 24.0 && c.y == 24.0),
+            (Crop3d { bounds: None, cut: Cut::Slab { view: axial } }, |c| c.z == 24.0),
+            (Crop3d { bounds: None, cut: Cut::Plane { view: coronal, flip: false } }, |c| c.y < 31.0),
+            (Crop3d { bounds: None, cut: Cut::Plane { view: coronal, flip: true } }, |c| c.y > 31.0),
+            (Crop3d { bounds: Some(middle), cut: Cut::Plane { view: coronal, flip: true } }, |_| false),
+        ];
+        let mut res = egui_wgpu::CallbackResources::default();
+        let (mut view, mut left) = (VolumeView3d::new(), VolumeView3d::new());
+        // Rays that skip nothing.
+        let walker = VolumeView3d::new();
+        walker.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
+        let w = &res.get::<Gpu>().unwrap().views[&walker.id];
+        let n = brick_dims(w.tex_dims).iter().map(|&n| n as usize).product::<usize>();
+        write_3d(&queue, &w.value_bricks, brick_dims(w.tex_dims), 4, bytemuck::cast_slice(&vec![[0u16, 0x3c00]; n]));
+        write_3d(&queue, &w.occupancy_bricks, brick_dims(w.tex_dims), 1, &vec![255; n]);
+        for (n, (crop, keep)) in crops.into_iter().enumerate() {
+            let (kept, kept_labels) = balls(keep);
+            let kept_overlay = LabelOverlay { labels: &kept_labels, colours: &colours, opacity: 1.0, version: 2 + n as u64 };
+            for mode in Mode3d::ALL {
+                for shown in [false, true] {
+                    for v in [&mut view, &mut left] {
+                        (v.mode, v.show_labels, v.yaw, v.pitch) = (mode, shown, 0.5, 0.35);
+                    }
+                    let what = format!("{crop:?} {mode:?} segments {shown}");
+                    let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
+                    view.crop = Crop3d::default();
+                    let plain = view.uniforms(&vol, &state, Some(&overlay), rect, bg, &up);
+                    view.crop = Crop3d { bounds: Some(whole), cut: Cut::None };
+                    let all = view.uniforms(&vol, &state, Some(&overlay), rect, bg, &up);
+                    assert!(bytemuck::bytes_of(&plain) == bytemuck::bytes_of(&all), "a box around everything changes nothing");
+                    view.crop = crop;
+                    let uniforms = view.uniforms(&vol, &state, Some(&overlay), rect, bg, &up);
+                    let up = left.sync_with(&device, &queue, TARGET, &mut res, &kept, Some(&kept_overlay), 2048);
+                    let want = left.uniforms(&kept, &state, Some(&kept_overlay), rect, bg, &up);
+                    let mut draw = |id, uniforms| render(&device, &queue, &mut res, &[&Draw { id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+                    let (whole, cropped, want) = (draw(view.id, plain), draw(view.id, uniforms), draw(left.id, want));
+                    assert_eq!(diff(&draw(walker.id, uniforms), &cropped), (0, 0), "skipping bricks changed pixels: {what}");
+                    let far = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 24)).count();
+                    assert!(far(&whole, &cropped) > 300, "{what}: {} pixels show that something is cut off", far(&whole, &cropped));
+                    assert!(far(&cropped, &want) < 60, "{what}: {} pixels are not as if the rest were not there", far(&cropped, &want));
+                }
+            }
+        }
+    }
+
+    /// The faces a crop cuts open are closed and flat; a second scan is cut at the same place.
+    #[test]
+    fn cut_faces_are_flat_and_both_scans_are_cut_at_one_plane() {
+        use crate::crop3d::{Crop3d, Cut};
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let g = mm_volume::geometry::Geometry::from_axes([40, 40, 40, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let r = |k: usize| DVec3::new((k % 40) as f64, (k / 40 % 40) as f64, (k / 1600) as f64).distance(DVec3::splat(19.5));
+        // (Its inside uneven, as an image's is.)
+        let vol = Arc::new(LoadedVolume::from_values("ball", [40, 40, 40], (0..64000).map(|k| if r(k) < 15.0 { 80.0 + (hash(k as u64) % 20) as f32 } else { 0.0 }).collect(), g));
+        let labels: Vec<u8> = (0..64000).map(|k| (r(k) < 15.0) as u8).collect();
+        let colours = [Color32::TRANSPARENT, Color32::from_rgb(220, 60, 50)];
+        let overlay = LabelOverlay { labels: &labels, colours: &colours, opacity: 1.0, version: 1 };
+        let mut state = ViewState::new(&vol);
+        state.window = (40.0, 80.0);
+        state.cursor = DVec3::new(19.0, 22.0, 19.0);
+        let coronal = crate::PLANES.iter().position(|p| p.label() == "Coronal").unwrap();
+        let mut view = VolumeView3d::new();
+        (view.mode, view.pitch, view.yaw) = (Mode3d::Surface, 0.2, 0.3);
+        view.crop = Crop3d { bounds: None, cut: Cut::Plane { view: coronal, flip: false } };
+        let (screen, rect) = ([160, 160], Rect::from_min_size(Pos2::ZERO, egui::vec2(160.0, 160.0)));
+        let mut res = egui_wgpu::CallbackResources::default();
+        for shown in [false, true] {
+            view.show_labels = shown;
+            let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, Some(&overlay), 2048);
+            let uniforms = view.uniforms(&vol, &state, Some(&overlay), rect, Color32::BLACK, &up);
+            let px = render(&device, &queue, &mut res, &[&Draw { id: view.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+            let at = view.project(&vol, rect, state.cursor).unwrap();
+            let pixel = |x: i32, y: i32| <[u8; 4]>::try_from(&px[((at.y as i32 + y) * 160 + at.x as i32 + x) as usize * 4..][..4]).unwrap();
+            let middle = pixel(0, 0);
+            assert!(middle[0] > 120, "{middle:?}");
+            for (x, y) in (-12..=12).flat_map(|x| (-12..=12).map(move |y| (x, y))) {
+                assert!(pixel(x, y).iter().zip(middle).all(|(a, b)| a.abs_diff(b) <= 1), "flat at {x}, {y}: {:?} and {middle:?}, segments {shown}", pixel(x, y));
+            }
+        }
+        // As a second scan, placed so that it lies where the first does: the same picture.
+        let pose = DMat4::from_translation(DVec3::new(4.0, -9.0, 6.0)) * DMat4::from_rotation_z(0.5);
+        let there = mm_volume::geometry::Geometry::from_affine([40, 40, 40, 1], pose);
+        let second = Arc::new(LoadedVolume::from_values("there", vol.dims, vol.values.clone(), there));
+        view.show_labels = false;
+        let mut over = VolumeView3d::new();
+        over.mode = view.mode;
+        let up = view.sync_with(&device, &queue, TARGET, &mut res, &vol, None, 2048);
+        let uniforms = view.uniforms(&vol, &state, None, rect, Color32::BLACK, &up);
+        let first = render(&device, &queue, &mut res, &[&Draw { id: view.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+        let up = over.sync_with(&device, &queue, TARGET, &mut res, &second, None, 2048);
+        let uniforms = over.uniforms_from(&view.camera(&vol), Some(pose), &second, state.window, &view.crop.planes(&vol, &state), None, rect, Color32::BLACK, &up);
+        let placed = render(&device, &queue, &mut res, &[&Draw { id: over.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+        let far = first.chunks(4).zip(placed.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 12)).count();
+        assert!(far < 100, "{far} pixels differ");
+        // A box around all of a small scan, which it does not cut, cuts a larger one over it: what
+        // is left is as large as the small one.
+        let solid = |n: usize, at: f64| Arc::new(LoadedVolume::from_values("solid", [n; 3], (0..n * n * n).map(|k| (k > 0) as u8 as f32 * 80.0).collect(), mm_volume::geometry::Geometry::from_axes([n, n, n, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::splat(at))));
+        let (small, large) = (solid(20, 10.0), solid(40, 0.0));
+        view.crop = Crop3d { bounds: Some(crate::crop3d::CropBox::whole(&small)), cut: Cut::None };
+        let mut state = ViewState::new(&small);
+        state.window = (40.0, 80.0);
+        let mut draw = |v: &VolumeView3d, vol: &Arc<LoadedVolume>| {
+            let up = v.sync_with(&device, &queue, TARGET, &mut res, vol, None, 2048);
+            let uniforms = v.uniforms_from(&view.camera(&small), Some(DMat4::IDENTITY), vol, state.window, &view.crop.planes(&small, &state), None, rect, Color32::BLACK, &up);
+            let px = render(&device, &queue, &mut res, &[&Draw { id: v.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+            px.chunks(4).filter(|p| p[0] > 40).count()
+        };
+        let (want, got) = (draw(&view, &small), draw(&over, &large));
+        assert!(want > 2000 && got.abs_diff(want) < want / 50, "{got} pixels instead of {want}");
     }
 }

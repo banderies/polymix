@@ -10,6 +10,8 @@
 //! [`SegmentationWorkspace::take_meshes`].
 
 mod agent;
+#[cfg(test)]
+mod bench;
 mod card;
 mod compare;
 mod drag;
@@ -23,6 +25,7 @@ mod mpr;
 mod pair;
 mod planar;
 mod points;
+mod profile;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
@@ -30,6 +33,7 @@ pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
 mod vessels;
+mod view3d;
 
 use eframe::egui_wgpu;
 use effects::{Effect, Histogram, IslandOp, LogicalOp, Op, Outcome, Settings, SmoothMethod};
@@ -206,6 +210,8 @@ pub struct SegmentationWorkspace {
     crosshair_2d: Option<bool>,
     /// The planes changed under a left drag: it does nothing more until the button is up.
     press_again: bool,
+    /// A menu was open when the left button went down: the click only closes it.
+    press_closes_menu: bool,
     smooth: bool,
     /// The voxel under the pointer, and in which view.
     hover: Option<(Plane, DVec3)>,
@@ -366,11 +372,12 @@ impl SegmentationWorkspace {
             error: None,
             state: None,
             views: PLANES.map(SliceView::new),
-            view3d: VolumeView3d::new(),
+            view3d: view3d::remembered(storage),
             crosshair: true,
             info: storage.filter(|_| !polymix_workspace::scripted()).and_then(|s| s.get_string("segmentation.info")).is_none_or(|v| v != "off"),
             crosshair_2d: None,
             press_again: false,
+            press_closes_menu: false,
             smooth: true,
             hover: None,
             rects: [Rect::NOTHING; 4],
@@ -643,6 +650,8 @@ impl SegmentationWorkspace {
                     self.masking = Masking::default();
                     self.views = PLANES.map(SliceView::new);
                     self.view3d.reset_camera();
+                    // (Where the last image was cropped means nothing in this one.)
+                    self.view3d.crop = Default::default();
                 }
                 if self.state.is_none() {
                     self.state = Some(ViewState::new(&vol));
@@ -878,12 +887,14 @@ impl SegmentationWorkspace {
     /// A brush dab or stroke at `at` (voxel coordinates): a disc in `plane`'s slice, or a ball
     /// with the sphere brush or from the 3D view (`plane` `None`).
     fn brush(&mut self, vol: &LoadedVolume, plane: Option<Plane>, at: DVec3, erase: bool) {
-        self.brush_as(vol, plane.map(|p| plane_axes(&vol.geometry, p).slice).into(), at, erase);
+        // (From the 3D view: a ball reaches past the cut faces of its crop.)
+        let shown = if plane.is_none() { self.shown_by_crop(vol) } else { None };
+        self.brush_as(vol, plane.map(|p| plane_axes(&vol.geometry, p).slice).into(), at, erase, shown.as_ref().map(|f| f as _));
     }
 
     /// As [`Self::brush`], with a brush shaped as `tip` (a ball with the sphere brush). The
-    /// first dab of a stroke makes the undo step.
-    fn brush_as(&mut self, vol: &LoadedVolume, tip: effects::Tip, at: DVec3, erase: bool) {
+    /// first dab of a stroke makes the undo step. `shown`: only voxels (indices) it says yes to.
+    fn brush_as(&mut self, vol: &LoadedVolume, tip: effects::Tip, at: DVec3, erase: bool, shown: Option<&dyn Fn(usize) -> bool>) {
         let (Some(seg), Some(st)) = (&mut self.seg, &self.settings) else { return };
         if self.stroke.is_none() {
             if seg.selected.is_none() && (erase || seg.add_segment(None).is_none()) {
@@ -900,7 +911,10 @@ impl SegmentationWorkspace {
         // painting it again would change nothing.
         let key = |at: DVec3, version: u64| DabKey { at, label, erase, radius, tip, masking: self.masking, version };
         let painted = self.stroke.is_some() && self.last_dab == Some(key(from, seg.version));
-        let voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, tip, painted);
+        let mut voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, tip, painted);
+        if let Some(shown) = shown {
+            voxels.retain(|&i| shown(i));
+        }
         seg.paint(vol, &voxels, label, erase, &self.masking);
         self.last_dab = Some(key(at, seg.version));
         self.stroke = Some(at);
@@ -914,7 +928,8 @@ impl SegmentationWorkspace {
             return;
         }
         let outside = matches!(op, effects::ScissorsOp::EraseOutside | effects::ScissorsOp::FillOutside);
-        let mask = mm_segment::Mask { dims: vol.dims, data: screen_cut(vol.dims, polygon, outside, project) };
+        let mut mask = mm_segment::Mask { dims: vol.dims, data: screen_cut(vol.dims, polygon, outside, project) };
+        self.leave_cropped(vol, &mut mask);
         let (mode, fill) = match op {
             effects::ScissorsOp::FillInside | effects::ScissorsOp::FillOutside => (Mode::Add, true),
             _ => (Mode::Remove, false),
@@ -997,7 +1012,7 @@ impl SegmentationWorkspace {
             Some(e @ (Effect::Paint | Effect::Erase)) => match responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v))) {
                 Some((map, v)) => {
                     let tip = map.oblique.map_or(effects::Tip::Slice(map.axes.slice), |g| effects::Tip::Plane(planar::steps_along(&g)));
-                    self.brush_as(vol, tip, v, e == Effect::Erase);
+                    self.brush_as(vol, tip, v, e == Effect::Erase, None);
                 }
                 None if !self.stroke_3d => self.end_stroke(),
                 None => {}
@@ -1443,6 +1458,8 @@ impl SegmentationWorkspace {
         match cmd {
             // Counts and positions only: never patients' names.
             "seg.log" => self.log(arg),
+            "seg.ruler" | "seg.profile" | "seg.profile.edge" => self.profile_step(cmd, arg),
+            "seg.pick3d" | "seg.planes3d" | "seg.view3d" | "seg.crop" => self.view3d_step(cmd, arg),
             // Two scans. seg.scan2:<part of a name> opens it as scan 2; seg.switch[:1|2] brings
             // a scan into the views; seg.fade:<0–1>; seg.pose:<turn R,A,S °>,<shift R,A,S mm>
             // [,<scale %>]; seg.pick:<scan 1|2>,<segment index | v (visible)>;
@@ -1773,6 +1790,7 @@ impl SegmentationWorkspace {
         if self.pending.is_some() {
             message += " pending=another-grid";
         }
+        message += &self.profile_log();
         println!(
             "[segmentation] {tag} dims={}x{}x{} cursor={:.1},{:.1},{:.1} window={:.1},{:.1} zoom={zoom} pan={pan}{planes}{segments}{message} {rects}",
             v.dims[0], v.dims[1], v.dims[2], s.cursor.x, s.cursor.y, s.cursor.z, s.window.0, s.window.1
@@ -2013,6 +2031,8 @@ impl SegmentationWorkspace {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if let Some(m) = self.points.mouse_hint() {
                     m
+                } else if over_3d && !self.clicks_in_3d() {
+                    "Click: go there · Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if over_3d {
                     "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if self.vessels.placing {
@@ -2212,6 +2232,9 @@ impl SegmentationWorkspace {
                 self.points = p;
             }
         }
+        if live {
+            self.profile_window(ui, vol, maps);
+        }
     }
 
     /// The 3D view of the scan in use in `rect` (not positive: hidden), the other scan faded
@@ -2220,13 +2243,13 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let colours = self.view_colours();
         let mut toggle = false;
-        let side_by_side = self.side_by_side().then(|| self.pair_fade());
+        let fade = self.other_in_3d();
+        (self.view3d.lines, self.view3d.handles) = (self.info, !self.clicks_in_3d());
         // The finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|s| !s.segments.is_empty()).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
         // The other scan, faded over this one as in the slices, each with its own segments.
         let to_other = self.scans.to_other_world();
-        let fade = side_by_side.unwrap_or_else(|| state.fusion.as_ref().filter(|f| self.scans.is_ours(f)).map_or(0.0, scans::fade_3d));
         let other_colours = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).filter(|s| fade > 0.0 && !s.segments.is_empty()).map(|s| s.colours());
         let over = self.scans.other.as_mut().and_then(|o| {
             let labels = o.seg.as_ref().zip(other_colours.as_ref()).map(|(s, colours)| LabelOverlay { labels: &s.labels, colours, opacity: 1.0, version: s.version_3d });
@@ -2242,7 +2265,7 @@ impl SegmentationWorkspace {
         view3d.held = self.points.in_3d();
         let (aim, mut over_3d) = (self.points.aim_3d(&ctx), None);
         let (mut picked, mut stroking, mut clicked) = (None, false, false);
-        let mut cut_3d = None;
+        let (mut cut_3d, mut went) = (None, None);
         if rect.is_positive() {
             let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view3d.ui_with(ui, render_state, vol, state, labels3d.as_ref(), over)).inner;
             let on_point = aim.and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
@@ -2252,7 +2275,9 @@ impl SegmentationWorkspace {
             }
             let command = ui.input(|i| i.modifiers.command);
             stroking = paints && command && r3.dragged_by(egui::PointerButton::Primary);
-            clicked = r3.clicked() && !r3.double_clicked();
+            // (Not one that closes a menu, which may lie over the view.)
+            clicked = r3.clicked() && !r3.double_clicked() && !self.press_closes_menu;
+            went = r3.interact_pointer_pos().filter(|_| !command && !self.points.in_3d());
             if stroking || clicked {
                 picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
             }
@@ -2297,10 +2322,17 @@ impl SegmentationWorkspace {
             ctx.request_repaint();
         }
         self.input_3d(vol, effect, picked, stroking, clicked, &ctx);
+        if let Some(p) = went.filter(|_| clicked && !self.clicks_in_3d()) {
+            self.go_to_seen(vol, rect, p);
+            ctx.request_repaint();
+        }
         if rect.is_positive() {
+            self.paint_planes_3d(ui, vol, rect);
             self.paint_points_3d(ui, vol, rect);
-            // The centerline, over it.
-            self.paint_vessels(ui, &[], Some(rect));
+            // The centerline, over it (it goes with the rest of what is drawn over the images).
+            if self.info {
+                self.paint_vessels(ui, &[], Some(rect));
+            }
         }
         toggle
     }
@@ -2368,6 +2400,7 @@ impl Workspace for SegmentationWorkspace {
             }
         }
         self.keys(&ctx);
+        self.note_open_menus(&ctx);
         self.look_strip(ui);
         if self.look.look == look::Look::Current {
             egui::Panel::top("segmentation.toolbar").show(ui, |ui| self.toolbar(ui));
@@ -2386,6 +2419,7 @@ impl Workspace for SegmentationWorkspace {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("segmentation.look", self.look.look.key().to_string());
         storage.set_string("segmentation.info", if self.info { "on" } else { "off" }.to_string());
+        storage.set_string("segmentation.planes3d", if self.view3d.planes { "on" } else { "off" }.to_string());
     }
 
     fn title(&self) -> String {

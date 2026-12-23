@@ -158,6 +158,7 @@ struct ScanRef<'a> {
     settings: Option<&'a Settings>,
     vessels: &'a Vessels,
     measure: &'a polymix_imaging::Measurements,
+    view3d: &'a polymix_imaging::VolumeView3d,
 }
 
 impl ScanRef<'_> {
@@ -165,7 +166,9 @@ impl ScanRef<'_> {
         // Where the image is; not what its header says of the patient.
         let image = self.source.image.as_ref().map(|v| {
             let mut v = Volume::clone(v);
-            (v.fields, v.warnings, v.patient) = (Vec::new(), Vec::new(), None);
+            (v.warnings, v.patient) = (Vec::new(), None);
+            // (But for the kind of scanner, which says what unit the values have.)
+            v.fields.retain(|f| f.name == "Modality");
             serde_json::to_value(v).unwrap_or(Value::Null)
         });
         let (area, area_label) = match self.masking.area {
@@ -193,6 +196,8 @@ impl ScanRef<'_> {
             "selected": self.seg.selected,
             "cursor": self.state.map(|s| s.cursor.to_array()),
             "window": self.state.map(|s| [s.window.0, s.window.1]),
+            "planes": self.state.map(crate::view3d::planes_json),
+            "view3d": crate::view3d::saved_json(self.view3d),
             "threshold": self.settings.map(|s| [s.threshold.0, s.threshold.1]),
             "masking": {
                 "area": area,
@@ -209,7 +214,9 @@ impl ScanRef<'_> {
                 "rings": m.rings,
                 "text": m.note,
                 "everywhere": m.everywhere,
+                "edges": crate::profile::edges_json(m),
             })).collect::<Vec<_>>(),
+            "profile_of": self.measure.profiled(),
             "centerline": {
                 "min_branch_mm": v.min_branch_mm,
                 "max_branches": v.max_branches,
@@ -244,9 +251,13 @@ impl ScanRef<'_> {
         if let Some(s) = self.state {
             hash_points(&[s.cursor], h);
             (s.window.0.to_bits(), s.window.1.to_bits()).hash(h);
+            format!("{:?}{:?}{:?}", s.mpr, s.frames.filter(|_| !s.resliced), s.slab).hash(h);
         }
         self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
         format!("{:?}", self.masking).hash(h);
+        crate::view3d::saved_json(self.view3d).to_string().hash(h);
+        self.measure.profiled().hash(h);
+        self.measure.items.iter().for_each(|m| format!("{:?}", m.edges).hash(h));
         let v = self.vessels;
         (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version))).hash(h);
     }
@@ -383,6 +394,7 @@ impl SegmentationWorkspace {
             settings: self.settings.as_ref(),
             vessels: &self.vessels,
             measure: &self.measure,
+            view3d: &self.view3d,
         })
     }
 
@@ -392,7 +404,7 @@ impl SegmentationWorkspace {
         let other = self.scans.other.as_deref().and_then(|o| {
             let seg = o.seg.as_ref()?;
             let grid = o.volume.as_ref().map(|v| &v.geometry).or(seg.grid.as_ref())?;
-            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, measure: &o.measure })
+            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, measure: &o.measure, view3d: &o.view3d })
         });
         let both = if self.scans.editing_second { [other, here] } else { [here, other] };
         both.into_iter().flatten().collect()
@@ -623,13 +635,21 @@ impl SegmentationWorkspace {
             s.show = t["show"].as_bool().unwrap_or(true);
             s.look.fade = t["fade"].as_f64().map_or(0.5, |f| f.clamp(0.0, 1.0) as f32);
             if t["scan_in_views"] == 2 {
-                // (The crosshair as it was left there, not carried over from scan 1.)
-                let at = self.scans.other.as_ref().and_then(|o| o.state.as_ref()).map(|s| s.cursor);
+                // (The crosshair, the planes and the crop as they were left there, not carried
+                // over from scan 1.)
+                let at = self.scans.other.as_ref().and_then(|o| Some((o.state.as_ref()?, &o.view3d)));
+                let at = at.map(|(s, v)| ((s.cursor, s.mpr, s.frames, s.slab), (v.planes, v.crop)));
                 let _ = self.switch_scan();
-                if let (Some(s), Some(at)) = (&mut self.state, at) {
-                    s.cursor = at;
+                if let (Some(s), Some((slices, in_3d))) = (&mut self.state, at) {
+                    (s.cursor, s.mpr, s.frames, s.slab) = slices;
+                    (self.view3d.planes, self.view3d.crop) = in_3d;
                 }
             }
+        }
+        // Left in MPR: as when it is switched on, with the lines it is worked by.
+        if let Some(s) = self.state.as_mut().filter(|s| s.mpr) {
+            s.mpr = false;
+            self.set_mpr(true);
         }
         self.wants_choices = true;
         self.names_due = true;
@@ -652,12 +672,13 @@ impl SegmentationWorkspace {
         if let Some([c, w]) = nums::<2>(&about["window"]).filter(|w| w[1] > 0.0) {
             state.window = (c, w);
         }
+        crate::view3d::read_planes(&about["planes"], &mut state);
         let mut settings = Settings::for_volume(&r.volume, &r.hist);
         if let Some([a, b]) = nums::<2>(&about["threshold"]) {
             settings.threshold = (a as f32, b as f32);
         }
         let mut measure = polymix_imaging::Measurements::default();
-        for m in about["measurements"].as_array().into_iter().flatten() {
+        for (n, m) in about["measurements"].as_array().into_iter().flatten().enumerate() {
             let Some(tool) = MeasureTool::ALL.into_iter().find(|t| m["tool"] == t.key()) else { continue };
             let Some(plane) = [Plane::Axial, Plane::Sagittal, Plane::Coronal].into_iter().find(|p| m["plane"] == p.label()) else { continue };
             let points: Vec<DVec3> = m["points"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
@@ -679,7 +700,12 @@ impl SegmentationWorkspace {
                     made.rings = rings;
                     made.evaluate(&r.volume);
                 }
+                crate::profile::read_edges(&m["edges"], &mut made);
                 measure.items.push(made);
+                // (Its index then may be another now, where one before it could not be read.)
+                if about["profile_of"].as_u64() == Some(n as u64) {
+                    measure.profile = polymix_imaging::profile::ProfileUi { open: true, item: Some(measure.items.len() - 1) };
+                }
             }
         }
         let mut vessels = read_vessels(&about["centerline"]);
@@ -691,6 +717,8 @@ impl SegmentationWorkspace {
         scan.masking = read_masking(&about["masking"]);
         scan.vessels = vessels;
         scan.measure = measure;
+        scan.view3d.planes = self.view3d.planes;
+        crate::view3d::read_saved(&about["view3d"], &mut scan.view3d);
         scan
     }
 
@@ -821,6 +849,14 @@ mod tests {
         ws.measure.items.push(drawn);
         // Each change is another state.
         let version = ws.work_version().unwrap();
+        ws.measure.show_profile(0);
+        assert_ne!(ws.work_version(), Some(version), "a graph opened");
+        let version = ws.work_version().unwrap();
+        for (image, dark) in [(vol.name.as_str(), false), ("other mri", true)] {
+            ws.measure.items[0].set_edge(image, Some(polymix_imaging::profile::EdgeSetting { base: 20.5, peak: 300.0, percent: 40.0, dark }));
+        }
+        assert_ne!(ws.work_version(), Some(version), "the levels of a width");
+        let version = ws.work_version().unwrap();
         ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
         assert_ne!(ws.work_version(), Some(version));
         let version = ws.work_version();
@@ -828,6 +864,17 @@ mod tests {
         assert_ne!(ws.work_version(), version, "matched points are work");
         ws.scans.measure = Measure::Vessels;
         ws.scans.image_params.max_turn_deg = 90.0;
+        // The 3D view cropped, along turned planes; scan 1's in another way.
+        let version = ws.work_version();
+        let cropped = polymix_imaging::Crop3d { bounds: Some(polymix_imaging::CropBox { half: DVec3::new(5.0, 6.0, 7.0), ..polymix_imaging::CropBox::whole(&vol) }), cut: polymix_imaging::Cut::Plane { view: 1, flip: true } };
+        (ws.view3d.crop, ws.view3d.planes) = (cropped, false);
+        assert_ne!(ws.work_version(), version, "a crop");
+        let version = ws.work_version();
+        ws.set_mpr(true);
+        ws.state.as_mut().unwrap().frames = Some(polymix_imaging::mpr::turned(polymix_imaging::grid_frames(&vol), 1, 0.4));
+        ws.state.as_mut().unwrap().slab.mm = 7.5;
+        assert_ne!(ws.work_version(), version, "turned planes");
+        ws.scans.other.as_mut().unwrap().view3d.crop.cut = polymix_imaging::Cut::Slab { view: 0 };
         let work = ws.work().unwrap();
         assert_eq!(Some(work.version), ws.work_version());
 
@@ -849,8 +896,11 @@ mod tests {
         assert_eq!((&back.scans.points, back.scans.measure, back.scans.image_params), (&ws.scans.points, ws.scans.measure, ws.scans.image_params));
         let s = back.state.as_ref().unwrap();
         assert_eq!((s.cursor, s.window), (DVec3::new(10.0, 20.0, 30.0), (150.0, 333.0)));
+        assert_eq!((back.view3d.crop, back.view3d.planes), (cropped, false), "scan 2's own");
+        assert_eq!((s.mpr, s.frames, s.slab), { let s = ws.state.as_ref().unwrap(); (s.mpr, s.frames, s.slab) });
         assert_eq!(back.masking.area, EditableArea::InsideVisible);
         assert_eq!(back.measure.items, ws.measure.items);
+        assert_eq!((back.measure.profiled(), back.measure.items[0].edges.len()), (Some(0), 2));
         let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
@@ -862,6 +912,81 @@ mod tests {
         act(&mut back, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
         let g = &back.seg.as_ref().unwrap().segments[1];
         assert_eq!((g.name.as_str(), g.visible, g.colour), ("sinus, left", false, Color32::from_rgb(1, 2, 3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MPR is worked by its lines: opened in it, they are there, whatever 2D had.
+    #[test]
+    fn slices_that_follow_the_other_scan_are_not_kept_as_turned_planes() {
+        let mut ws = crate::scans::tests::two_scans();
+        ws.set_side_by_side(true).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ws.place_other();
+                ws.views_ui(ui, None)
+            });
+        }
+        let s = ws.scans.other.as_ref().unwrap().state.as_ref().unwrap();
+        assert!(s.resliced && s.frames.is_some());
+        let mut back = s.clone();
+        crate::view3d::read_planes(&crate::view3d::planes_json(s), &mut back);
+        assert!(!back.mpr && back.frames.is_none());
+    }
+
+    #[test]
+    fn a_project_left_in_mpr_has_its_lines() {
+        let (dir, ctx) = (scratch("mpr"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        for mpr in [true, false] {
+            ws.set_mpr(mpr);
+            let mut back = SegmentationWorkspace::new(&ctx, None);
+            back.crosshair = false;
+            back.open_work(Some(through_a_file(&ws.work().unwrap())), Some(&v), &ctx);
+            settle(&mut back, &ctx);
+            assert_eq!((back.in_mpr(), back.crosshair), (mpr, mpr));
+            back.set_mpr(false);
+            assert!(!back.crosshair, "2D as it was");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project without the graph and the levels (an older one), and one whose graphed distance
+    /// comes after a measurement that cannot be read.
+    #[test]
+    fn graphs_of_older_and_damaged_projects() {
+        let (dir, ctx) = (scratch("graphs"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let vol = ws.volume.clone().unwrap();
+        let line = |x: f64| polymix_imaging::measure::measure(&vol, MeasureTool::Ruler, Plane::Axial, 20, vec![DVec3::new(x, 20.0, 20.0), DVec3::new(x, 25.0, 20.0)]);
+        ws.measure.items = vec![line(10.0), line(12.0), line(14.0)];
+        ws.measure.show_profile(2);
+        let work = ws.work().unwrap();
+        let open = |change: &dyn Fn(&mut Value)| {
+            let mut w = through_a_file(&work);
+            change(&mut w.about["scans"][0]);
+            let mut back = SegmentationWorkspace::new(&ctx, None);
+            back.open_work(Some(w), Some(&v), &ctx);
+            settle(&mut back, &ctx);
+            (back.measure.items.len(), back.measure.profiled())
+        };
+        assert_eq!(open(&|_| {}), (3, Some(2)));
+        assert_eq!(open(&|s| s["measurements"][0]["tool"] = json!("no such tool")), (2, Some(1)));
+        assert_eq!(open(&|s| s["profile_of"] = json!(7)), (3, None));
+        let old = |s: &mut Value| {
+            s.as_object_mut().unwrap().remove("profile_of");
+            s["measurements"].as_array_mut().unwrap().iter_mut().for_each(|m| drop(m.as_object_mut().unwrap().remove("edges")));
+        };
+        assert_eq!(open(&old), (3, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

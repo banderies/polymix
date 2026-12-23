@@ -19,16 +19,21 @@ struct Uniforms {
     // Labels shown (0 / 1), label opacity, image opacity scale, inverted grey (0 / 1).
     labels: vec4<f32>,
     background: vec4<f32>,
-    // World direction towards the light (the camera's).
+    // World direction towards the light (the camera's); w: how many clip planes there are.
     light: vec4<f32>,
     // xyz: bricks per axis; w: brick edge in texels.
     bricks: vec4<f32>,
+    // Planes that crop the volume, in texture space, their normals of unit length: what is
+    // drawn has dot(xyz, p) + w >= 0 for each.
+    clip: array<vec4<f32>, 8>,
     palette: array<vec4<f32>, 256>,
 };
 
 // The mode (0 MIP, 1 volume, 2 surface) and whether segments are shown, as in the uniforms.
 override MODE: i32 = 1;
 override LABELS: bool = true;
+// Whether there are clip planes.
+override CLIP: bool = false;
 // Skip what cannot change the pixel: empty bricks, and the rest of a MIP ray once the window
 // is saturated (off only to check that skipping changes nothing).
 override SKIP: bool = true;
@@ -158,8 +163,31 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let tb = (vec3<f32>(1.0) - o) / safe;
     let tmin = min(ta, tb);
     let tmax = max(ta, tb);
-    let t0 = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
-    let t1 = min(min(tmax.x, tmax.y), min(tmax.z, 1.0));
+    var t0 = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+    var t1 = min(min(tmax.x, tmax.y), min(tmax.z, 1.0));
+    // The clip plane the ray enters through, if any: what it cuts open there is closed by a
+    // flat face.
+    var cap = -1;
+    if CLIP {
+        for (var k = 0; k < i32(u.light.w); k += 1) {
+            let c = u.clip[k];
+            let off = dot(c.xyz, o) + c.w;
+            let by = dot(c.xyz, d);
+            if abs(by) < 1e-9 {
+                if off < 0.0 {
+                    return bg;
+                }
+                continue;
+            }
+            let at = -off / by;
+            if by < 0.0 {
+                t1 = min(t1, at);
+            } else if at > t0 {
+                t0 = at;
+                cap = k;
+            }
+        }
+    }
     if t1 <= t0 {
         return bg;
     }
@@ -218,10 +246,18 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                         if occupancy(o + d * m) >= 0.5 { hi = m; } else { lo = m; }
                     }
                 }
+                if CLIP && s == 0 && cap >= 0 {
+                    hi = t0;
+                }
                 let q = o + d * hi;
                 let id = label_at(q);
                 let c = u.palette[id];
-                let lit = shade(c.xyz, normal_of(grad_occupancy(q)));
+                var lit = vec3<f32>(0.0);
+                if CLIP && s == 0 && cap >= 0 {
+                    lit = shade(c.xyz, normal_of(u.clip[cap].xyz));
+                } else {
+                    lit = shade(c.xyz, normal_of(grad_occupancy(q)));
+                }
                 let a = u.labels.y;
                 if mode == 0 {
                     // Labels in front of the projection of what lies before them.
@@ -268,7 +304,13 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                     }
                 }
                 let q = o + d * hi;
-                let lit = shade(vec3<f32>(0.93, 0.89, 0.80), normal_of(grad_value(q)));
+                let base = vec3<f32>(0.93, 0.89, 0.80);
+                var lit = vec3<f32>(0.0);
+                if CLIP && s == 0 && cap >= 0 {
+                    lit = shade(base, normal_of(u.clip[cap].xyz));
+                } else {
+                    lit = shade(base, normal_of(grad_value(q)));
+                }
                 acc += (1.0 - alpha) * lit;
                 alpha = 1.0;
                 break;

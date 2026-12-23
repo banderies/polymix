@@ -207,6 +207,8 @@ pub struct Measurement {
     pub note: String,
     /// Shown on every slice, not its own alone.
     pub everywhere: bool,
+    /// The levels widths along it are measured at, by image ([`crate::profile`]).
+    pub edges: Vec<(String, crate::profile::EdgeSetting)>,
 }
 
 /// `x` with as many decimals as its size calls for.
@@ -232,7 +234,7 @@ impl Measurement {
     /// `slice`, or on the oblique plane of `frame` through the first of them.
     pub fn new(vol: &LoadedVolume, tool: MeasureTool, plane: Plane, slice: usize, frame: Option<Frame>, points: Vec<DVec3>) -> Self {
         let rings = if tool == MeasureTool::Freehand3d { vec![points.len()] } else { Vec::new() };
-        let mut m = Self { tool, plane, slice, frame, points, rings, value: 0.0, second: None, stats: None, note: String::new(), everywhere: false };
+        let mut m = Self { tool, plane, slice, frame, points, rings, value: 0.0, second: None, stats: None, note: String::new(), everywhere: false, edges: Vec::new() };
         m.evaluate(vol);
         m
     }
@@ -514,6 +516,11 @@ impl Measurement {
             _ if self.tool.flat() && !self.parallel(m) => None,
             _ => Some(self.points.iter().map(|p| m.project(*p).1.abs()).fold(0.0, f64::max)),
         }
+    }
+
+    /// How far off the plane of `m` it lies, when it is drawn there.
+    pub(crate) fn off_plane(&self, vol: &LoadedVolume, m: &ViewMap) -> Option<f64> {
+        self.shape(vol, m).map(|(_, off)| off)
     }
 
     /// What to draw of it in `m`, and how far off that plane it lies (see [`Self::off`]).
@@ -913,6 +920,8 @@ pub struct Measurements {
     pub items: Vec<Measurement>,
     /// Neither drawn nor to be grabbed (everything over the images is hidden).
     pub hidden: bool,
+    /// The graph of the values along one of them.
+    pub profile: crate::profile::ProfileUi,
     /// Points placed so far for the next one, and the slice or plane they are on.
     pending: Vec<DVec3>,
     pending_on: Option<ViewMap>,
@@ -973,6 +982,11 @@ impl Measurements {
         std::mem::take(&mut self.used)
     }
 
+    /// Something of the measurements was opened: what is drawn has to be visible.
+    pub(crate) fn was_used(&mut self) {
+        self.used = true;
+    }
+
     fn drop_pending(&mut self) -> bool {
         self.stroke = None;
         let open = self.open.take().is_some();
@@ -982,6 +996,7 @@ impl Measurements {
     pub fn remove(&mut self, k: usize) {
         if k < self.items.len() {
             self.items.remove(k);
+            self.profile.removed(k);
         }
         (self.hot, self.grab, self.menu, self.typing, self.open, self.selected) = (None, None, None, None, None, None);
         self.texts.clear();
@@ -1017,6 +1032,7 @@ impl Measurements {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.profile.item = None;
         self.remove(0);
         self.drop_pending();
     }
@@ -1100,6 +1116,7 @@ impl Measurements {
                 if g.moved {
                     let m = &mut self.items[g.item];
                     m.moved(vol, &g.was, g.part, v - g.from);
+                    self.profile.follow(g.item, m.tool);
                     // (A ball's or a large region's values wait for the button.)
                     if !down || !matches!(m.tool, MeasureTool::Sphere | MeasureTool::Freehand | MeasureTool::Freehand3d) {
                         m.evaluate(vol);
@@ -1259,6 +1276,7 @@ impl Measurements {
         });
         let k = self.items.len() - 1;
         self.selected = Some(k);
+        self.profile.follow(k, tool);
         if tool == MeasureTool::Freehand3d {
             self.open = Some(k);
         }
@@ -1348,7 +1366,7 @@ impl Measurements {
         }
         let enough = if tool == MeasureTool::Text { points.len() == 2 } else { points.len() == tool.points() };
         if enough && points.windows(2).all(|w| screen(&w[0]).distance(screen(&w[1])) > 0.5) {
-            let mut draft = Measurement { tool, plane: m.plane, slice: m.slice, frame: m.oblique.map(|g| g.frame), points, rings: Vec::new(), value: 0.0, second: None, stats: None, note: String::new(), everywhere: false };
+            let mut draft = Measurement { tool, plane: m.plane, slice: m.slice, frame: m.oblique.map(|g| g.frame), points, rings: Vec::new(), value: 0.0, second: None, stats: None, note: String::new(), everywhere: false, edges: Vec::new() };
             draft.snap(vol);
             draft.lengths(vol);
             if matches!(tool, MeasureTool::Region | MeasureTool::Ellipse) {
@@ -1379,7 +1397,7 @@ impl Measurements {
             self.menu = None;
             return;
         };
-        let (mut close, mut delete, mut write) = (false, false, false);
+        let (mut close, mut delete, mut write, mut graph) = (false, false, false, false);
         let area = egui::Area::new(egui::Id::NULL.with("measure.menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(260.0);
@@ -1395,6 +1413,9 @@ impl Measurements {
                     } else if ui.button("Set size as default").on_hover_text("The next circular and spherical ROIs are this big: click where they go (drag one out for another size)").clicked() {
                         (self.size_mm, close) = (Some(m.value), true);
                     }
+                }
+                if m.tool == MeasureTool::Ruler {
+                    graph = ui.button(crate::profile::TITLE).on_hover_text(crate::profile::ABOUT).clicked();
                 }
                 write = ui.button(if m.note.is_empty() { "Add a text…" } else { "Edit the text…" }).clicked();
                 if ui.button("Copy").on_hover_text("Its result, as text").clicked() {
@@ -1413,9 +1434,12 @@ impl Measurements {
                 self.typing = Some(Typing { item, text: m.note.clone(), at, new: false, focused: false });
             }
         }
+        if graph {
+            self.show_profile(k);
+        }
         if delete {
             self.remove(k);
-        } else if close || write {
+        } else if close || write || graph {
             self.menu = None;
         }
     }
@@ -1494,6 +1518,11 @@ impl Measurements {
                 }
             }
             ui.separator();
+            let mut graph = self.profile.open;
+            if ui.checkbox(&mut graph, crate::profile::TITLE).on_hover_text(crate::profile::ABOUT).clicked() {
+                self.toggle_profile();
+                ui.close();
+            }
             let any = !self.items.is_empty();
             if ui.add_enabled(any, egui::Button::new("Delete all")).on_hover_text("Every measurement and annotation on this image").clicked() {
                 self.clear();
@@ -1516,11 +1545,15 @@ impl Measurements {
             ui.weak("Measure ▾ (in the toolbar) has distances, angles, regions of interest and annotations for the slice views.");
             return None;
         }
-        let (mut remove, mut go, mut select) = (None, None, None);
+        let (mut remove, mut go, mut select, mut graph) = (None, None, None, None);
+        let graphed = self.profiled();
         for (k, m) in self.items.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui.small_button("×").on_hover_text("Delete it").clicked() {
                     remove = Some(k);
+                }
+                if m.tool == MeasureTool::Ruler && graph_button(ui, graphed == Some(k)).clicked() {
+                    graph = Some(k);
                 }
                 let text = m.text();
                 let line = format!("{} · {}{}{text}", m.tool.label(), m.place(), if text.is_empty() { "" } else { ": " });
@@ -1536,6 +1569,11 @@ impl Measurements {
             });
         }
         self.selected = select.or(self.selected);
+        match graph {
+            Some(k) if graphed == Some(k) => self.profile.open = false,
+            Some(k) => self.show_profile(k),
+            None => {}
+        }
         if let Some(k) = remove {
             self.remove(k);
         }
@@ -1564,6 +1602,18 @@ impl Measurements {
 /// Between the planes of a turned stack through `at`: a pixel of theirs.
 fn thick_px(vol: &LoadedVolume, frame: Frame, at: DVec3) -> f64 {
     ObliqueGrid::new(vol, frame, at).px
+}
+
+/// The button that opens (`on`: closes) the graph of the values along a distance.
+fn graph_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(18.0, 16.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, crate::profile::TITLE));
+    let look = ui.style().interact_selectable(&r, on);
+    if on || r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(rect, 3.0, look.weak_bg_fill);
+    }
+    crate::profile::graph_icon(ui.painter(), rect.shrink2(vec2(3.0, 3.0)), look.text_color());
+    r.on_hover_text(format!("{}: {}", crate::profile::TITLE, crate::profile::ABOUT))
 }
 
 /// A tool in the menu: its picture and name.

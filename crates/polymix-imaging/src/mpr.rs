@@ -131,8 +131,13 @@ fn slab_mm(map: &ViewMap, vol: &LoadedVolume, state: &ViewState, k: usize) -> f6
     if map.oblique.is_some() {
         return state.slab.mm;
     }
+    grid_slab_mm(vol, state.slab.mm, k)
+}
+
+/// How thick a slab of `mm` along the grid is in view `k`: whole slices.
+pub(crate) fn grid_slab_mm(vol: &LoadedVolume, mm: f64, k: usize) -> f64 {
     let spacing = vol.geometry.spacing[plane_axes(&vol.geometry, PLANES[k]).slice];
-    (2 * state.slab.half(spacing) + 1) as f64 * spacing
+    (2 * Slab { mode: SlabMode::Max, mm }.half(spacing) + 1) as f64 * spacing
 }
 
 fn plane_index(p: Plane) -> usize {
