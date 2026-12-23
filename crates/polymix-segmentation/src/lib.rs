@@ -1621,6 +1621,13 @@ impl SegmentationWorkspace {
             "seg.along" => self.go_along(nums(arg).first().copied().unwrap_or(0.0)),
             "seg.step_along" => self.go_along(self.vessels.s + nums(arg).first().copied().unwrap_or(0.0)),
             "seg.follow" => self.set_following(arg != "off"),
+            // seg.compare:<n> — the centerline's segment with the other scan's segment n (from 1)
+            "seg.compare" => {
+                let segments = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).map(|s| s.segments.iter().map(|s| s.label).collect::<Vec<_>>());
+                self.compare.source = compare::Source::OtherScan;
+                self.compare.other_segment = segments.unwrap_or_default().get(arg.parse::<usize>().unwrap_or(1).saturating_sub(1)).copied();
+                self.start_compare(ctx, None, None);
+            }
             // seg.narrowing:<mm>,<reference mm>[,<reference mm>]; seg.length:<from mm>,<to mm>
             "seg.narrowing" | "seg.length" => {
                 let kind = if cmd == "seg.length" { vessel_marks::Kind::Length } else { vessel_marks::Kind::Narrowing };

@@ -202,7 +202,7 @@ impl SegmentationWorkspace {
                 for h in ["Branch", "Length mm", "⌀ mm (min–max)"] {
                     ui.label(RichText::new(h).small().strong());
                 }
-                ui.label(RichText::new("Narrowest (automatic)").small().strong()).on_hover_text("The smallest cross-section of the branch against the mean of the widest one before it and the widest one after it, by equivalent diameter. Measure a narrowing against places chosen by hand under the graph");
+                ui.label(RichText::new("Narrowest (auto)").small().strong()).on_hover_text("The smallest cross-section of the branch against the mean of the widest one before it and the widest one after it, by equivalent diameter. Measure a narrowing against places chosen by hand under the graph");
                 ui.end_row();
                 for (k, b) in r.tree.branches.iter().enumerate() {
                     if ui.selectable_label(v.branch == k, format!("{}{}", k + 1, b.parent.map_or(String::new(), |p| format!(" (of {})", p + 1)))).clicked() {

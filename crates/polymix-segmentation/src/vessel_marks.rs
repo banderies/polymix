@@ -13,7 +13,7 @@ use glam::DVec3;
 use mm_segment::{Branch, CrossSection, DiameterOf, Narrowing, ReferenceRule, Stretch};
 use std::hash::{Hash, Hasher};
 
-pub(crate) const MARK: Color32 = Color32::from_rgb(120, 220, 120);
+pub(crate) const MARK: Color32 = Color32::from_rgb(230, 130, 255);
 /// The other lumen of a comparison, as in Compare's own graph.
 pub(crate) const OTHER: Color32 = Color32::from_rgb(90, 170, 255);
 
@@ -240,6 +240,21 @@ fn why_not(p: &PathState, at: f64, refs: &[f64]) -> String {
     refs.iter().enumerate().find_map(|(k, &mm)| bad(mm, true).map(|w| format!("{} {w}", which(k)))).unwrap_or_else(|| "no section was measured there".into())
 }
 
+/// What to know of a narrowing's places: that a junction made one wider.
+pub(crate) fn warnings(i: &Item, r: &Reading, p: &PathState) -> Vec<String> {
+    let places = r.places.iter().flatten().enumerate().filter(|_| i.kind == Kind::Narrowing);
+    places
+        .filter_map(|(k, &mm)| {
+            let (n, name) = (p.section_near(mm)?, i.kind.label(k));
+            match (p.met[n], p.mouth[n]) {
+                (Some(b), _) => Some(format!("{name} is at the junction with branch {}, where the wider vessel was measured", b + 1)),
+                (None, Some(b)) => Some(format!("{name} is where branch {} leaves: its mouth is part of the width measured there", b + 1)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn measure(i: &Item, p: &PathState, sections: &[CrossSection], places: &[f64]) -> Result<Measured, String> {
     match i.kind {
         Kind::Narrowing => mm_segment::narrowing(sections, places[0], &places[1..], i.rule, i.of, i.average_mm, &p.met).map(Measured::Narrowing).ok_or_else(|| why_not(p, places[0], &places[1..])),
@@ -389,7 +404,8 @@ impl SegmentationWorkspace {
             Some(Err(why)) => format!(". The lumen compared: {why}"),
             None => String::new(),
         };
-        Ok(format!("{} ({}){other}", x.text(), x.details(i)))
+        let warned: String = self.vessels.path.as_ref().map(|p| warnings(i, r, p)).unwrap_or_default().iter().map(|w| format!(". {w}")).collect();
+        Ok(format!("{} ({}){other}{warned}", x.text(), x.details(i)))
     }
 
     /// The tools and the list, under the graph. Without a centerline the list alone.
@@ -455,13 +471,14 @@ impl SegmentationWorkspace {
                     about += " · measured before the segment changed";
                 }
                 look::hint(ui, about);
-                if let (Kind::Narrowing, Some(b)) = (i.kind, self.vessels.path.as_ref().and_then(|p| p.met[p.section_near(r.places[0]?)?])) {
-                    look::hint(ui, format!("The narrow place is at the junction with branch {}, where the wider vessel was measured", b + 1));
+                for w in self.vessels.path.as_ref().map(|p| warnings(i, r, p)).unwrap_or_default() {
+                    ui.label(egui::RichText::new(w).small().color(ui.visuals().warn_fg_color));
                 }
                 match &r.other {
                     Some(Ok(o)) => {
-                        let details = o.details(i);
-                        ui.label(egui::RichText::new(format!("The lumen compared: {}", o.text())).small().color(OTHER)).on_hover_text(details);
+                        // (Its length is the same: what differs is how wide it is.)
+                        let (text, details) = if i.kind == Kind::Length { (o.details(i), o.text()) } else { (o.text(), o.details(i)) };
+                        ui.label(egui::RichText::new(format!("The lumen compared: {text}")).small().color(OTHER)).on_hover_text(details);
                     }
                     Some(Err(why)) => {
                         look::hint(ui, format!("The lumen compared: {why}"));
@@ -493,7 +510,9 @@ impl SegmentationWorkspace {
                         })
                         .response
                         .on_hover_text("Equivalent: of a circle of the same area, as the graph shows it. Smallest: nearer to what an angiogram shows");
-                    ui.label("averaged over ±");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Averaged over ±");
                     ui.add(egui::DragValue::new(&mut i.average_mm).speed(0.05).range(0.0..=20.0).suffix(" mm")).on_hover_text("Each reference is the mean of the sections this near to it (0: that one section alone)");
                     if ui.button("Find narrowest").on_hover_text("Put N at the smallest cross-section between the two references; with one, from it to the vessel's end on N's side").clicked() {
                         find = Some(k);
@@ -536,8 +555,13 @@ impl SegmentationWorkspace {
                     continue;
                 }
                 let painter = ui.painter_at(map.rect);
-                painter.circle_stroke(at, 5.0, Stroke::new(if selected { 2.0 } else { 1.0 }, MARK));
-                painter.text(at + egui::vec2(7.0, -7.0), egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(11.0), MARK);
+                let (width, font, dark) = (if selected { 2.0 } else { 1.0 }, egui::FontId::proportional(12.0), Color32::from_black_alpha(200));
+                painter.circle_stroke(at, 5.0, Stroke::new(width + 2.0, dark));
+                painter.circle_stroke(at, 5.0, Stroke::new(width, MARK));
+                let label = painter.layout_no_wrap(text.into(), font, MARK);
+                let of = egui::Rect::from_min_size(at + egui::vec2(7.0, -7.0 - label.size().y), label.size());
+                painter.rect_filled(of.expand2(egui::vec2(2.0, 0.0)), 2.0, dark);
+                painter.galley(of.min, label, MARK);
             }
         }
     }
@@ -733,6 +757,15 @@ mod tests {
         click(&mut ws, &ctx, "Here");
         escape(&mut ws, &ctx);
         assert!(ws.vessels.marks.items.len() == 2 && (narrowing(&ws, 1).diameter_percent - one.diameter_percent).abs() < 1.0);
+        // A reference where the side branch leaves: measured, and said that its mouth is in it.
+        let mouth = at(&ws, 22.0);
+        let p = ws.vessels.path.as_ref().unwrap();
+        assert!(p.reading(mouth).contains("with the mouth of branch"), "{}", p.reading(mouth));
+        assert!([28.0, 38.0, 52.0].iter().all(|x| p.mouth[p.section_near(at(&ws, *x)).unwrap()].is_none()));
+        ws.add_mark(Kind::Narrowing, &[n, mouth]).unwrap();
+        assert!(ws.mark_text(2).unwrap().contains("R1 is where branch"));
+        assert!(says(&mut ws, &ctx, "R1 is where branch") && !ws.mark_text(1).unwrap().contains("where branch"));
+        ws.vessels.marks.remove(2);
         // The other way round it is wider, and says so.
         ws.add_mark(Kind::Narrowing, &[a, n]).unwrap();
         assert!(ws.mark_text(2).unwrap().contains("% wider by diameter"), "{:?}", ws.mark_text(2));

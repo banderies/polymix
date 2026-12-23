@@ -1389,7 +1389,7 @@ impl SliceView {
         };
         let title = opts.note.map_or(title, |[at, length]| format!("{} MPR · across the vessel · {at:.1} of {length:.1} mm", self.plane.label()));
         let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
-        painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), colour);
+        let titled = painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), colour);
         // Patient directions at the edges.
         let [left, right, top, bottom] = match &map.oblique {
             Some(g) => [direction_letter(-g.frame[0]), direction_letter(g.frame[0]), direction_letter(-g.frame[1]), direction_letter(g.frame[1])],
@@ -1398,7 +1398,9 @@ impl SliceView {
         let letters = Color32::from_gray(160);
         painter.text(Pos2::new(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER, left, font.clone(), letters);
         painter.text(Pos2::new(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER, right, font.clone(), letters);
-        painter.text(Pos2::new(rect.center().x, rect.top() + pad), Align2::CENTER_TOP, top, font.clone(), letters);
+        // (Below a title that comes this far.)
+        let y = if titled.right() + 10.0 > rect.center().x { titled.bottom() } else { rect.top() + pad };
+        painter.text(Pos2::new(rect.center().x, y), Align2::CENTER_TOP, top, font.clone(), letters);
         painter.text(Pos2::new(rect.center().x, rect.bottom() - pad), Align2::CENTER_BOTTOM, bottom, font.clone(), letters);
         // Slice position (as Slicer shows it) and number, and the window.
         let position = match &map.oblique {

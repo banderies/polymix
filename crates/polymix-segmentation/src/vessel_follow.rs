@@ -813,6 +813,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn marks_along_the_vessel_show_in_both_modes_and_stay_with_their_scan() {
+        let ctx = Context::default();
+        let mut ws = following(&ctx, false, 12.0);
+        ws.add_mark(crate::vessel_marks::Kind::Length, &[12.0, 20.0]).unwrap();
+        // What is written over the views, and where.
+        let shown = |ws: &mut SegmentationWorkspace, label: &str| -> Vec<Pos2> {
+            let input = RawInput { time: Some(ctx.input(|i| i.time) + 0.05), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ws.views_ui(ui, None));
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { (t.galley.text() == label).then_some(t.pos) } else { None }).collect()
+        };
+        // At the end A all three planes cut it, beside the crosshair; B, 8 mm on, is not in the
+        // cross-section.
+        let near = |ws: &SegmentationWorkspace, at: &[Pos2], k: usize| at.iter().any(|p| p.distance(crosshair(ws, k)) < 40.0);
+        for mpr in [true, false] {
+            ws.set_mpr(mpr);
+            if mpr {
+                ws.set_following(true);
+            }
+            ws.go_along(12.0);
+            let a = shown(&mut ws, "A");
+            assert!((0..3).all(|k| near(&ws, &a, k)), "{mpr} {a:?}");
+            let b = shown(&mut ws, "B");
+            assert!(!mpr || !b.iter().any(|p| map(&ws, ws.across().unwrap()).rect.contains(*p)), "{b:?}");
+        }
+        // Hidden with the rest of what is written over the images.
+        ws.info = false;
+        let a = shown(&mut ws, "A");
+        assert!(!(0..3).any(|k| near(&ws, &a, k)));
+        // The other scan has none of them; back here they are as they were.
+        ws.finish_second(Ok(volume("b", [DVec3::X, DVec3::Y, DVec3::Z])), source("b"));
+        let items = ws.vessels.marks.items.clone();
+        ws.switch_scan().unwrap();
+        assert!(ws.vessels.marks.items.is_empty());
+        ws.switch_scan().unwrap();
+        assert_eq!(ws.vessels.marks.items, items);
+    }
+
+    #[test]
     fn another_path_is_followed_with_the_picture_held_as_it_was() {
         let ctx = Context::default();
         let mut ws = following(&ctx, false, 14.0);

@@ -257,6 +257,7 @@ fn measured_along(ws: &SegmentationWorkspace) -> Vec<Value> {
             "points": i.points.iter().enumerate().map(|(n, p)| json!({"at_mm": r.places.get(n).copied().flatten().map(|x| round(x, 2)), "ras_mm": vec3(p.to_array(), 2)})).collect::<Vec<_>>(),
             "on_path": r.on_path(),
             "result": result(&r.found),
+            "warnings": ws.vessels.path.as_ref().filter(|_| r.found.is_ok()).map(|p| crate::vessel_marks::warnings(i, &r, p)).unwrap_or_default(),
             "other_lumen": r.other.as_ref().map(result),
             "reference_rule": crate::vessel_marks::rule_key(i.rule),
             "diameter": crate::vessel_marks::of_key(i.of),
