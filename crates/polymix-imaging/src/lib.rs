@@ -27,4 +27,4 @@ pub use crop3d::{Crop3d, CropBox, Cut};
 pub use pick3d::{Hit, Picked};
 pub use render3d::{Mode3d, Over, VolumeView3d};
 pub use slice_view::{plane_colour, LabelOverlay, SliceOptions, SliceResponse, OtherGrid, Sight, SliceView, ViewMap, ViewState, PLANES, grid_frames, step_beside, step_slices, take_wheel};
-pub use strip::{StripGrid, StripImage, StripMap, StripResponse, StripView, VesselGeom};
+pub use strip::{StripGrid, StripImage, StripMap, StripResponse, StripView, Track, VesselGeom};

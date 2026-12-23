@@ -6,6 +6,10 @@
 //! centerline are (on the inside of a bend the image is stretched, and past
 //! [`VesselGeom::bends`] it repeats itself).
 //!
+//! [`StripGrid::curved`] shows its course instead, stretched: a straight line of one direction is
+//! swept along the centerline, and the surface it makes is unrolled. Every length on that
+//! surface is true, so the centerline is as long in the picture as it is.
+//!
 //! [`StripView`] shows such a picture with the colours, slab, second image and labels of the
 //! slice views ([`crate::slice_view`]) and their mouse controls ([`Nav`]), except that the left
 //! button and the wheel move along the vessel.
@@ -137,6 +141,49 @@ impl StripGrid {
         Some(Self::new(columns, rows, px))
     }
 
+    /// The vessel's course unrolled flat, with half of `across_mm` more above and below it, and
+    /// where its centerline runs in the picture. `turn` (radians) turns the direction shown
+    /// upright about the line from the path's start to the point farthest from it: at 0 the
+    /// head is up, or the front.
+    pub fn curved(path: &VesselGeom, turn: f64, across_mm: f64, smallest: f64, side: usize) -> Option<(Self, Track)> {
+        let points: Vec<DVec3> = path.frames.iter().map(|f| f[0]).collect();
+        let first = *points.first()?;
+        let far = points.iter().map(|p| *p - first).max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+        if !(far.length() > 0.0 && across_mm > 0.0) {
+            return None;
+        }
+        let axis = far.normalize();
+        let level = -head_or_front(axis);
+        let down = (level * turn.cos() + axis.cross(level) * turn.sin()).normalize();
+        let (low, high) = points.iter().map(|p| p.dot(down)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+        let middle = 0.5 * (low + high);
+        // Along the picture: how far the line has gone, but for what it went up or down.
+        let mut at = vec![[0.0, 0.0, first.dot(down) - middle]];
+        for (i, w) in points.windows(2).enumerate() {
+            let d = w[1] - w[0];
+            let along = at[i][1] + (d - down * d.dot(down)).length();
+            at.push([(i + 1) as f64 * path.step, along, w[1].dot(down) - middle]);
+        }
+        let (px, n, rows) = pixels(at.last()?[1], high - low + across_mm, smallest, side);
+        let through = |i: usize| (points[i + 1] - points[i]).cross(down).try_normalize();
+        // (Where it goes straight up or down, as beside it.)
+        let mut last = (0..points.len() - 1).find_map(through)?;
+        let mut i = 0;
+        let columns = (0..n)
+            .map(|k| {
+                let x = (k as f64 + 0.5) * px;
+                while i + 2 < at.len() && at[i + 1][1] <= x {
+                    i += 1;
+                }
+                let gone = at[i + 1][1] - at[i][1];
+                let p = points[i].lerp(points[i + 1], if gone > 0.0 { ((x - at[i][1]) / gone).clamp(0.0, 1.0) } else { 0.5 });
+                last = through(i).unwrap_or(last);
+                [p + down * (middle - p.dot(down)), down, last]
+            })
+            .collect();
+        Some((Self::new(columns, rows, px), Track { at }))
+    }
+
     pub fn size(&self) -> [usize; 2] {
         [self.columns.len(), self.rows]
     }
@@ -204,6 +251,44 @@ impl StripGrid {
 
     fn in_voxels(&self, to_voxel: &DMat4) -> Vec<[DVec3; 3]> {
         self.columns.iter().map(|[c, d, n]| [to_voxel.transform_point3(*c), to_voxel.transform_vector3(*d), to_voxel.transform_vector3(*n)]).collect()
+    }
+}
+
+/// The direction toward the head as far as it goes square to `along`, or toward the front where
+/// `along` runs nearly up or down: how the vessels' sections are held too.
+fn head_or_front(along: DVec3) -> DVec3 {
+    let s = DVec3::Z - along * along.z;
+    let u = if s.length() > 0.3 { s } else { DVec3::Y - along * along.y };
+    u.normalize_or(along.any_orthonormal_vector())
+}
+
+/// Where the centerline runs in the picture of its course ([`StripGrid::curved`]).
+#[derive(Clone, Debug)]
+pub struct Track {
+    /// From sample to sample: the distance along the vessel, along the picture (it never goes
+    /// back) and down from its middle, mm.
+    pub at: Vec<[f64; 3]>,
+}
+
+impl Track {
+    /// The point `s` mm along the vessel: (mm along the picture, mm down).
+    pub fn of_s(&self, s: f64) -> (f64, f64) {
+        let i = self.at.partition_point(|a| a[0] < s).clamp(1, self.at.len() - 1);
+        let (a, b) = (self.at[i - 1], self.at[i]);
+        let f = ((s - a[0]) / (b[0] - a[0]).max(1e-12)).clamp(0.0, 1.0);
+        (a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f)
+    }
+
+    /// The distance along the vessel shown `along_mm` from the picture's left edge; where the
+    /// line goes straight up or down there, the middle of that stretch.
+    pub fn s_at(&self, along_mm: f64) -> f64 {
+        let (lo, hi) = (self.at.partition_point(|a| a[1] < along_mm - 1e-6), self.at.partition_point(|a| a[1] <= along_mm + 1e-6));
+        if hi > lo {
+            return 0.5 * (self.at[lo][0] + self.at[hi - 1][0]);
+        }
+        let i = lo.clamp(1, self.at.len() - 1);
+        let (a, b) = (self.at[i - 1], self.at[i]);
+        a[0] + (b[0] - a[0]) * ((along_mm - a[1]) / (b[1] - a[1]).max(1e-12)).clamp(0.0, 1.0)
     }
 }
 
@@ -513,12 +598,6 @@ mod tests {
         VesselGeom { frames, step }
     }
 
-    fn head_or_front(t: DVec3) -> DVec3 {
-        let s = DVec3::Z - t * t.z;
-        let u = if s.length() > 0.3 { s } else { DVec3::Y - t * t.y };
-        u.normalize()
-    }
-
     fn straight(from: DVec3, to: DVec3) -> VesselGeom {
         let d = (to - from).normalize();
         along((to - from).length(), |s| from + d * s)
@@ -587,6 +666,114 @@ mod tests {
             let values = of(o);
             assert!(first.iter().zip(&values).all(|(a, b)| (a - b).abs() < 0.12), "{}", first.iter().zip(&values).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max));
         }
+    }
+
+    /// A coil, and a line that swings to one side and back to the other as it goes on.
+    fn courses() -> [VesselGeom; 2] {
+        let k = (12.0f64 * 12.0 + 4.0 * 4.0).sqrt();
+        let s_curve = |s: f64| {
+            let (r, half) = (8.0, 8.0 * std::f64::consts::PI);
+            let turned = |a: f64| DVec3::new(r - r * a.cos(), r * a.sin() * 0.6, r * a.sin() * 0.8);
+            if s <= half { turned(s / r) } else { DVec3::new(2.0 * r, 0.0, 0.0) + turned((s - half) / r) * DVec3::new(1.0, -1.0, -1.0) }
+        };
+        [along(60.0, |s| DVec3::new(12.0 * (s / k).cos(), 12.0 * (s / k).sin(), 4.0 * s / k)), along(16.0 * std::f64::consts::PI, s_curve)]
+    }
+
+    #[test]
+    fn the_course_unrolled_keeps_every_length() {
+        for (n, path) in courses().iter().enumerate() {
+            for turn in [0.0f64, 37.0, 90.0] {
+                let (g, track) = StripGrid::curved(path, turn.to_radians(), 10.0, 0.5, SIDE).unwrap();
+                let long: f64 = track.at.windows(2).map(|w| (w[1][1] - w[0][1]).hypot(w[1][2] - w[0][2])).sum();
+                let chords: f64 = path.frames.windows(2).map(|w| w[1][0].distance(w[0][0])).sum();
+                assert!((long / chords - 1.0).abs() < 1e-9 && (long / path.length() - 1.0).abs() < 1e-3, "{n} {turn}: {long} of {}", path.length());
+                assert!(track.at.windows(2).all(|w| w[1][1] >= w[0][1]), "it never goes back");
+                let [w, h] = g.size();
+                assert!((w as f64 * g.px - track.at.last().unwrap()[1]).abs() <= g.px + 1e-9);
+                for i in 0..=40 {
+                    let s = path.length() * i as f64 / 40.0;
+                    let (x, y) = track.of_s(s);
+                    // The line is where the picture says, with half of what is shown across beside it.
+                    assert!(g.world(x, y).distance(path.at(s, 0.0)[0]) < 1.2 * g.px, "{n} {turn} at {s}: {} mm off", g.world(x, y).distance(path.at(s, 0.0)[0]));
+                    assert!(y.abs() + 5.0 <= 0.5 * h as f64 * g.px + 1e-6);
+                    let back = track.of_s(track.s_at(x));
+                    assert!((back.0 - x).abs() < 1e-3, "{n} {turn} at {s}");
+                }
+                // Two neighbouring columns are a pixel apart in the patient, at every height
+                // (where the surface is not creased).
+                let apart: Vec<f64> = g.columns.windows(2).map(|c| c[0][0].distance(c[1][0])).collect();
+                assert!(apart.iter().all(|d| *d <= g.px * 1.001) && apart.iter().filter(|d| **d > 0.95 * g.px).count() * 10 > apart.len() * 9, "{n} {turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_straight_up_is_one_place_along_the_course() {
+        // 10 mm to the front, 6 mm toward the feet, 10 mm on.
+        let path = along(26.0, |s| if s < 10.0 { DVec3::Y * s } else if s < 16.0 { DVec3::new(0.0, 10.0, 10.0 - s) } else { DVec3::new(0.0, s - 6.0, -6.0) });
+        // The farthest point is the end: down is square to the way there.
+        let (_, track) = StripGrid::curved(&path, 0.0, 10.0, 0.5, SIDE).unwrap();
+        assert!((track.at.last().unwrap()[1].hypot(track.at.last().unwrap()[2] - track.at[0][2]) - path.at(26.0, 0.0)[0].distance(path.at(0.0, 0.0)[0])).abs() < 1e-6);
+        // A line that stands still in the picture gives its middle.
+        let still = Track { at: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 1.0, 1.0], [3.0, 1.0, 2.0], [4.0, 2.0, 2.0]] };
+        assert_eq!((still.s_at(0.5), still.s_at(1.0), still.s_at(1.5), still.s_at(-3.0), still.s_at(9.0)), (0.5, 2.0, 3.5, 0.0, 4.0));
+        assert_eq!((still.of_s(2.5), still.of_s(-1.0), still.of_s(9.0)), ((1.0, 1.5), (0.0, 0.0), (2.0, 2.0)));
+    }
+
+    #[test]
+    fn a_line_that_doubles_back_has_every_place_in_the_picture() {
+        let vol = volume([80, 80, 40], [0.6; 3], RAS, DVec3::ZERO, |p| p.x as f32);
+        // Out along x, round, and back 6 mm beside it.
+        let turn = 3.0 * std::f64::consts::PI;
+        let path = along(24.0 + turn, |s| {
+            if s < 12.0 {
+                DVec3::new(s - 6.0, -3.0, 0.0)
+            } else if s < 12.0 + turn {
+                let a = (s - 12.0) / 3.0;
+                DVec3::new(6.0 + 3.0 * a.sin(), -3.0 * a.cos(), 0.0)
+            } else {
+                DVec3::new(6.0 - (s - 12.0 - turn), 3.0, 0.0)
+            }
+        });
+        for turn in [0.0, 0.7, 1.5] {
+            let (g, track) = StripGrid::curved(&path, turn, 8.0, 0.6, SIDE).unwrap();
+            assert!(read(&g, &image(&vol)).iter().all(|v| v.is_finite()), "inside the image everywhere");
+            for i in 0..=30 {
+                let s = path.length() * i as f64 / 30.0;
+                let (x, y) = track.of_s(s);
+                assert!(g.world(x, y).distance(path.at(s, 0.0)[0]) < 1.0, "{turn} {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_straight_vessel_looks_the_same_both_ways() {
+        let vol = volume([60, 60, 60], [0.7; 3], RAS, DVec3::ZERO, |p| (p.x * 0.5).sin() as f32 + p.y as f32 * 0.3 + (p.z * 0.4).cos() as f32);
+        for (a, b) in [(DVec3::new(-12.0, 2.0, 1.0), DVec3::new(12.0, -3.0, 5.0)), (DVec3::new(1.0, 2.0, 12.0), DVec3::new(-1.0, 0.0, -12.0))] {
+            let path = straight(a, b);
+            for turn in [0.0, 0.9] {
+                let (g, _) = StripGrid::curved(&path, turn, 8.0, 0.7, SIDE).unwrap();
+                let l = StripGrid::lumen(&path, turn, 8.0, 0.7, SIDE).unwrap();
+                assert_eq!((g.size(), g.letters(3.0)), (l.size(), l.letters(3.0)));
+                let (x, y) = (read(&g, &image(&vol)), read(&l, &image(&vol)));
+                assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-3), "{turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bead_beside_the_course_is_where_the_picture_says() {
+        let path = &courses()[0];
+        let (g, track) = StripGrid::curved(path, 0.6, 14.0, 0.5, SIDE).unwrap();
+        let (x, y) = track.of_s(22.0);
+        let bead = g.world(x, y + 4.0);
+        let vol = volume([90, 90, 60], [0.5; 3], RAS, DVec3::new(0.0, 0.0, 4.0), |p| (-p.distance_squared(bead)).exp() as f32);
+        let values = read(&g, &image(&vol));
+        let k = (0..values.len()).max_by(|a, b| values[*a].max(0.0).total_cmp(&values[*b].max(0.0))).unwrap();
+        let w = g.size()[0];
+        let (px, py) = (((k % w) as f64 + 0.5) * g.px, g.top + ((k / w) as f64 + 0.5) * g.px);
+        assert!((px - x).abs() < 0.6 && (py - y - 4.0).abs() < 0.6, "{px} {py} for {x} {}", y + 4.0);
+        assert!(g.world(px, py).distance(bead) < 0.7);
     }
 
     #[test]

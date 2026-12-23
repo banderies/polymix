@@ -427,7 +427,7 @@ pub(crate) mod tests {
     use polymix_imaging::ViewMap;
 
     /// A centerline as extracted, through `points` (RAS), the vessel 3 mm wide.
-    fn line(vol: &LoadedVolume, points: &[DVec3], id: u64) -> VesselResult {
+    pub(crate) fn line(vol: &LoadedVolume, points: &[DVec3], id: u64) -> VesselResult {
         let inverse = vol.geometry.matrix().inverse();
         let points: Vec<CenterlinePoint> = points.iter().map(|p| CenterlinePoint { voxel: inverse.transform_point3(*p).to_array(), ras: p.to_array(), radius_mm: 1.5 }).collect();
         let length_mm = points.windows(2).map(|w| DVec3::from(w[0].ras).distance(DVec3::from(w[1].ras))).sum();
