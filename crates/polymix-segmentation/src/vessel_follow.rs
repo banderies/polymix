@@ -173,6 +173,9 @@ impl SegmentationWorkspace {
     fn put(&mut self, new: bool) {
         let (Some(f), Some(st)) = (&self.vessels.following, &mut self.state) else { return };
         let turned = st.frames != Some(f.set);
+        if turned || st.cursor != f.cursor {
+            self.scans.pair.quick.went_along(self.scans.editing_second as usize, f.across);
+        }
         (st.frames, st.cursor, st.resliced) = (Some(f.set), f.cursor, false);
         if new {
             // (The pan framed something else: the vessel would be beside the view.)

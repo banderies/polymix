@@ -206,7 +206,7 @@ pub(crate) struct Pair {
     /// What the mouse did in the views of the scan whose vessel is not the one followed.
     went: Went,
     /// The views following the other scan's that are moving.
-    quick: quick::Quick,
+    pub(crate) quick: quick::Quick,
     /// The Move tool's drag.
     moving: Option<moving::Moving>,
     /// The frame the views were drawn in last.
@@ -280,7 +280,7 @@ impl Pair {
 
     /// Scan `n`'s world → the other's, as the views are kept: by the placement, and as far apart
     /// as they were left.
-    fn to_other(&self, n: usize, pose: DMat4) -> DMat4 {
+    pub(crate) fn to_other(&self, n: usize, pose: DMat4) -> DMat4 {
         let to_first = DMat4::from_translation(self.offset) * pose;
         if n == 0 { to_first.inverse() } else { to_first }
     }
@@ -2465,7 +2465,7 @@ pub(crate) mod tests {
     }
 
     /// The centerline of the vessels of the scan in use.
-    fn centerline(rig: &mut Rig) {
+    pub(in crate::pair) fn centerline(rig: &mut Rig) {
         let ctx = rig.ctx.clone();
         crate::scans::tests::act(&mut rig.ws, &ctx, "centerline", serde_json::json!({"segment": "lumen"})).unwrap();
         for _ in 0..400 {
