@@ -176,7 +176,8 @@ pub struct ViewMap {
     /// An oblique plane (the view does not follow the voxel grid: `axes` and `slice` do not
     /// apply, and positions across and down the plane are its image's pixels).
     pub oblique: Option<ObliqueGrid>,
-    /// How far (mm) the plane asked for lies outside the volume; 0: it cuts it.
+    /// How far (mm) the plane asked for (the middle of a slab) lies outside the volume; 0: it
+    /// cuts it.
     pub gap: f64,
 }
 
@@ -1024,8 +1025,7 @@ impl SliceView {
         let gap = match &oblique {
             Some(g) => {
                 let (lo, hi) = reach(vol, g.origin, g.frame[2], 0.5);
-                let slab = if state.slab.mode == SlabMode::Off { 0.0 } else { state.slab.mm * 0.5 };
-                (lo.max(-hi) - slab).max(0.0)
+                lo.max(-hi).max(0.0)
             }
             None => {
                 let a = grid.axes.slice;
@@ -2350,6 +2350,13 @@ mod tests {
         let nearest = corners(vol, 0.5).iter().map(|c| (w - *c).dot(turned[0][2])).fold(f64::INFINITY, f64::min);
         assert!((gap - nearest).abs() < 1e-6 && gap > 0.0 && pictures == 0, "{gap} {nearest}");
         assert!(texts.iter().any(|t| t == "Axial · resliced"), "{texts:?}");
+        // A slab ends where its middle does, on the grid and resliced: two images side by side go
+        // black at the same place.
+        for z in [39.4, 41.0, 46.0] {
+            let slab = crate::Slab { mode: SlabMode::Max, mm: 20.0 };
+            let gaps = [None, Some(grid_frames(vol))].map(|frames| frame(&mut ViewState { frames, slab, mpr: true, ..at(z) }, beside).0);
+            assert!((gaps[0] - gaps[1]).abs() < 1e-9 && (gaps[0] - (z - 39.5).max(0.0) * 2.0).abs() < 1e-9, "{z}: {gaps:?}");
+        }
     }
 
     #[test]
