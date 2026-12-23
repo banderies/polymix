@@ -101,29 +101,15 @@ impl VolumeView3d {
             t0 = t0.max(u.min(v));
             t1 = t1.min(u.max(v));
         }
-        let mut cap = false;
-        for n in planes {
-            let (f, g) = (n.dot(from.extend(1.0)), n.dot(to.extend(1.0)));
-            if f < 0.0 && g < 0.0 {
-                return None;
-            }
-            if (f < 0.0) != (g < 0.0) {
-                let t = f / (f - g);
-                if f < 0.0 && t > t0 {
-                    (t0, cap) = (t, true);
-                } else if g < 0.0 {
-                    t1 = t1.min(t);
-                }
-            }
-        }
-        (t0 < t1).then_some(Ray { a, d, t0, t1, cap })
+        let (t0, t1, cap) = crate::crop3d::clip_span(planes, from, to, t0, t1)?;
+        Some(Ray { a, d, t0, t1, cap })
     }
 
     /// What is seen at `p` in the view drawn in `rect`: a shown segment before the image; the
     /// image as the mode shows it. With another scan faded over this one, the one that shows
     /// more is looked at first; what is found there is given in this one's voxel coordinates.
     pub fn pick_at(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, over: Option<&Over>, rect: Rect, p: Pos2) -> Option<Picked> {
-        let planes: Vec<DVec4> = Vec::new();
+        let planes = self.crop.planes(vol, state);
         let own = Scene { vol, window: state.window, labels, placed: None };
         let other = over.filter(|o| o.opacity > 0.0).map(|o| (Scene { vol: o.volume, window: o.window, labels: o.labels.as_ref(), placed: Some(o.to_world) }, o.opacity));
         let look = |s: &Scene| {

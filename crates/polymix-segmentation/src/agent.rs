@@ -613,6 +613,21 @@ pub fn actions() -> Vec<Action> {
         )
         .required(&["x", "y"]),
         Action::new(
+            "crop_3d",
+            "Show only part of the volume in the 3D view: a box, and a cut that follows one of the slices. The image, the segments and what is measured stay whole. What is not given stays as it is",
+            json!({
+                "off": arg::boolean("true: show everything again (no box, no cut)"),
+                "box": arg::choice(&["none", "whole", "keep"], "whole: a box around the whole volume, along its grid (then centre_ras_mm and size_mm change it); none: no box"),
+                "centre_ras_mm": arg::point("The box's centre: [R, A, S] mm"),
+                "size_mm": arg::point("The box's size along its three axes (R–L, A–P, S–I when it is not turned), mm"),
+                "along": arg::choice(&["grid", "planes"], "Turn the box along the voxel grid, or along the slice planes as they are turned now"),
+                "cut": arg::choice(&["none", "slab", "plane"], "slab: only the slab around a slice; plane: hide everything on one side of a slice"),
+                "view": arg::choice(&["axial", "sagittal", "coronal"], "The slice the cut follows"),
+                "slab_mm": arg::number("Thickness of the slab, mm: the slices' own slab too"),
+                "hide_towards": arg::choice(&["R", "L", "A", "P", "S", "I"], "plane: the side hidden"),
+            }),
+        ),
+        Action::new(
             "overlay",
             "Show another image over this one, or compare the two: `choice` is a number or name from segmentation_state's overlay_choices (images of the Browser workspace's catalog overlapping this one; resampled onto this grid in the background: app_wait). compare: blend (see-through by opacity), wipe (the first left of a divider at `wipe` 0–1, the second right), toggle (one or the other: showing_second). remove: stop showing it",
             json!({
@@ -729,6 +744,9 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     }
     if action == "view_3d" {
         return ws.view3d_act(a);
+    }
+    if action == "crop_3d" {
+        return ws.crop3d_act(&vol, a);
     }
     if action == "pick_3d" {
         return ws.pick3d_act(&vol, a);

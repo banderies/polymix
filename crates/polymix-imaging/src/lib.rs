@@ -5,6 +5,7 @@
 //! angles and regions measured in the slice views ([`measure`]), and planes turned away from
 //! the voxel grid ([`oblique`]), moved and turned by lines in the views ([`mpr`]).
 
+pub mod crop3d;
 pub mod histogram;
 pub mod layers;
 pub mod measure;
@@ -20,6 +21,7 @@ pub mod render3d;
 pub use layers::{ColourMap, Compare, Fusion, Layout, Slab, SlabMode};
 pub use measure::{MeasureTool, Measurements};
 pub use nav::{drag_window, DragPhase, Nav, NavEvents, ToolDrag};
+pub use crop3d::{Crop3d, CropBox, Cut};
 pub use pick3d::{Hit, Picked};
 pub use render3d::{Mode3d, Over, VolumeView3d};
 pub use slice_view::{plane_colour, LabelOverlay, SliceOptions, SliceResponse, SliceView, ViewMap, ViewState, PLANES, grid_frames, step_slices};

@@ -5,7 +5,7 @@
 use crate::mpr::mpr_colour;
 use crate::pick3d::Hit;
 use crate::render3d::{Mode3d, Over, VolumeView3d};
-use crate::slice_view::{plane_colour, LabelOverlay, ViewState};
+use crate::slice_view::{grid_frames, plane_colour, LabelOverlay, ViewState};
 use crate::PLANES;
 use egui::{Color32, Rect, Stroke};
 use glam::{DMat3, DVec3, DVec4};
@@ -26,8 +26,7 @@ pub fn slice_plane(vol: &LoadedVolume, state: &ViewState, k: usize) -> DVec4 {
     plane[axis] = 1.0;
     plane.w = -state.cursor[axis].round().clamp(0.0, vol.dims[axis] as f64 - 1.0);
     let plane = vol.geometry.matrix().inverse().transpose() * plane;
-    // Towards the patient's superior, anterior or right.
-    let towards = plane.truncate().dot([DVec3::Z, DVec3::X, DVec3::Y][k]);
+    let towards = plane.truncate().dot(grid_frames(vol)[k][2]);
     plane / plane.truncate().length() * if towards < 0.0 { -1.0 } else { 1.0 }
 }
 
@@ -122,7 +121,8 @@ impl VolumeView3d {
                 painter.line_segment([a, b], stroke);
             }
         };
-        let kept: Vec<DVec4> = Vec::new();
+        // (What the crop hides has no lines.)
+        let kept: Vec<DVec4> = self.crop.planes(vol, state).iter().map(|p| to_voxels(vol, *p)).collect();
         let planes = [0, 1, 2].map(|k| slice_plane(vol, state, k));
         for (k, plane) in planes.iter().enumerate() {
             let colour = if state.mpr { mpr_colour(PLANES[k]) } else { plane_colour(PLANES[k]) };

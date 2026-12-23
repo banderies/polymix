@@ -646,6 +646,8 @@ impl SegmentationWorkspace {
                     self.masking = Masking::default();
                     self.views = PLANES.map(SliceView::new);
                     self.view3d.reset_camera();
+                    // (Where the last image was cropped means nothing in this one.)
+                    self.view3d.crop = Default::default();
                 }
                 if self.state.is_none() {
                     self.state = Some(ViewState::new(&vol));
@@ -917,7 +919,8 @@ impl SegmentationWorkspace {
             return;
         }
         let outside = matches!(op, effects::ScissorsOp::EraseOutside | effects::ScissorsOp::FillOutside);
-        let mask = mm_segment::Mask { dims: vol.dims, data: screen_cut(vol.dims, polygon, outside, project) };
+        let mut mask = mm_segment::Mask { dims: vol.dims, data: screen_cut(vol.dims, polygon, outside, project) };
+        self.leave_cropped(vol, &mut mask);
         let (mode, fill) = match op {
             effects::ScissorsOp::FillInside | effects::ScissorsOp::FillOutside => (Mode::Add, true),
             _ => (Mode::Remove, false),
@@ -1443,7 +1446,7 @@ impl SegmentationWorkspace {
             // Counts and positions only: never patients' names.
             "seg.log" => self.log(arg),
             "seg.ruler" | "seg.profile" | "seg.profile.edge" => self.profile_step(cmd, arg),
-            "seg.pick3d" | "seg.planes3d" | "seg.view3d" => self.view3d_step(cmd, arg),
+            "seg.pick3d" | "seg.planes3d" | "seg.view3d" | "seg.crop" => self.view3d_step(cmd, arg),
             // Two scans. seg.scan2:<part of a name> opens it as scan 2; seg.switch[:1|2] brings
             // a scan into the views; seg.fade:<0–1>; seg.pose:<turn R,A,S °>,<shift R,A,S mm>
             // [,<scale %>]; seg.pick:<scan 1|2>,<segment index | v (visible)>;
@@ -2188,6 +2191,7 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let colours = self.view_colours();
         let mut toggle = false;
+        (self.view3d.lines, self.view3d.handles) = (self.info, !self.clicks_in_3d());
         // The finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|s| !s.segments.is_empty()).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
@@ -2220,7 +2224,7 @@ impl SegmentationWorkspace {
             let command = ui.input(|i| i.modifiers.command);
             stroking = paints && command && r3.dragged_by(egui::PointerButton::Primary);
             clicked = r3.clicked() && !r3.double_clicked();
-            went = r3.interact_pointer_pos().filter(|_| !command);
+            went = r3.interact_pointer_pos().filter(|_| !command && !self.points.in_3d());
             if stroking || clicked {
                 picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
             }

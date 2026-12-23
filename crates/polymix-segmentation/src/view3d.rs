@@ -5,10 +5,11 @@
 use crate::effects::Effect;
 use crate::SegmentationWorkspace;
 use egui::{Pos2, Rect};
-use glam::DVec3;
+use glam::{DMat4, DVec3};
 use mm_volume::load::LoadedVolume;
 use polymix_imaging::render3d::{Mode3d, VolumeView3d};
-use polymix_imaging::{Hit, LabelOverlay, Over, Picked};
+use polymix_imaging::{crop3d, Crop3d, CropBox, Cut, Hit, LabelOverlay, Over, Picked, SlabMode, ViewState, PLANES};
+use rayon::prelude::*;
 use polymix_workspace::agent::{round, vec3, Args};
 use serde_json::{json, Value};
 
@@ -19,6 +20,98 @@ fn mode_key(m: Mode3d) -> &'static str {
         Mode3d::Volume => "volume",
         Mode3d::Surface => "surface",
     }
+}
+
+/// What stays as it is in the 3D view when the other scan comes into the views: the planes'
+/// check box, the crop (placed in that scan's world), and the thickness of a slab cut.
+pub(crate) struct Shown {
+    planes: bool,
+    crop: Crop3d,
+    slab_mm: Option<f64>,
+}
+
+/// The view (of [`PLANES`]) called `name`: axial, sagittal or coronal.
+fn view_named(name: &str) -> Option<usize> {
+    PLANES.iter().position(|p| p.label().eq_ignore_ascii_case(name))
+}
+
+fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
+    let v: Vec<f64> = v.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    v.try_into().ok().filter(|v: &[f64; N]| v.iter().all(|x| x.is_finite()))
+}
+
+/// Three axes at right angles, of unit length.
+fn axes(v: &Value) -> Option<[DVec3; 3]> {
+    let f: Vec<DVec3> = v.as_array()?.iter().map(|v| numbers::<3>(v).map(DVec3::from)).collect::<Option<_>>()?;
+    let f: [DVec3; 3] = f.try_into().ok()?;
+    (0..3).all(|a| (f[a].length() - 1.0).abs() < 1e-3 && f[a].dot(f[(a + 1) % 3]).abs() < 1e-3).then_some(f)
+}
+
+fn crop_json(c: &Crop3d) -> Value {
+    let (cut, view, flip) = match c.cut {
+        Cut::None => ("none", None, false),
+        Cut::Slab { view } => ("slab", Some(view), false),
+        Cut::Plane { view, flip } => ("plane", Some(view), flip),
+    };
+    json!({
+        "box": c.bounds.map(|b| json!({"frame": b.frame.map(|v| v.to_array()), "centre": b.centre.to_array(), "half": b.half.to_array()})),
+        "cut": cut,
+        "view": view.map(|v| PLANES[v].label().to_lowercase()),
+        "flip": flip,
+    })
+}
+
+/// What [`crop_json`] wrote; what cannot be is left out.
+fn read_crop(v: &Value) -> Crop3d {
+    let b = &v["box"];
+    let bounds = (|| Some(CropBox { frame: axes(&b["frame"])?, centre: numbers::<3>(&b["centre"])?.into(), half: numbers::<3>(&b["half"])?.into() }))();
+    let cut = match (v["cut"].as_str(), v["view"].as_str().and_then(view_named)) {
+        (Some("slab"), Some(view)) => Cut::Slab { view },
+        (Some("plane"), Some(view)) => Cut::Plane { view, flip: v["flip"] == true },
+        _ => Cut::None,
+    };
+    Crop3d { bounds: bounds.filter(CropBox::valid), cut }
+}
+
+/// How the 3D view shows a scan, for its project. (Not where it is looked at from.)
+pub(crate) fn saved_json(v: &VolumeView3d) -> Value {
+    json!({
+        "mode": mode_key(v.mode),
+        "threshold": v.threshold,
+        "opacity": v.opacity,
+        "segments": v.show_labels,
+        "smoothing": v.label_smoothing,
+        "planes": v.planes,
+        "crop": crop_json(&v.crop),
+    })
+}
+
+/// Show in `v` what [`saved_json`] wrote; what is missing or cannot be stays.
+pub(crate) fn read_saved(about: &Value, v: &mut VolumeView3d) {
+    v.mode = Mode3d::ALL.into_iter().find(|m| about["mode"] == mode_key(*m)).unwrap_or(v.mode);
+    v.threshold = about["threshold"].as_f64().filter(|t| t.is_finite());
+    v.opacity = about["opacity"].as_f64().map_or(v.opacity, |o| (o as f32).clamp(0.1, 5.0));
+    v.show_labels = about["segments"].as_bool().unwrap_or(v.show_labels);
+    v.label_smoothing = about["smoothing"].as_u64().map_or(v.label_smoothing, |n| n.min(8) as u8);
+    v.planes = about["planes"].as_bool().unwrap_or(v.planes);
+    v.crop = read_crop(&about["crop"]);
+}
+
+/// How the slice planes lie: MPR, their angles and the slab (a crop may follow them).
+pub(crate) fn planes_json(s: &ViewState) -> Value {
+    json!({
+        "mpr": s.mpr,
+        "frames": s.frames.map(|f| f.map(|f| f.map(|v| v.to_array()))),
+        "slab": {"mode": s.slab.mode.key(), "mm": s.slab.mm},
+    })
+}
+
+pub(crate) fn read_planes(about: &Value, s: &mut ViewState) {
+    let frames: Option<Vec<[DVec3; 3]>> = about["frames"].as_array().and_then(|f| f.iter().map(axes).collect());
+    s.frames = frames.and_then(|f| f.try_into().ok());
+    s.mpr = about["mpr"] == true || s.frames.is_some();
+    s.slab.mode = SlabMode::ALL.into_iter().find(|m| about["slab"]["mode"] == m.key()).unwrap_or(s.slab.mode);
+    s.slab.mm = about["slab"]["mm"].as_f64().filter(|mm| mm.is_finite()).map_or(s.slab.mm, |mm| mm.clamp(0.1, 500.0));
 }
 
 /// A 3D view that shows the slice planes as they were last chosen to be.
@@ -92,11 +185,135 @@ impl SegmentationWorkspace {
         }
     }
 
+    /// What the 3D view keeps showing in the other scan's world (`to_other`: this one's → its).
+    pub(crate) fn shown_in_3d(&self, to_other: &DMat4) -> Shown {
+        let mut crop = self.view3d.crop;
+        crop.bounds = crop.bounds.map(|b| b.placed(to_other, |f| crate::scans::carried(f, to_other)));
+        let slab_mm = self.state.as_ref().map(|s| s.slab.mm).filter(|_| matches!(crop.cut, Cut::Slab { .. }));
+        Shown { planes: self.view3d.planes, crop, slab_mm }
+    }
+
+    pub(crate) fn show_in_3d(&mut self, shown: Shown) {
+        (self.view3d.planes, self.view3d.crop) = (shown.planes, shown.crop);
+        if let (Some(s), Some(mm)) = (&mut self.state, shown.slab_mm) {
+            s.slab.mm = mm;
+        }
+    }
+
+    /// Take out of `mask` the voxels the 3D view's crop hides: an edit made there changes only
+    /// what is seen.
+    pub(crate) fn leave_cropped(&self, vol: &LoadedVolume, mask: &mut mm_segment::Mask) {
+        let Some(state) = self.state.as_ref().filter(|_| self.view3d.crop.is_on()) else { return };
+        let shown = crop3d::kept(vol, &self.view3d.crop.planes(vol, state));
+        let [nx, ny, _] = vol.dims;
+        mask.data.par_chunks_mut(nx.max(1)).enumerate().for_each(|(r, row)| {
+            let (j, k) = ((r % ny) as f64, (r / ny) as f64);
+            for (i, m) in row.iter_mut().enumerate().filter(|(_, m)| **m != 0) {
+                *m = shown(DVec3::new(i as f64, j, k)) as u8;
+            }
+        });
+    }
+
+    /// The script's `seg.crop:<what>`: `off`; `whole` (a box around everything);
+    /// `box,<R>,<A>,<S>,<x>,<y>,<z>` (centre and size, mm); `slab,<view>`;
+    /// `plane,<view>,<letter of the side hidden>`.
+    fn crop_step(&mut self, arg: &str) {
+        let Some(vol) = self.volume.clone() else { return };
+        let parts: Vec<&str> = arg.split(',').map(str::trim).collect();
+        let n: Vec<f64> = parts.iter().filter_map(|x| x.parse().ok()).collect();
+        let args = match (parts[0], &n[..]) {
+            ("off", _) => json!({"off": true}),
+            ("whole", _) => json!({"box": "whole"}),
+            ("box", [r, a, s, x, y, z]) => json!({"centre_ras_mm": [r, a, s], "size_mm": [x, y, z]}),
+            ("slab", _) => json!({"cut": "slab", "view": parts.get(1)}),
+            ("plane", _) => json!({"cut": "plane", "view": parts.get(1), "hide_towards": parts.get(2)}),
+            _ => return,
+        };
+        println!("[segmentation] crop {}", self.crop3d_act(&vol, &Args(&args)).unwrap_or_else(|e| e));
+    }
+
+    /// The action `crop_3d`.
+    pub(crate) fn crop3d_act(&mut self, vol: &LoadedVolume, a: &Args) -> Result<String, String> {
+        let mut crop = if a.opt_bool("off") == Some(true) { Crop3d::default() } else { self.view3d.crop };
+        let state = self.state.as_mut().ok_or("Open an image first")?;
+        match a.opt_str("box") {
+            Some("none") => crop.bounds = None,
+            Some("whole") => crop.bounds = Some(CropBox::whole(vol)),
+            _ => {}
+        }
+        if a.has("centre_ras_mm") || a.has("size_mm") || a.has("along") {
+            let mut b = crop.bounds.unwrap_or_else(|| CropBox::whole(vol));
+            match a.opt_str("along") {
+                Some("grid") => b.frame = CropBox::whole(vol).frame,
+                Some("planes") => b.along_slices(vol, state),
+                _ => {}
+            }
+            if a.has("centre_ras_mm") {
+                b.centre = a.point("centre_ras_mm")?.into();
+            }
+            if a.has("size_mm") {
+                let size = a.point("size_mm")?;
+                if size.iter().any(|s| !(*s >= 1.0)) {
+                    return Err("The box's sides are at least 1 mm".into());
+                }
+                size.into_iter().enumerate().for_each(|(k, s)| b.set_size(k, s));
+            }
+            crop.bounds = Some(b);
+        }
+        let now = match crop.cut {
+            Cut::Slab { view } | Cut::Plane { view, .. } => Some(view),
+            Cut::None => None,
+        };
+        let view = match a.opt_str("view") {
+            Some(name) => Some(view_named(name).ok_or("view is axial, sagittal or coronal")?),
+            None => now,
+        };
+        let kind = a.opt_str("cut").unwrap_or(match crop.cut {
+            Cut::None => "none",
+            Cut::Slab { .. } => "slab",
+            Cut::Plane { .. } => "plane",
+        });
+        crop.cut = match (kind, view) {
+            ("none", _) => Cut::None,
+            (_, None) => return Err("Which slice does the cut follow? view: axial, sagittal or coronal".into()),
+            ("slab", Some(view)) => Cut::Slab { view },
+            (_, Some(view)) => {
+                let flip = matches!(crop.cut, Cut::Plane { flip: true, .. });
+                let flip = match a.opt_str("hide_towards") {
+                    Some(l) => crop3d::flip_to_hide(vol, state, view, l).ok_or_else(|| format!("The {} slice does not face {l}: name a side it has", PLANES[view].label().to_lowercase()))?,
+                    None => flip,
+                };
+                Cut::Plane { view, flip }
+            }
+        };
+        if let Some(mm) = a.opt_f64("slab_mm") {
+            state.slab.mm = mm.clamp(0.1, 500.0);
+        }
+        self.view3d.crop = crop;
+        Ok(format!("The 3D view shows {}", self.crop_text(vol)))
+    }
+
+    /// What the crop leaves, in words.
+    fn crop_text(&self, vol: &LoadedVolume) -> String {
+        let (Some(state), crop) = (&self.state, self.view3d.crop) else { return String::new() };
+        let mut parts = Vec::new();
+        if let Some(b) = crop.bounds {
+            parts.push(format!("a box of {} mm (R–L, A–P, S–I) around RAS {} mm", vec3((b.half * 2.0).to_array(), 1), vec3(b.centre.to_array(), 1)));
+        }
+        match crop.cut {
+            Cut::None => {}
+            Cut::Slab { view } => parts.push(format!("the {:.1} mm slab at the {} slice (its thickness is the slices' slab too)", crop3d::slab_mm(vol, state, view), PLANES[view].label().to_lowercase())),
+            Cut::Plane { view, flip } => parts.push(format!("one side of the {} slice (the side towards {} is hidden)", PLANES[view].label().to_lowercase(), crop3d::hidden_side(vol, state, view, flip))),
+        }
+        if parts.is_empty() { "the whole volume".into() } else { parts.join(", and ") }
+    }
+
     /// The scripts' steps: `seg.pick3d:<x>,<y>` clicks in the 3D view (0 to 1 from its left and
     /// top), `seg.planes3d:<on|off>`, `seg.view3d:<mip|volume|surface>[,<yaw>,<pitch>,<zoom>]`.
     pub(crate) fn view3d_step(&mut self, step: &str, arg: &str) {
         let nums: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         match step {
+            "seg.crop" => self.crop_step(arg),
             "seg.planes3d" => self.view3d.planes = arg != "off",
             "seg.view3d" => {
                 if let Some(m) = Mode3d::ALL.into_iter().find(|m| Some(mode_key(*m)) == arg.split(',').next()) {
@@ -126,6 +343,8 @@ impl SegmentationWorkspace {
             "segments": v.show_labels,
             "smoothing": v.label_smoothing,
             "planes": v.planes,
+            "crop": v.crop.is_on().then(|| crop_json(&v.crop)),
+            "shows": self.volume.as_ref().filter(|_| v.crop.is_on()).map(|vol| self.crop_text(vol)),
             "yaw_deg": round(yaw.to_degrees() as f64, 1),
             "pitch_deg": round(pitch.to_degrees() as f64, 1),
             "zoom": round(zoom as f64, 2),
@@ -352,5 +571,154 @@ mod tests {
         b.ws.maximized = Some(0);
         b.settle();
         assert!(act(&mut b, "pick_3d", json!({"x": 0.5, "y": 0.5})).unwrap_err().contains("not shown"));
+    }
+
+    fn view_index(name: &str) -> usize {
+        view_named(name).unwrap()
+    }
+
+    #[test]
+    fn a_crop_is_carried_to_the_other_scan_and_back() {
+        let mut b = bench();
+        b.ws.scans.set_pose(DMat4::from_translation(DVec3::new(3.0, -4.0, 2.0)) * DMat4::from_axis_angle(DVec3::new(1.0, 2.0, 0.5).normalize(), 0.3));
+        let vol = b.ws.volume.clone().unwrap();
+        let mut bounds = CropBox::whole(&vol);
+        bounds.half = DVec3::new(9.0, 8.0, 7.0);
+        b.ws.view3d.crop = Crop3d { bounds: Some(bounds), cut: Cut::Slab { view: view_index("coronal") } };
+        b.ws.view3d.planes = false;
+        b.ws.state.as_mut().unwrap().slab.mm = 13.0;
+        let to_other = b.ws.scans.to_other_world();
+        let before = b.ws.view3d.crop;
+        b.ws.switch_scan().unwrap();
+        let there = b.ws.view3d.crop.bounds.unwrap();
+        // The same places in space.
+        assert!((there.centre - to_other.transform_point3(bounds.centre)).length() < 1e-9 && there.half == bounds.half);
+        for a in 0..3 {
+            assert!((there.frame[a] - to_other.transform_vector3(bounds.frame[a])).length() < 1e-9);
+        }
+        assert_eq!((b.ws.view3d.crop.cut, b.ws.state.as_ref().unwrap().slab.mm), (before.cut, 13.0));
+        assert_eq!(b.ws.state.as_ref().unwrap().slab.mode, SlabMode::Off, "the slices stay thin");
+        b.ws.switch_scan().unwrap();
+        let back = b.ws.view3d.crop.bounds.unwrap();
+        assert!((back.centre - bounds.centre).length() < 1e-6 && (0..3).all(|a| (back.frame[a] - bounds.frame[a]).length() < 1e-9));
+        assert!(!b.ws.view3d.planes);
+    }
+
+    #[test]
+    fn another_image_is_not_cropped_where_the_last_was() {
+        let mut ws = two_scans();
+        ws.close_second().unwrap();
+        let first = ws.volume.clone().unwrap();
+        ws.view3d.crop.bounds = Some(CropBox::whole(&first));
+        let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+        let open = |ws: &mut SegmentationWorkspace, n: usize| ws.finish_loading(Ok(crate::scans::tests::scan("new", [n, 26, 20], 1.6, axes, DVec3::ZERO, DMat4::IDENTITY)), n == 28);
+        open(&mut ws, 28);
+        assert!(ws.view3d.crop.is_on(), "on the same grid it means the same");
+        open(&mut ws, 30);
+        assert_eq!(ws.view3d.crop, Crop3d::default());
+    }
+
+    /// Scissors and paint in the 3D view reach only what the crop leaves.
+    #[test]
+    fn scissors_in_3d_leave_what_is_cropped_away() {
+        let mut b = bench();
+        let vol = b.ws.volume.clone().unwrap();
+        b.ws.view3d.show_labels = true;
+        b.ws.effect = Some(Effect::Scissors);
+        b.ws.follow_effect();
+        b.ws.settings.as_mut().unwrap().scissors_op = crate::effects::ScissorsOp::EraseInside;
+        b.ws.state.as_mut().unwrap().cursor = DVec3::new(14.0, 13.0, 10.0);
+        b.ws.view3d.crop.cut = Cut::Plane { view: view_index("axial"), flip: false };
+        b.settle();
+        let before = b.ws.seg.as_ref().unwrap().labels.clone();
+        // A shape around the whole view.
+        b.ws.settings.as_mut().unwrap().scissors_shape = crate::effects::ScissorsShape::Rectangle;
+        b.modifiers = egui::Modifiers::COMMAND;
+        let r = b.ws.rects[1].shrink(3.0);
+        let (from, to) = (r.left_top() + egui::vec2(0.0, 30.0), r.right_bottom());
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::COMMAND };
+        b.frame(vec![egui::Event::PointerMoved(from)]);
+        b.frame(vec![button(from, true)]);
+        // (Little by little, as a hand does: the shape starts where the drag is first seen.)
+        for t in [0.01, 0.02, 0.5, 1.0] {
+            b.frame(vec![egui::Event::PointerMoved(from.lerp(to, t))]);
+        }
+        b.frame(vec![button(to, false)]);
+        b.settle();
+        b.modifiers = egui::Modifiers::NONE;
+        let after = b.ws.seg.as_ref().unwrap().labels.clone();
+        let slice = vol.dims[0] * vol.dims[1];
+        assert!(before[..slice * 11].iter().any(|l| *l != 0) && before[slice * 11..].iter().any(|l| *l != 0));
+        assert!(after[..slice * 11].iter().all(|l| *l == 0), "what is shown is cut");
+        assert_eq!(after[slice * 11..], before[slice * 11..], "what is hidden stays");
+        b.ws.seg.as_mut().unwrap().undo();
+        assert_eq!(b.ws.seg.as_ref().unwrap().labels, before);
+    }
+
+    #[test]
+    fn the_box_goes_with_the_lines_and_the_crop_stays() {
+        let mut b = bench();
+        let vol = b.ws.volume.clone().unwrap();
+        b.ws.view3d.crop.bounds = Some(CropBox::whole(&vol));
+        b.ws.view3d.planes = false;
+        b.settle();
+        let outline = |b: &Bench| b.lines.iter().filter(|(_, l)| b.ws.rects[1].contains(l[0].lerp(l[1], 0.5))).count();
+        assert!(outline(&b) >= 12);
+        b.key(egui::Key::Space);
+        assert!(!b.ws.info && outline(&b) == 0);
+        assert!(b.ws.view3d.crop.is_on() && b.shows("Cropped"), "it says so still");
+        b.key(egui::Key::Space);
+        assert!(outline(&b) >= 12);
+    }
+
+    #[test]
+    fn agents_crop_with_a_box_a_slab_and_a_side() {
+        let mut b = bench();
+        let crop = |b: &Bench| b.ws.view3d.crop;
+        let said = act(&mut b, "crop_3d", json!({"centre_ras_mm": [10, 12, 14], "size_mm": [20, 16, 8.5]})).unwrap();
+        assert!(said.contains("box of") && said.contains("8.5"), "{said}");
+        let bounds = crop(&b).bounds.unwrap();
+        assert_eq!((bounds.centre, bounds.half), (DVec3::new(10.0, 12.0, 14.0), DVec3::new(10.0, 8.0, 4.25)));
+        act(&mut b, "crop_3d", json!({"cut": "slab", "view": "sagittal", "slab_mm": 6})).unwrap();
+        assert_eq!(crop(&b), Crop3d { bounds: Some(bounds), cut: Cut::Slab { view: view_index("sagittal") } });
+        assert_eq!(b.ws.state.as_ref().unwrap().slab.mm, 6.0);
+        act(&mut b, "crop_3d", json!({"cut": "plane", "view": "axial", "hide_towards": "I", "box": "none"})).unwrap();
+        assert_eq!(crop(&b), Crop3d { bounds: None, cut: Cut::Plane { view: 0, flip: true } });
+        assert!(act(&mut b, "crop_3d", json!({"hide_towards": "R"})).unwrap_err().contains("does not face R"));
+        assert!(act(&mut b, "crop_3d", json!({"size_mm": [0, 3, 3]})).is_err());
+        assert_eq!(b.ws.view3d_state()["crop"]["cut"], "plane");
+        act(&mut b, "crop_3d", json!({"off": true})).unwrap();
+        assert_eq!(crop(&b), Crop3d::default());
+        assert!(act(&mut b, "crop_3d", json!({"cut": "slab"})).is_err(), "of which slice?");
+        // The scripts' step.
+        b.ws.view3d_step("seg.crop", "box,1,2,3,10,11,12");
+        assert_eq!(crop(&b).bounds.unwrap().half, DVec3::new(5.0, 5.5, 6.0));
+        b.ws.view3d_step("seg.crop", "plane,coronal,A");
+        assert_eq!(crop(&b).cut, Cut::Plane { view: view_index("coronal"), flip: false });
+    }
+
+    #[test]
+    fn what_a_project_says_of_the_view_is_checked() {
+        let vol = two_scans().volume.unwrap();
+        let mut v = VolumeView3d::new();
+        (v.mode, v.threshold, v.opacity, v.show_labels, v.label_smoothing, v.planes) = (Mode3d::Mip, Some(12.5), 2.0, false, 5, false);
+        v.crop = Crop3d { bounds: Some(CropBox::whole(&vol)), cut: Cut::Plane { view: 2, flip: true } };
+        let text = saved_json(&v).to_string();
+        let mut back = VolumeView3d::new();
+        read_saved(&serde_json::from_str(&text).unwrap(), &mut back);
+        assert_eq!(saved_json(&back), saved_json(&v));
+        assert_eq!(back.crop, v.crop);
+        // From a project of before, or one that was changed by hand.
+        let mut plain = VolumeView3d::new();
+        read_saved(&Value::Null, &mut plain);
+        assert_eq!(saved_json(&plain), saved_json(&VolumeView3d::new()));
+        for bad in [json!([[1, 0, 0], [1, 0, 0], [0, 0, 1]]), json!([[2, 0, 0], [0, 1, 0], [0, 0, 1]]), json!("no")] {
+            assert_eq!(read_crop(&json!({"box": {"frame": bad, "centre": [0, 0, 0], "half": [1, 1, 1]}, "cut": "slab", "view": "oblique"})), Crop3d::default());
+        }
+        let straight = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+        assert_eq!(read_crop(&json!({"box": {"frame": straight, "centre": [0, 0, 0], "half": [1, 0, 1]}})), Crop3d::default());
+        let mut s = ViewState::new(&vol);
+        read_planes(&json!({"mpr": false, "frames": [straight, straight], "slab": {"mode": "max", "mm": -4}}), &mut s);
+        assert!(!s.mpr && s.frames.is_none() && s.slab.mode == SlabMode::Max && s.slab.mm == 0.1);
     }
 }
