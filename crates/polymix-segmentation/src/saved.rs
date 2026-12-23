@@ -661,7 +661,7 @@ impl SegmentationWorkspace {
                     (self.view3d.planes, self.view3d.crop) = in_3d;
                 }
             }
-            self.restore_pair(&t["side_by_side"]);
+            self.restore_pair(&work.about);
         }
         // Left in MPR: as when it is switched on, with the lines it is worked by.
         if let Some(s) = self.state.as_mut().filter(|s| s.mpr) {

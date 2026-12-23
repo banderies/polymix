@@ -1,6 +1,7 @@
 //! Side by side in projects, and the layout remembered between runs.
 
 use super::{Links, Pair, PairLayout};
+use crate::saved::nums;
 use crate::SegmentationWorkspace;
 use glam::DVec3;
 use serde_json::{json, Value};
@@ -8,6 +9,8 @@ use std::hash::{Hash, Hasher};
 
 /// Names of the planes in files, scripts and agents' actions, in the order of [`crate::PLANES`].
 pub(crate) const PLANE_KEYS: [&str; 3] = ["axial", "sagittal", "coronal"];
+/// A crosshair this many voxels away is not one anybody left there.
+const FAR: f64 = 1e5;
 /// Where the last layout is remembered.
 const REMEMBERED: &str = "segmentation.pair";
 
@@ -65,9 +68,10 @@ impl Pair {
 }
 
 impl SegmentationWorkspace {
-    /// The two scans just opened shown as a project has them (after the one it was left in is in
-    /// use). Nothing in it, as in older projects: one over the other.
-    pub(crate) fn restore_pair(&mut self, about: &Value) {
+    /// The two scans just opened shown as a project (`work`) has them, after the one it was left in
+    /// is in use. Nothing in it, as in older projects: one over the other.
+    pub(crate) fn restore_pair(&mut self, work: &Value) {
+        let about = &work["two_scans"]["side_by_side"];
         let Some((a, b)) = self.scan_pair() else { return };
         let of = Some([std::sync::Arc::downgrade(a), std::sync::Arc::downgrade(b)]);
         let pose = self.scans.pose;
@@ -81,13 +85,21 @@ impl SegmentationWorkspace {
         pair.restart(pose);
         // (These are the scans it is of: the first look at them does not start over.)
         pair.of = of;
-        let apart = super::super::saved::nums::<3>(&about["offset_mm"]).map(DVec3::from_array).filter(|d| d.is_finite());
+        let apart = nums::<3>(&about["offset_mm"]).map(DVec3::from_array).filter(|d| d.is_finite());
         pair.offset = apart.unwrap_or(DVec3::ZERO);
         // Not linked, how far apart they are is looked at anew.
         pair.strayed = pair.offset != DVec3::ZERO && !(pair.linked && pair.links.place);
         pair.on = about["on"] == true;
-        if pair.on {
-            self.drop_ours();
+        if !pair.on {
+            return;
+        }
+        // (To be put back in its scan should side by side end before it is drawn.)
+        pair.drawn = true;
+        self.drop_ours();
+        // A crosshair may lie outside its scan, where the other goes on: the views open there.
+        let at = [0, 1].map(|n| nums::<3>(&work["scans"][n]["cursor"]).map(DVec3::from_array).filter(|c| c.is_finite() && c.abs().max_element() < FAR));
+        for (s, at) in self.sides().into_iter().flatten().zip(at) {
+            s.state.cursor = at.unwrap_or(s.state.cursor);
         }
     }
 }
@@ -209,6 +221,42 @@ mod tests {
         // (Each on its own slices then: about as far apart, to a voxel.)
         assert!(!back.ws.scans.pair.linked && (back.apart() - apart).abs() < 1.0, "{} {apart}", back.apart());
         assert!((back.ws.scans.pair.apart().unwrap() - back.apart()).abs() < 1e-6, "and said");
+    }
+
+    /// The scan in use covers less than the other, and its crosshair is on what only that shows.
+    #[test]
+    fn a_crosshair_outside_the_scan_in_use_is_still_there() {
+        for (linked, mpr) in [(true, false), (true, true), (false, false)] {
+            let mut rig = Rig::paired(PairLayout::Plane);
+            rig.ws.set_mpr(mpr);
+            rig.state(0).cursor = DVec3::new(2.0, 26.0, 20.0);
+            rig.idle(2);
+            rig.ws.activate_other().unwrap();
+            rig.ws.scans.pair.linked = linked;
+            if !linked {
+                // Kept apart by what it was moved since.
+                let p = rig.view(0, 0).center();
+                rig.wheel(p, 3.0);
+            }
+            rig.idle(2);
+            let at = [0, 1].map(|n| rig.state(n).cursor);
+            let apart = rig.ws.scans.pair.offset;
+            assert!(at[1].min_element() < -3.0 && (apart.length() > 1.0) != linked, "{at:?} {apart}");
+            let mut back = reopened(&rig.ws.work().unwrap(), &|_| {});
+            for n in [0, 1] {
+                assert!(back.state(n).cursor.distance(at[n]) < 1.0, "scan {}, linked {linked}, mpr {mpr}: {} {}", n + 1, back.state(n).cursor, at[n]);
+            }
+            assert!(back.ws.scans.pair.offset.distance(apart) < 1.0, "{} {apart}", back.ws.scans.pair.offset);
+            // One over the other, it is in its scan again, drawn or not.
+            back.ws.set_side_by_side(false).unwrap();
+            back.idle(1);
+            assert!(back.state(1).cursor.min_element() >= 0.0);
+        }
+        // (Nonsense is not taken up.)
+        let mut rig = Rig::paired(PairLayout::Plane);
+        rig.state(1).cursor.x = 1e300;
+        let mut back = reopened(&rig.ws.work().unwrap(), &|_| {});
+        assert!(back.state(1).cursor.max_element() < 100.0, "{}", back.state(1).cursor);
     }
 
     #[test]
