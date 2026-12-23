@@ -5,15 +5,18 @@ aneurysm and stent work. Effort: S, M or L.
 
 ## Most useful
 
-| Feature | Today in Polymix | Effort |
-|---|---|---|
-| A vessel straightened along its centerline (lumen view), and the curved view | Cross-sections only | M |
-| Scrolling along a vessel in cross-section | Partly: one section at a time | S |
-| Narrowing in % against a reference chosen by hand; length between two points of a centerline | Partly | S |
+Nothing is left of this part of the list. Done since:
 
-No longer missing: two scans side by side, their position, zoom, angle and slab linked (*Side by
-side* in the Volumes toolbar, `B`; see segmentation_tools.md §8). Not taken over: more than two
-scans at once, and a 3D view for each.
+- Two scans side by side, their position, zoom, angle and slab linked: *Side by side* in the
+  Volumes toolbar, `B` (segmentation_tools.md §8).
+- A vessel straightened along its centerline and its course stretched out flat, scrolling along it
+  in cross-section, and narrowing and length measured between places chosen by hand
+  (segmentation_tools.md §4).
+- Image values along a distance as a graph; clicks in 3D that move the slices, the slice planes and
+  a crop in 3D; pictures of a view, or of all of them, saved or copied (segmentation_tools.md §8).
+
+Not taken over from Visage: more than two scans at once, and a 3D view for each; a ruler in the
+straightened view, as distances along it are true on the centerline only.
 
 ## Useful
 

@@ -78,13 +78,15 @@ fn an_overlay_being_read_does_not_move_the_views() {
     }
 }
 
-/// In a window of the usual width the side by side toolbar is one row.
+/// In a window of the usual width the toolbar is one row, with two scans side by side or not.
 #[test]
 fn the_toolbar_is_one_row_at_1440_points() {
-    let mut rig = narrow(Look::Current, Some(PairLayout::Plane));
-    rig.size = vec2(1440.0, 900.0);
-    rig.idle(3);
-    assert!((rig.text("MPR").y - rig.text("Smooth").y).abs() < 2.0);
+    for paired in [None, Some(PairLayout::Plane)] {
+        let mut rig = narrow(Look::Current, paired);
+        rig.size = vec2(1440.0, 900.0);
+        rig.idle(3);
+        assert!((rig.text("MPR").y - rig.text("Smooth").y).abs() < 2.0, "{paired:?}");
+    }
 }
 
 #[test]

@@ -322,6 +322,7 @@ impl SegmentationWorkspace {
             return Ok(if on { "The scans are side by side" } else { "The scans are shown one over the other" }.into());
         }
         self.scans.pair.on = on;
+        self.maximized.take_if(|m| *m == crate::vessel_pane::FULL);
         if on {
             let pose = self.scans.pose;
             let pair = &mut self.scans.pair;
@@ -364,7 +365,8 @@ impl SegmentationWorkspace {
 
     /// The view area with the scans side by side.
     pub(crate) fn pair_ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
-        let cells = self.scans.pair.layout.rects(ui.available_rect_before_wrap(), self.scans.pair.plane, GAP);
+        // (The vessel's pane filling the area leaves none for them.)
+        let cells = if self.maximized == Some(crate::vessel_pane::FULL) { PairRects { slices: [[Rect::NOTHING; 3]; 2], view3d: Rect::NOTHING } } else { self.scans.pair.layout.rects(ui.available_rect_before_wrap(), self.scans.pair.plane, GAP) };
         // A strip above each view, and its bar under it.
         self.scans.pair.rects = cells.slices.map(|s| s.map(|c| if c.is_positive() { Rect::from_min_max(c.min + vec2(0.0, STRIP), c.max - vec2(0.0, mpr::BAR)) } else { Rect::NOTHING }));
         self.scans.pair.drawn = true;
@@ -946,6 +948,8 @@ impl SegmentationWorkspace {
         if self.side_by_side() {
             ui.horizontal(|ui| {
                 self.layout_controls(ui);
+                self.vessel_button(ui);
+                self.picture_menu(ui);
                 ui.separator();
                 self.link_controls(ui);
             });

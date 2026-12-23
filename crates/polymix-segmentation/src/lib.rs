@@ -10,6 +10,18 @@
 //! [`SegmentationWorkspace::take_meshes`].
 
 mod agent;
+/// The image's name at the head of the toolbar: a long one is cut off with …, so that the buttons
+/// keep their row.
+fn toolbar_name(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    const MOST: f32 = 180.0;
+    let text = egui::RichText::new(name).strong();
+    let wide = egui::WidgetText::from(text.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+    if wide <= MOST {
+        return ui.label(text);
+    }
+    ui.add_sized([MOST, ui.spacing().interact_size.y], egui::Label::new(text).truncate())
+}
+
 #[cfg(test)]
 mod bench;
 mod card;
@@ -35,6 +47,7 @@ mod segmentation;
 mod sketch;
 mod vessel_follow;
 mod vessel_marks;
+mod vessel_pane;
 mod vessel_path;
 mod vessels;
 mod view3d;
@@ -168,12 +181,24 @@ struct PreviewKey {
 
 /// What the slice views' labels show: the segmentation (at a version) or a preview, in the
 /// segments' colours (at a style version).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum OverlayKey {
     Labels(u64, u64),
     Preview(u64, u64),
     /// Threshold grow's or Select part's region over the labels: (region id, its version, style).
     Region(u64, u64, u64),
+}
+
+/// What the views show of `seg` in the scan in use: the labels, or over them the region being
+/// grown (Select part's `part`, or Threshold grow's), or the threshold `preview`.
+fn shown_labels<'a>(part: Option<&'a drag::Reach>, grow: Option<&'a drag::Reach>, preview: Option<&'a (PreviewKey, u64, Vec<u8>)>, seg: Option<&'a Segmentation>) -> Option<(OverlayKey, &'a [u8])> {
+    let style = seg.map_or(0, |s| s.style_version);
+    match (part.or(grow.filter(|g| g.count() > 0)), preview, seg) {
+        (Some(r), _, _) => Some((OverlayKey::Region(r.id, r.version, style), &r.overlay)),
+        (None, Some((_, id, labels)), _) => Some((OverlayKey::Preview(*id, style), labels)),
+        (None, None, Some(seg)) => Some((OverlayKey::Labels(seg.version, style), &seg.labels)),
+        _ => None,
+    }
 }
 
 /// The last brush dab of the stroke going on: where, how, and the label map's version after
@@ -293,6 +318,8 @@ pub struct SegmentationWorkspace {
     measure: polymix_imaging::Measurements,
     /// Centerline and cross-sections of a segment.
     vessels: vessels::Vessels,
+    /// The vessel along its centerline, under the views.
+    pane: vessel_pane::Pane,
     /// The centerline's segment compared with another lumen along it.
     compare: compare::Compare,
     /// Images that can be shown over this one (from the Browser workspace, asked for when the
@@ -427,6 +454,7 @@ impl SegmentationWorkspace {
             pictures: picture::Pictures::default(),
             measure: polymix_imaging::Measurements::default(),
             vessels: vessels::Vessels::default(),
+            pane: vessel_pane::Pane::default(),
             compare: compare::Compare::default(),
             overlay_choices: Vec::new(),
             wants_choices: false,
@@ -542,9 +570,11 @@ impl SegmentationWorkspace {
         // The list is made again for the new volume.
         self.overlay_choices.clear();
         self.wants_choices = true;
+        self.pane.let_go();
         if !keep {
             self.measure.clear();
             self.vessels = vessels::Vessels::default();
+            self.forget_vessel_view();
         }
         if !keep {
             self.seg = None;
@@ -1308,7 +1338,8 @@ impl SegmentationWorkspace {
     /// masking on / off (the threshold range); 1–0 the first ten effects, ⇧1–⇧0 the next;
     /// ` the effect used before; Space what is written and drawn over the slice views; − / + the brush; q / w the previous / next segment; in
     /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight;
-    /// b two scans side by side, or one over the other; p a picture of the view, ⇧p copies it.
+    /// b two scans side by side, or one over the other; v the vessel along its centerline; p a
+    /// picture of the view, ⇧p copies it.
     fn keys(&mut self, ctx: &egui::Context) {
         self.follow_effect();
         use egui::{Key, Modifiers};
@@ -1320,6 +1351,9 @@ impl SegmentationWorkspace {
         }
         self.picture_keys(ctx);
         self.pair_keys(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) && self.volume.is_some() {
+            self.show_vessel(!self.vessel_shown());
+        }
         if self.running.is_some() {
             return;
         }
@@ -1406,7 +1440,7 @@ impl SegmentationWorkspace {
             }
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
-        if k.slices != 0 && self.over_cross_section() {
+        if k.slices != 0 && (self.over_cross_section() || self.pane.hovered) {
             self.step_along(k.slices as f64);
         } else if self.side_by_side() && k.slices != 0 {
             self.pair_slices(k.slices);
@@ -1418,12 +1452,8 @@ impl SegmentationWorkspace {
         } else if k.straighten {
             self.straighten();
         }
-        // T swaps the images compared (the second over the first, or back).
-        if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|_| k.toggle) {
-            match f.compare {
-                polymix_imaging::Compare::Toggle => f.showing = !f.showing,
-                _ => f.opacity = if f.opacity > 0.0 { 0.0 } else { 1.0 },
-            }
+        if k.toggle {
+            self.swap_compared();
         }
         if k.intensity {
             self.masking.intensity = match self.masking.intensity {
@@ -1719,11 +1749,11 @@ impl SegmentationWorkspace {
             // seg.mpr:on / off; seg.straighten
             "seg.mpr" => self.set_mpr(arg != "off"),
             "seg.straighten" => self.straighten(),
-            // seg.maximize:axial|3d|sagittal|coronal — one view fills the view area (anything
-            // else: back to four).
-            "seg.maximize" if self.pair_maximize(arg) => {}
-            "seg.maximize" => self.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == arg),
+            // seg.maximize:axial|3d|sagittal|coronal|vessel — one view fills the view area
+            // (anything else: back to all of them).
+            "seg.maximize" => self.maximize(arg),
             _ if self.pair_step(cmd, arg) => {}
+            _ if self.vessel_step(cmd, arg) => {}
             _ => {
                 // Effect settings.
                 let Some(st) = &mut self.settings else { return };
@@ -1838,6 +1868,7 @@ impl SegmentationWorkspace {
             message += " pending=another-grid";
         }
         message += &self.profile_log();
+        message += &self.vessel_log();
         println!(
             "[segmentation] {tag} dims={}x{}x{} cursor={:.1},{:.1},{:.1} window={:.1},{:.1} zoom={zoom} pan={pan}{planes}{segments}{message} {rects}",
             v.dims[0], v.dims[1], v.dims[2], s.cursor.x, s.cursor.y, s.cursor.z, s.window.0, s.window.1
@@ -1868,6 +1899,7 @@ impl SegmentationWorkspace {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         // The Overlay menu asks for its list as it opens (not every frame it is open).
         let was_open = std::mem::take(&mut self.overlay_menu_open);
+        let wide = ui.available_width() > 1600.0;
         ui.horizontal_wrapped(|ui| {
             let paired = self.side_by_side();
             if paired {
@@ -1877,9 +1909,7 @@ impl SegmentationWorkspace {
                 ui.weak("No volume");
                 return;
             };
-            if !paired {
-                ui.label(egui::RichText::new(&src.label).strong());
-            }
+            let name = (!paired).then(|| toolbar_name(ui, &src.label));
             if src.missing && !paired {
                 ui.colored_label(WARN, "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid: they can be meshed, saved and registered. To bring the image back, add its folder in the Browser tab and select it (scan 2: Replace scan 2)");
             }
@@ -1889,11 +1919,12 @@ impl SegmentationWorkspace {
                 if src.volumes > 1 {
                     info += &format!(" · first of {} volumes", src.volumes);
                 }
-                // (With two scans the row is full: the rest is in the tip.)
-                if self.scans.other.is_some() {
+                if let Some(name) = name {
+                    name.on_hover_text(format!("{}\n{info}", src.label));
+                }
+                // (In the tip only where it would take the row's last buttons to a second row.)
+                if wide {
                     ui.weak(format!("{:.2} × {:.2} × {:.2} mm", g.spacing[0], g.spacing[1], g.spacing[2])).on_hover_text(info);
-                } else {
-                    ui.weak(info);
                 }
                 let oblique = g.obliquity_deg();
                 if oblique > 1.0 {
@@ -1920,9 +1951,10 @@ impl SegmentationWorkspace {
                 }
                 (0..3).for_each(|k| self.fit_pair(k));
                 self.view3d.reset_camera();
+                self.pane.fit();
             }
             if !paired {
-                egui::ComboBox::from_id_salt("segmentation.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("segmentation.layout").selected_text(self.layout.label()).width(96.0).show_ui(ui, |ui| {
                     for l in polymix_imaging::Layout::ALL {
                         if ui.selectable_value(&mut self.layout, l, l.label()).clicked() {
                             self.maximized = None;
@@ -1931,8 +1963,13 @@ impl SegmentationWorkspace {
                 });
             }
             self.pair_button(ui);
+            if !paired {
+                self.vessel_button(ui);
+            }
             polymix_imaging::layers::info_button(ui, &mut self.info);
-            self.picture_menu(ui);
+            if !paired {
+                self.picture_menu(ui);
+            }
             ui.toggle_value(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.separator();
             self.measure.tool_buttons(ui);
@@ -2103,6 +2140,8 @@ impl SegmentationWorkspace {
                     m
                 } else if tool {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
+                } else if self.pane.hovered {
+                    self.vessels.marks.hint().unwrap_or("Vessel — left drag: go along · Wheel or ↑ ↓: along · ⌥ + drag or ⇧ + wheel: turn · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Double-click: fill the view area")
                 } else if self.over_cross_section() {
                     "Across the vessel — wheel, left drag or ↑ ↓: along the vessel (up: towards its end) · dots: turn the other two planes · R: straighten · M: back to 2D"
                 } else if self.in_mpr() {
@@ -2119,6 +2158,16 @@ impl SegmentationWorkspace {
     }
 
     fn views_ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
+        let full = ui.available_rect_before_wrap();
+        // The vessel's pane has its part of the area first, the views the rest.
+        let (views, pane) = self.pane_split(full);
+        let Some(pane) = pane else { return self.views_in(ui, render_state) };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(views).id_salt("segmentation.views"), |ui| self.views_in(ui, render_state));
+        self.pane_ui(ui, pane, full);
+    }
+
+    /// The slice and 3D views in the space of `ui`.
+    fn views_in(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
         if self.side_by_side() {
             self.pair_ui(ui, render_state);
             return self.drive_pictures(ui.ctx());
@@ -2223,14 +2272,7 @@ impl SegmentationWorkspace {
         if live {
             self.update_preview(vol);
         }
-        let style = self.seg.as_ref().map_or(0, |s| s.style_version);
-        let region = self.part.as_ref().or(self.grow.as_ref().filter(|g| g.count() > 0)).filter(|_| live);
-        let shown: Option<(OverlayKey, &[u8])> = match (region, self.preview.as_ref().filter(|_| live), &self.seg) {
-            (Some(r), _, _) => Some((OverlayKey::Region(r.id, r.version, style), &r.overlay)),
-            (None, Some((_, id, labels)), _) => Some((OverlayKey::Preview(*id, style), labels)),
-            (None, None, Some(seg)) => Some((OverlayKey::Labels(seg.version, style), &seg.labels)),
-            _ => None,
-        };
+        let shown = shown_labels(self.part.as_ref().filter(|_| live), self.grow.as_ref().filter(|_| live), self.preview.as_ref().filter(|_| live), self.seg.as_ref());
         let previous = self.overlay;
         let overlay = shown.filter(|_| has_segments).map(|(key, labels)| {
             let version = if previous.0 == Some(key) { previous.1 } else { previous.1 + 1 };

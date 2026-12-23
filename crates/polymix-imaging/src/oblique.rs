@@ -304,7 +304,7 @@ pub(crate) fn combine(samples: impl Iterator<Item = f32>, mode: SlabMode) -> f32
 }
 
 /// The nearest voxel's value; NaN outside the volume.
-fn nearest(dims: [usize; 3], values: &[f32], v: DVec3) -> f32 {
+pub(crate) fn nearest(dims: [usize; 3], values: &[f32], v: DVec3) -> f32 {
     let i = [0, 1, 2].map(|a| v[a].round());
     if (0..3).any(|a| i[a] < 0.0 || i[a] >= dims[a] as f64) {
         return f32::NAN;

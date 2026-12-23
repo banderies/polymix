@@ -445,6 +445,7 @@ impl SegmentationWorkspace {
         (s.measure.key(), s.image_params.search, s.image_params.max_turn_deg.to_bits()).hash(&mut h);
         s.points.iter().for_each(|p| hash_points(p, &mut h));
         s.pair.hash(&mut h);
+        self.pane.hash(&mut h);
         Some(h.finish() | LIVE)
     }
 
@@ -504,6 +505,7 @@ impl SegmentationWorkspace {
                 "fade": s.look.fade,
                 "side_by_side": s.pair.json(),
             })),
+            "vessel_view": self.pane.json(),
         });
         Some(SavedWork { about, labels: scans.iter().map(|s| s.seg.label_blocks()).collect(), version, content: self.content(), unsaved: self.has_unsaved_work() })
     }
@@ -624,6 +626,8 @@ impl SegmentationWorkspace {
         let Some(mut first) = scans.next() else { return };
         self.exchange(&mut first);
         self.scans.other = scans.next().map(Box::new);
+        self.show_vessel(false);
+        self.pane = crate::vessel_pane::Pane::of(&work.about["vessel_view"]);
         let t = &work.about["two_scans"];
         if self.scans.other.is_some() {
             let s = &mut self.scans;
@@ -905,6 +909,13 @@ mod tests {
         (i.rule, i.of, i.average_mm, i.note) = (mm_segment::ReferenceRule::InLine, mm_segment::DiameterOf::Smallest, 0.75, "at the bend".into());
         ws.vessels.align = false;
         assert_ne!(ws.work_version(), version, "the path shown is saved");
+        // The vessel view, turned along the path of the scan in the views.
+        let version = ws.work_version();
+        ws.show_vessel(true);
+        ws.pane.set_across(31.0);
+        (ws.pane.both, ws.pane.curved, ws.pane.share) = (true, false, 0.5);
+        ws.turn_vessel(77.0);
+        assert_ne!(ws.work_version(), version, "the vessel view");
         let work = ws.work().unwrap();
         assert_eq!(Some(work.version), ws.work_version());
 
@@ -935,11 +946,14 @@ mod tests {
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
         assert_eq!((back.vessels.branch, back.vessels.start, back.vessels.align), (last, mm_segment::PathStart::Root, false));
         assert_eq!(back.vessels.marks.items, ws.vessels.marks.items);
+        back.sync_path();
+        assert_eq!((back.pane.json(), back.pane.turn_deg), (ws.pane.json(), 77.0));
+        assert!(back.vessel_shown());
         assert_eq!(work.about["scans"][0]["centerline"]["follow"], false, "one setting for both scans");
         assert!(ws.vessels.marks.items.len() == 2 && !back.has_unsaved_work());
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
         let again = back.work().unwrap();
-        for (a, b) in [(&again.about["scans"], &work.about["scans"]), (&again.about["two_scans"], &work.about["two_scans"])] {
+        for (a, b) in [(&again.about["scans"], &work.about["scans"]), (&again.about["two_scans"], &work.about["two_scans"]), (&again.about["vessel_view"], &work.about["vessel_view"])] {
             assert_eq!(a, b);
         }
         assert!(!back.seg.as_ref().unwrap().modified, "in a project already");
