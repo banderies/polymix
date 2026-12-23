@@ -23,8 +23,11 @@ pub struct Pictures {
     pub home: Option<PathBuf>,
     /// Waits for the name chosen in Save as….
     asking: Option<Request>,
-    pub last: Option<Taken>,
+    /// What became of the last one.
+    pub last: Option<Result<Taken, String>>,
     said: Option<(Instant, String, bool)>,
+    /// *Hide identifiers* is on: agents may have pictures.
+    pub hiding: bool,
 }
 
 impl Pictures {
@@ -39,8 +42,9 @@ impl Pictures {
     }
 
     /// Say over the views (`area`) what became of the last picture: a line of its own would move
-    /// them. (Not into the next picture.)
-    pub fn say(&mut self, ui: &egui::Ui, area: Rect) {
+    /// them. (Not into the next picture.) `mask`: it may name a file saved before identifiers were
+    /// hidden.
+    pub fn say(&mut self, ui: &egui::Ui, area: Rect, mask: &dyn Fn(&str) -> String) {
         let Some((since, text, error)) = self.said.as_ref().filter(|_| !self.snaps.capturing()) else { return };
         let Some(left) = SAID.checked_sub(since.elapsed()) else {
             self.said = None;
@@ -49,39 +53,42 @@ impl Pictures {
         ui.ctx().request_repaint_after(left);
         let painter = ui.painter_at(area);
         let colour = if *error { egui::Color32::from_rgb(255, 180, 80) } else { egui::Color32::from_gray(225) };
-        let text = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), colour);
+        let text = painter.layout_no_wrap(mask(text), egui::FontId::proportional(13.0), colour);
         let at = Rect::from_center_size(area.center_bottom() - egui::vec2(0.0, 46.0), text.size());
         painter.rect_filled(at.expand2(egui::vec2(9.0, 5.0)), 4.0, egui::Color32::from_black_alpha(215));
         painter.galley(at.min, text, colour);
     }
 
-    /// After the views were drawn. `image` stands for the image in them.
-    pub fn drive(&mut self, ctx: &Context, image: usize) {
+    /// After the views were drawn. `image` stands for the image in them ([`Viewer::subject`]).
+    pub fn drive(&mut self, ctx: &Context, image: u64) {
         if self.snaps.busy() {
             let shown: Vec<Shown> = self.views().map(|(view, rect)| Shown { view, rect, still: true }).collect();
-            self.snaps.drive(ctx, image as u64, &shown);
+            self.snaps.drive(ctx, image, &shown, pictures::agent_allowed(self.hiding));
+        }
+    }
+
+    /// Save as… said where the picture is to go.
+    fn answered(&mut self, path: PathBuf) {
+        if let Some(r) = self.asking.take() {
+            let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { path } else { PathBuf::from(format!("{}.png", path.display())) };
+            self.snaps.ask(Request { target: Target::File { path, overwrite: true }, ..r });
         }
     }
 
     /// Every frame, with the viewer shown or not.
     pub fn tick(&mut self, ctx: &Context) {
         if let Some(path) = file_dialog::take(ctx, DIALOG) {
-            if let Some(r) = self.asking.take() {
-                let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { path } else { PathBuf::from(format!("{}.png", path.display())) };
-                self.snaps.ask(Request { target: Target::File { path, overwrite: true }, ..r });
-            }
+            self.answered(path);
         }
-        match self.snaps.tick(ctx) {
-            Some(Ok(t)) => {
-                self.said = Some((Instant::now(), t.said.clone(), false));
-                self.last = Some(t);
-            }
-            Some(Err(e)) => {
+        let Some((_, r)) = self.snaps.tick(ctx) else { return };
+        self.last = Some(r.clone());
+        self.said = Some(match r {
+            Ok(t) => (Instant::now(), t.said, false),
+            Err(e) => {
                 log::warn!("picture: {e}");
-                self.said = Some((Instant::now(), e, true));
+                (Instant::now(), e, true)
             }
-            None => {}
-        }
+        });
     }
 }
 
@@ -106,13 +113,22 @@ impl Viewer {
         }
     }
 
+    /// Stands for the image shown: another may be read to where one was that is closed.
+    pub(crate) fn subject(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (self.volume.as_ref().map(|(_, v)| std::sync::Arc::as_ptr(v) as usize), self.name()).hash(&mut h);
+        h.finish()
+    }
+
     pub(crate) fn take_picture(&mut self, ctx: &Context, label: &str, view: Option<usize>, how: How) {
+        let subject = self.subject();
         let p = &mut self.pictures;
         if p.views().next().is_none() {
             return;
         }
         let what = view.map_or_else(|| "the views".into(), |k| format!("the {} view", plane(k)));
-        let request = |target, place: &str| Request { views: view.into_iter().collect(), overlays: p.snaps.choice.alone.then_some(false), target, what: what.clone(), place: place.into() };
+        let request = |target, place: &str| Request { views: view.into_iter().collect(), overlays: p.snaps.choice.alone.then_some(false), target, what: what.clone(), place: place.into(), subject, agent: false };
         match (how, &p.home) {
             (How::Copy, _) => p.snaps.ask(request(Target::Clipboard, "")),
             (How::Save, Some(dir)) => p.snaps.ask(request(Target::File { path: pictures::path(dir, label, &suffix(view)), overwrite: false }, " in the image's folder")),
@@ -151,7 +167,8 @@ impl Viewer {
             _ if to.starts_with('/') => Target::File { path: to.into(), overwrite: true },
             _ => return Err(format!("Where to put the picture? ({to})")),
         };
-        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: words.contains(&"alone").then_some(false), target, what: "the picture".into(), place: String::new() });
+        let subject = self.subject();
+        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: words.contains(&"alone").then_some(false), target, what: "the picture".into(), place: String::new(), subject, agent: false });
         Ok(())
     }
 
@@ -162,7 +179,8 @@ impl Viewer {
         let target = pictures::agent_target(a, own)?.map_or(Target::Clipboard, |(path, overwrite)| Target::File { path, overwrite });
         let what = view.map_or_else(|| "the views".into(), |k| format!("the {} view", plane(k)));
         self.pictures.last = None;
-        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: a.opt_bool("overlays"), target, what: what.clone(), place: String::new() });
+        let subject = self.subject();
+        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: a.opt_bool("overlays"), target, what: what.clone(), place: String::new(), subject, agent: true });
         Ok(format!("Taking a picture of {what}: app_wait, then volume_catalog (viewer.last_picture)"))
     }
 }
@@ -185,15 +203,17 @@ mod tests {
         asked: Vec<egui::ScreenshotCallback>,
         copied: Vec<egui::ColorImage>,
         texts: Vec<(String, Rect)>,
+        /// Identifiers are hidden.
+        mask: bool,
     }
 
     impl Rig {
         fn frame(&mut self, events: Vec<Event>) {
             let time = self.ctx.input(|i| i.time) + 0.12;
-            let (ctx, v) = (self.ctx.clone(), &mut self.v);
+            let (ctx, v, mask) = (self.ctx.clone(), &mut self.v, self.mask);
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect: Some(SCREEN), events, ..Default::default() }, |ui| {
                 v.pictures.tick(ui.ctx());
-                v.ui_with(ui, "Selected", &[], &|s| s.replace("Smith", "•••"));
+                v.ui_with(ui, "Selected", &[], &|s| if mask { s.replace("Smith", "•••") } else { s.into() });
             });
             let (w, h) = (SCREEN.width() as usize, SCREEN.height() as usize);
             self.asked.drain(..).for_each(|a| a.complete(Arc::new(egui::ColorImage::new([w, h], vec![Color32::GRAY; w * h]))));
@@ -237,10 +257,71 @@ mod tests {
         }
     }
 
+    fn ramp() -> Arc<LoadedVolume> {
+        let g = Geometry::from_axes([20, 20, 20, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        Arc::new(LoadedVolume::from_values("ramp", [20; 3], (0..8000).map(|k| (k % 20) as f32).collect(), g))
+    }
+
+    fn rig(v: Viewer) -> Rig {
+        let mut r = Rig { ctx: Context::default(), v, asked: Vec::new(), copied: Vec::new(), texts: Vec::new(), mask: true };
+        (0..3).for_each(|_| r.frame(vec![]));
+        r
+    }
+
+    #[test]
+    fn a_picture_is_never_another_images_nor_an_agents_with_names() {
+        let root = std::env::temp_dir().join(format!("polymix-viewer-pictures-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut r = rig(Viewer::showing(3, ramp(), "Smith T1.nii.gz"));
+        r.v.pictures.home = Some(root.clone());
+        // Save as…: another image is there when the panel is answered.
+        let ctx = r.ctx.clone();
+        r.v.take_picture(&ctx, "••• T1.nii.gz", None, How::SaveAs);
+        let pictures = std::mem::take(&mut r.v.pictures);
+        r.v = Viewer::showing(4, ramp(), "Other.nii.gz");
+        r.v.pictures = pictures;
+        r.frame(vec![]);
+        r.v.pictures.answered(root.join("T1 views.png"));
+        r.take();
+        assert!(matches!(&r.v.pictures.last, Some(Err(e)) if e.contains("image changed")) && !root.exists(), "{:?}", r.v.pictures.last);
+        // An agent's, with identifiers shown before it is taken: told where the agent reads.
+        r.v.pictures.hiding = true;
+        r.v.picture_act(&Args(&serde_json::json!({})), "Other").unwrap();
+        assert!(r.v.pictures.last.is_none());
+        r.frame(vec![]);
+        r.v.pictures.hiding = false;
+        r.take();
+        assert!(matches!(&r.v.pictures.last, Some(Err(e)) if e.contains("Hide identifiers")) && !root.exists());
+        // What was said while names showed is masked afterwards.
+        r.mask = false;
+        r.v.take_picture(&ctx, "Smith T1", None, How::Save);
+        r.take();
+        r.frame(vec![]);
+        assert!(r.texts.iter().any(|t| t.0.starts_with("Saved Smith T1 views.png")), "{:?}", r.texts);
+        r.mask = true;
+        r.frame(vec![]);
+        assert!(r.texts.iter().any(|t| t.0.starts_with("Saved ••• T1 views.png")) && r.texts.iter().all(|t| !t.0.contains("Smith")), "{:?}", r.texts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_marks_of_a_graph_are_in_the_viewers_picture() {
+        let vol = ramp();
+        let mut v = Viewer::showing(3, vol.clone(), "T1");
+        let mut m = polymix_imaging::measure::measure(&vol, polymix_imaging::MeasureTool::Ruler, mm_volume::slice::Plane::Axial, 10, vec![DVec3::new(3.0, 10.0, 10.0), DVec3::new(15.0, 10.0, 10.0)]);
+        m.everywhere = true;
+        v.measure.items.push(m);
+        v.measure.show_profile(0);
+        let mut r = rig(v);
+        assert!(r.texts.iter().any(|t| t.0 == "Copy values"));
+        r.v.picture_step("axial,clipboard", "T1").unwrap();
+        let over = r.take();
+        assert!(over.iter().filter(|t| *t == "B").count() == 2 && !over.iter().any(|t| t == "Copy values"), "{over:?}");
+    }
+
     #[test]
     fn the_viewer_is_pictured_under_the_name_of_the_image_shown() {
-        let g = Geometry::from_axes([20, 20, 20, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
-        let vol = Arc::new(LoadedVolume::from_values("ramp", [20; 3], (0..8000).map(|k| (k % 20) as f32).collect(), g));
+        let vol = ramp();
         let mut v = Viewer::showing(3, vol.clone(), "Smith T1.nii.gz");
         let mut m = polymix_imaging::measure::measure(&vol, polymix_imaging::MeasureTool::Ruler, mm_volume::slice::Plane::Axial, 10, vec![DVec3::new(3.0, 10.0, 10.0), DVec3::new(15.0, 10.0, 10.0)]);
         m.note = "Smith aneurysm".into();
@@ -249,8 +330,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("polymix-viewer-pictures-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         v.pictures.home = Some(root.clone());
-        let mut r = Rig { ctx: Context::default(), v, asked: Vec::new(), copied: Vec::new(), texts: Vec::new() };
-        (0..3).for_each(|_| r.frame(vec![]));
+        let mut r = rig(v);
         let rects = r.v.pictures.rects.clone();
         // All three: the pointer is over none.
         r.key(egui::Modifiers::NONE);
@@ -274,7 +354,7 @@ mod tests {
         assert!(args(serde_json::json!({}), &mut r.v).unwrap_err().contains("give a path"));
         r.v.picture_step(&format!("coronal,alone,{}", root.join("a.png").display()), "•••").unwrap();
         r.take();
-        assert_eq!(r.v.pictures.last.as_ref().and_then(|t| t.file.as_deref()), Some("a.png"));
+        assert_eq!(r.v.pictures.last.clone().and_then(|t| t.ok()?.file).as_deref(), Some("a.png"));
         // Without a folder P asks where.
         r.key(egui::Modifiers::NONE);
         assert!(r.v.pictures.asking.is_some() && !r.v.pictures.snaps.busy());

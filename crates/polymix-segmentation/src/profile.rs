@@ -33,12 +33,15 @@ impl SegmentationWorkspace {
     }
 
     /// The graphs' window, over the views once they are drawn; a click in a graph moves the
-    /// crosshair there.
+    /// crosshair there. (In a picture of the views, only what the graphs mark in them.)
     pub(crate) fn profile_window(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap]) {
-        if !self.info || !self.measure.profile.open {
+        if !self.info_shown() || !self.measure.profile.open {
             return;
         }
         let images = self.profile_images();
+        if self.pictured() {
+            return self.measure.profile_marks(ui, vol, maps, &images);
+        }
         if let (Some(at), Some(s)) = (self.measure.profile_ui(ui, vol, maps, &images), &mut self.state) {
             s.cursor = at;
         }

@@ -271,6 +271,8 @@ impl Measurements {
     /// The window with the `images`' values along the distance graphed (the first is the one in
     /// the views, `vol`), and its marks on the line in the slice views `maps`; over them, after
     /// they are drawn. Returns the place clicked in a graph, in the volume.
+    ///
+    /// (A picture of the views has the marks alone: [`Self::profile_marks`].)
     pub fn profile_ui(&mut self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], images: &[ProfileImage]) -> Option<DVec3> {
         if self.hidden || !self.profile.open {
             return None;
@@ -301,6 +303,16 @@ impl Measurements {
             (Some(f), Some(from)) => on_plane(vol, from, f[2], v),
             _ => within(vol, v),
         })
+    }
+
+    /// The marks alone that the graphs of the `images` leave on the line in the slice views: the
+    /// ends' letters and the edges found. For a picture of the views, without the window and what
+    /// is under the pointer in it.
+    pub fn profile_marks(&self, ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], images: &[ProfileImage]) {
+        let Some(m) = self.profiled().filter(|_| !self.hidden && self.profile.open).map(|k| &self.items[k]) else { return };
+        let lines = profiles(vol, images, m.points[0], m.points[1]);
+        let widths: Vec<_> = images.iter().zip(&lines).filter_map(|(i, line)| Some((i.colour, width(line, &m.edge(&i.key)?)))).collect();
+        paint_marks(ui, vol, maps, m, &Seen { edges: edges(&widths, &lines), ..Default::default() });
     }
 }
 
@@ -337,6 +349,17 @@ fn paint_marks(ui: &egui::Ui, vol: &LoadedVolume, maps: &[ViewMap], m: &Measurem
             painter.circle(a.lerp(b, t as f32), 4.0, fade(Color32::WHITE), Stroke::new(1.0, fade(Color32::BLACK)));
         }
     }
+}
+
+/// The edges of the `widths` found on the `lines`, each in its image's colour.
+fn edges(widths: &[(Color32, Width)], lines: &[Profile]) -> Vec<(f64, Color32)> {
+    let length = lines.first().map_or(0.0, |l| l.length_mm);
+    widths.iter().flat_map(|(c, w)| [w.from_mm, w.to_mm].into_iter().flatten().map(|mm| (share(mm, length), *c))).collect()
+}
+
+/// How far `mm` is along a line of `length`.
+fn share(mm: f64, length: f64) -> f64 {
+    if length > 0.0 { mm / length } else { 0.0 }
 }
 
 /// The window's inside for the distance `m`.
@@ -385,9 +408,8 @@ fn graphs(ui: &mut egui::Ui, vol: &LoadedVolume, m: &mut Measurement, images: &[
     for (p, line) in plots.iter().zip(&lines) {
         p.paint(ui, line, hover);
     }
-    let share = |mm: f64| if length > 0.0 { mm / length } else { 0.0 };
-    let edges = widths.iter().flat_map(|(c, w)| [w.from_mm, w.to_mm].into_iter().flatten().map(|mm| (share(mm), *c))).collect();
-    Seen { hover: hover.map(share), clicked: clicked.map(share), edges }
+    let share = |mm: f64| share(mm, length);
+    Seen { hover: hover.map(share), clicked: clicked.map(share), edges: edges(&widths, &lines) }
 }
 
 /// The switch for the widths, the line's length and *Copy values*.
@@ -887,6 +909,31 @@ mod tests {
         assert!(went.distance(half) < 0.2, "{went} and {half}");
         // And its value at the pointer.
         assert!(b.shows("mm: 900") || b.shows("mm: 100"), "{:?}", b.texts);
+    }
+
+    #[test]
+    fn a_picture_has_the_letters_and_the_edges_without_the_window() {
+        let mut b = Bench::new();
+        b.settle();
+        b.draw((8.0, 10.0), (32.0, 10.0));
+        b.m.show_profile(0);
+        b.settle();
+        b.click_on("Width at a level");
+        let maps = [b.map.unwrap()];
+        let marks = |b: &Bench| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))), ..Default::default() };
+            let out = egui::Context::default().run_ui(input, |ui| b.m.profile_marks(ui, &b.vol, &maps, &b.images));
+            let mut found = Vec::new();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            let ticks = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == b.images[0].colour)).count();
+            out.drop_without_applying_deltas();
+            (found.into_iter().map(|t| t.0).collect::<Vec<_>>(), ticks)
+        };
+        assert_eq!(marks(&b), (["A", "A", "B", "B"].map(String::from).to_vec(), 2), "each letter on its shadow");
+        b.m.hidden = true;
+        assert_eq!(marks(&b), (vec![], 0));
+        (b.m.hidden, b.m.profile.open) = (false, false);
+        assert_eq!(marks(&b), (vec![], 0));
     }
 
     #[test]

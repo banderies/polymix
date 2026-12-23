@@ -35,6 +35,16 @@ pub fn agent_allowed(hiding: bool) -> Result<(), String> {
     if hiding { Ok(()) } else { Err("The views can show patient identifiers: agents take pictures of them only with Hide identifiers on (Browser tab toolbar)".into()) }
 }
 
+/// What agents are told became of the last picture: its file's name (none: it was copied) and size
+/// in pixels, or why there is none.
+pub fn state(last: Option<Result<(Option<&str>, [usize; 2]), &str>>) -> Value {
+    match last {
+        None => Value::Null,
+        Some(Ok((file, [width, height]))) => json!({"file": file, "copied": file.is_none(), "width": width, "height": height}),
+        Some(Err(e)) => json!({"error": e}),
+    }
+}
+
 /// The file an agent wants its picture in, and whether it may replace one; `None`: the clipboard.
 /// `own`: where Save would put it.
 pub fn agent_target(a: &Args, own: Option<PathBuf>) -> Result<Option<(PathBuf, bool)>, String> {

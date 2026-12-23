@@ -118,6 +118,8 @@ impl SegmentationWorkspace {
     /// moves (but an error, which is written out in full, also while something runs).
     fn look_history(&mut self, ui: &mut Ui) {
         let mut cancel = false;
+        // (It may name a file saved before identifiers were hidden.)
+        let message = self.message.as_ref().map(|(m, error)| ((self.pictures.mask)(m), *error));
         ui.horizontal(|ui| {
             ui.set_min_height(26.0);
             let idle = self.running.is_none();
@@ -137,14 +139,14 @@ impl SegmentationWorkspace {
                         ui.add(egui::Label::new(format!("{}…", r.what)).truncate());
                     });
                 });
-            } else if let Some((m, false)) = &self.message {
+            } else if let Some((m, false)) = &message {
                 // Up to two small lines beside the buttons; the tooltip has all of it.
                 let mut job = egui::text::LayoutJob::simple(m.clone(), TextStyle::Small.resolve(ui.style()), colours(ui).hint, 0.0);
                 job.wrap.max_rows = 2;
                 ui.add(egui::Label::new(job).wrap()).on_hover_text(m);
             }
         });
-        if let Some((m, true)) = &self.message {
+        if let Some((m, true)) = &message {
             ui.colored_label(warn(ui), format!("⚠ {m}"));
         }
         if cancel {

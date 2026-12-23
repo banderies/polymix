@@ -2285,11 +2285,15 @@ impl SegmentationWorkspace {
         self.measure.paint(ui, vol, maps, pointer, &*mask);
         if self.info_shown() {
             self.paint_match_points(ui, maps);
+        }
+        if self.corners_shown() {
             if self.side_by_side() {
                 self.side_corners(ui, maps, live);
             } else {
                 self.view_corners(ui, maps);
             }
+        }
+        if self.info_shown() {
             // (The point selected is one of the scan in use.)
             let points = (!live).then(|| std::mem::take(&mut self.points));
             self.paint_vessels(ui, maps, None);
@@ -2297,7 +2301,7 @@ impl SegmentationWorkspace {
                 self.points = p;
             }
         }
-        if live && !self.pictured() {
+        if live {
             self.profile_window(ui, vol, maps);
         }
     }

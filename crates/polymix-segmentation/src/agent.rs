@@ -788,7 +788,7 @@ pub fn actions() -> Vec<Action> {
         .required(&["path"]),
         Action::new(
             "picture",
-            "Save or copy a picture of the views as they are on the screen, without the buttons over them. Only with Hide identifiers on. Taken in the next frames: app_wait, then segmentation_state last_picture gives the file's name and size",
+            "Save or copy a picture of the views as they are on the screen, without the buttons over them. Only with Hide identifiers on. Taken in the next frames: app_wait, then segmentation_state last_picture gives the file's name and size, or why there is none",
             {
                 let mut args = polymix_workspace::pictures::agent_args();
                 args["view"] = arg::choice(&["axial", "sagittal", "coronal", "3d", "all"], "Which view (default all, as they are laid out)");

@@ -21,9 +21,8 @@ pub(crate) struct Pictures {
     pub snaps: Snapshots,
     /// Waits for the name chosen in Save as….
     asking: Option<Request>,
-    pub last: Option<Taken>,
-    /// Asked for by an agent: its outcome says so.
-    by_agent: bool,
+    /// What became of the last one.
+    pub last: Option<Result<Taken, String>>,
     /// For the texts typed at measurements, and whether identifiers are hidden now.
     pub mask: Mask,
     pub hiding: bool,
@@ -31,7 +30,7 @@ pub(crate) struct Pictures {
 
 impl Default for Pictures {
     fn default() -> Self {
-        Self { snaps: Snapshots::default(), asking: None, last: None, by_agent: false, mask: std::sync::Arc::new(|s| s.to_string()), hiding: false }
+        Self { snaps: Snapshots::default(), asking: None, last: None, mask: std::sync::Arc::new(|s| s.to_string()), hiding: false }
     }
 }
 
@@ -51,6 +50,12 @@ impl SegmentationWorkspace {
     /// being taken is to have it.
     pub(crate) fn info_shown(&self) -> bool {
         self.pictures.snaps.info(self.info)
+    }
+
+    /// Whether the corners of the views are to be gone through: also for a picture of the images
+    /// alone, in which nothing is there but the slider's place still takes the mouse.
+    pub(crate) fn corners_shown(&self) -> bool {
+        self.info || self.info_shown()
     }
 
     /// A picture of the images alone is being taken: not even what is being drawn shows.
@@ -117,8 +122,8 @@ impl SegmentationWorkspace {
         }
         let what = view.map_or_else(|| "the views".into(), |v| format!("the {} view", self.picture_name(v)));
         let overlays = self.pictures.snaps.choice.alone.then_some(false);
-        let request = |target, place: &str| Request { views: view.into_iter().collect(), overlays, target, what: what.clone(), place: place.into() };
-        self.pictures.by_agent = false;
+        let subject = self.picture_subject();
+        let request = |target, place: &str| Request { views: view.into_iter().collect(), overlays, target, what: what.clone(), place: place.into(), subject, agent: false };
         let path = self.picture_path(view);
         match (how, path) {
             (How::Copy, _) => self.pictures.snaps.ask(request(Target::Clipboard, "")),
@@ -193,14 +198,17 @@ impl SegmentationWorkspace {
         let still = self.view3d.still();
         let shown: Vec<Shown> = self.picture_views().into_iter().map(|(view, rect)| Shown { view, rect, still: view != IN_3D || still }).collect();
         let subject = self.picture_subject();
-        self.pictures.snaps.drive(ctx, subject, &shown);
+        self.pictures.snaps.drive(ctx, subject, &shown, pictures::agent_allowed(self.pictures.hiding));
     }
 
     /// Stands for the images in the views, and how they share them.
     fn picture_subject(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        let [this, other] = [self.volume.as_ref(), self.scans.other.as_ref().and_then(|o| o.volume.as_ref())].map(|v| v.map(|v| std::sync::Arc::as_ptr(v) as usize));
+        let other = self.scans.other.as_deref();
+        let [this, other] = [(self.volume.as_ref(), self.source.as_ref()), (other.and_then(|o| o.volume.as_ref()), other.and_then(|o| o.source.as_ref()))]
+            // (Its name too: another image may be read to where one was that is closed.)
+            .map(|(v, s)| (v.map(|v| std::sync::Arc::as_ptr(v) as usize), s.map(|s| (&s.name, &s.first_file))));
         // (Side by side each stays where it is, whichever is worked on.)
         let pair = if self.side_by_side() && self.scans.editing_second { [other, this] } else { [this, other] };
         (pair, self.side_by_side()).hash(&mut h);
@@ -209,13 +217,11 @@ impl SegmentationWorkspace {
 
     /// Say what became of the picture asked for. (Every frame, with the tab shown or not.)
     pub(crate) fn tick_pictures(&mut self, ctx: &Context) {
-        let Some(r) = self.pictures.snaps.tick(ctx) else { return };
-        let who = if self.pictures.by_agent { "Agent: " } else { "" };
+        let Some((request, r)) = self.pictures.snaps.tick(ctx) else { return };
+        let who = if request.agent { "Agent: " } else { "" };
+        self.pictures.last = Some(r.clone());
         match r {
-            Ok(t) => {
-                self.say(format!("{who}{}", t.said), false);
-                self.pictures.last = Some(t);
-            }
+            Ok(t) => self.say(format!("{who}{}", t.said), false),
             Err(e) => {
                 log::warn!("picture: {e}");
                 self.say(format!("{who}{e}"), true);
@@ -272,7 +278,8 @@ impl SegmentationWorkspace {
                 _ if path.is_absolute() => Target::File { path, overwrite: true },
                 _ => return Err(format!("Where to put the picture? ({to})")),
             };
-            self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: words.contains(&"alone").then_some(false), target, what: "the picture".into(), place: String::new() });
+            let subject = self.picture_subject();
+            self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: words.contains(&"alone").then_some(false), target, what: "the picture".into(), place: String::new(), subject, agent: false });
             ctx.request_repaint();
             Ok(())
         });
@@ -288,15 +295,15 @@ impl SegmentationWorkspace {
         let view = self.picture_view(a.opt_str("view").unwrap_or("all"), a.opt_usize("scan"))?;
         let target = pictures::agent_target(a, self.picture_path(view))?.map_or(Target::Clipboard, |(path, overwrite)| Target::File { path, overwrite });
         let what = view.map_or_else(|| "the views".into(), |v| format!("the {} view", self.picture_name(v)));
-        self.pictures.by_agent = true;
         self.pictures.last = None;
-        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: a.opt_bool("overlays"), target, what: what.clone(), place: String::new() });
+        let subject = self.picture_subject();
+        self.pictures.snaps.ask(Request { views: view.into_iter().collect(), overlays: a.opt_bool("overlays"), target, what: what.clone(), place: String::new(), subject, agent: true });
         ctx.request_repaint();
         Ok(format!("Taking a picture of {what}: app_wait, then segmentation_state (last_picture)"))
     }
 
     pub(crate) fn picture_state(&self) -> serde_json::Value {
-        self.pictures.last.as_ref().map_or(serde_json::Value::Null, |t| serde_json::json!({"file": t.file, "copied": t.file.is_none(), "width": t.size[0], "height": t.size[1]}))
+        pictures::state(self.pictures.last.as_ref().map(|r| r.as_ref().map(|t| (t.file.as_deref(), t.size)).map_err(String::as_str)))
     }
 }
 
@@ -326,6 +333,8 @@ mod tests {
         /// Give each picture asked for in the next frame, as the window does.
         gives: bool,
         modifiers: Modifiers,
+        /// Seconds from one frame to the next.
+        step: f64,
     }
 
     impl Drop for Rig {
@@ -352,7 +361,7 @@ mod tests {
             // Something of everything that is drawn over the images.
             ws.on_side(0, note_at_the_crosshair);
             ws.on_side(1, note_at_the_crosshair);
-            let mut rig = Self { ws, ctx, time: 0.0, dirs, shapes: Vec::new(), asked: Vec::new(), copied: Vec::new(), gives: true, modifiers: Modifiers::NONE };
+            let mut rig = Self { ws, ctx, time: 0.0, dirs, shapes: Vec::new(), asked: Vec::new(), copied: Vec::new(), gives: true, modifiers: Modifiers::NONE, step: 0.1 };
             rig.idle(4);
             rig
         }
@@ -375,7 +384,7 @@ mod tests {
         }
 
         fn frame(&mut self, mut events: Vec<Event>) {
-            self.time += 0.1;
+            self.time += self.step;
             events.insert(0, Event::ModifiersChanged(self.modifiers));
             let input = egui::RawInput { time: Some(self.time), screen_rect: Some(SCREEN), events, ..Default::default() };
             let (ctx, ws) = (self.ctx.clone(), &mut self.ws);
@@ -677,6 +686,103 @@ mod tests {
     }
 
     #[test]
+    fn save_as_does_not_put_another_image_under_the_first_ones_name() {
+        let mut r = Rig::new(Look::Current);
+        let ctx = r.ctx.clone();
+        r.ws.take_picture(&ctx, Some(0), How::SaveAs);
+        r.idle(2);
+        assert!(!r.ws.pictures.snaps.busy());
+        // While the panel is open the other scan comes into the views.
+        r.ws.switch_scan().unwrap();
+        r.idle(2);
+        let to = r.dirs[0].parent().unwrap().join("chosen");
+        r.ws.picture_to(to.join("T1 axial.png"));
+        r.take();
+        assert!(r.said().contains("image changed") && !to.exists(), "{}", r.said());
+    }
+
+    #[test]
+    fn the_marks_of_a_graph_are_in_the_picture_but_not_its_window() {
+        for paired in [false, true] {
+            let mut r = if paired { Rig::paired(PairLayout::Columns) } else { Rig::new(Look::Current) };
+            r.ws.measure.show_profile(0);
+            // (Its lowest value and its highest: an edge on both sides or not, the letters show.)
+            r.ws.profile_step("seg.profile.edge", "50,bright");
+            r.idle(3);
+            let window = |r: &Rig| r.texts().iter().any(|t| t.0 == "Copy values");
+            assert!(window(&r));
+            r.ws.pictures.snaps.ask(Request { views: vec![0], overlays: None, target: Target::Clipboard, what: String::new(), place: String::new(), subject: r.ws.picture_subject(), agent: false });
+            r.gives = false;
+            r.idle(5);
+            assert!(r.ws.pictured() && !window(&r), "paired {paired}");
+            // (The letter at the line's end on its shadow. An A is also where the patient's front is.)
+            let over = r.over(r.rect(0));
+            assert_eq!(over.iter().filter(|t| *t == "B").count(), 2, "paired {paired}: {over:?}");
+            r.gives = true;
+            r.take();
+            assert_eq!(r.copied.len(), 1);
+            r.idle(3);
+            assert!(window(&r), "it is back");
+        }
+    }
+
+    #[test]
+    fn clicks_on_what_is_not_drawn_in_a_picture_do_not_reach_the_views() {
+        let mut r = Rig::new(Look::Current);
+        r.ws.scans.look.compare = polymix_imaging::Compare::Blend;
+        // (The image reaches under the slider.)
+        r.ws.views[0].nav.zoom = 3.0;
+        r.idle(3);
+        r.gives = false;
+        let camera = r.texts().into_iter().find(|t| t.0 == "Crop ▾").expect("the 3D view's controls").1.right_center() + vec2(22.0, 0.0);
+        let value = r.texts().into_iter().filter(|t| t.0.ends_with(" %") && r.rect(0).contains_rect(t.1)).map(|t| t.1).next().expect("the slider's value");
+        let slider = value.left_center() - vec2(40.0, 0.0);
+        let state = |r: &Rig| (r.ws.state.as_ref().unwrap().cursor, r.ws.scans.look.fade, r.ws.maximized, r.ws.view3d.mode);
+        let before = state(&r);
+        for alone in [false, true] {
+            r.ws.pictures.snaps.choice.alone = alone;
+            // A double click on the camera, the second while the controls are away.
+            r.step = 0.02;
+            r.click(camera);
+            assert!(r.ws.pictured());
+            r.idle(1);
+            r.click(camera);
+            assert!(r.ws.pictured() && state(&r) == before, "alone {alone}: {:?}, before {before:?}", state(&r));
+            r.step = 0.1;
+            r.idle(5);
+            r.click(slider);
+            r.idle(1);
+            assert!(r.ws.pictured() && state(&r) == before, "alone {alone}: {:?}, before {before:?}", state(&r));
+            r.gives = true;
+            r.take();
+            r.gives = false;
+            r.idle(6);
+        }
+        assert_eq!(r.files(0), ["___ T1 3D 2.png", "___ T1 3D.png"], "one for each double click");
+        // A click elsewhere in the 3D view does as ever once it is over.
+        r.click(slider);
+        assert_ne!(state(&r).1, before.1);
+    }
+
+    #[test]
+    fn what_was_said_is_masked_once_identifiers_are_hidden() {
+        for look in Look::ALL {
+            let mut r = Rig::new(look);
+            let hide = r.ws.pictures.mask.clone();
+            r.ws.set_name_mask(Arc::new(|s| s.to_string()), false);
+            r.ws.source.as_mut().unwrap().label = "Smith T1".into();
+            r.key(Key::P);
+            r.take();
+            r.idle(2);
+            assert!(r.texts().iter().any(|t| t.0.contains("Saved Smith T1")), "{look:?}: {}", r.said());
+            r.ws.set_name_mask(hide, true);
+            r.ws.source.as_mut().unwrap().label = "\u{2022}\u{2022}\u{2022} T1".into();
+            r.idle(2);
+            assert!(r.texts().iter().any(|t| t.0.contains("Saved \u{2022}\u{2022}\u{2022} T1")) && r.texts().iter().all(|t| !t.0.contains("Smith")), "{look:?}");
+        }
+    }
+
+    #[test]
     fn no_image_no_picture_and_another_tab_shown_is_told() {
         let ctx = Context::default();
         let mut ws = SegmentationWorkspace::new(&ctx, None);
@@ -712,6 +818,15 @@ mod tests {
         let [w, h] = size(r.rect(4));
         assert_eq!(r.ws.picture_state(), serde_json::json!({"file": "___ CBCT sagittal.png", "copied": false, "width": w, "height": h}));
         assert!(r.said().starts_with("Agent: Saved "), "{}", r.said());
+        // Identifiers shown again before it is taken: none.
+        act(&mut r, serde_json::json!({"view": "sagittal", "scan": 2})).unwrap();
+        r.idle(2);
+        let mask = r.ws.pictures.mask.clone();
+        r.ws.set_name_mask(mask.clone(), false);
+        r.take();
+        assert_eq!(r.files(1).len(), 1);
+        assert!(r.ws.picture_state()["error"].as_str().is_some_and(|e| e.contains("Hide identifiers")), "{}", r.ws.picture_state());
+        r.ws.set_name_mask(mask, true);
         r.ws.set_side_by_side(false).unwrap();
         r.ws.maximized = Some(0);
         r.idle(3);

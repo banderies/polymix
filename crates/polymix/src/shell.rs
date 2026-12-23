@@ -824,6 +824,7 @@ impl eframe::App for PolymixApp {
         self.ui_access.private(self.identifiers_hidden().err());
         self.agents.window(&ctx);
         self.ui_access.paint(&ctx);
+        polymix_imaging::snapshot::without_tooltips(&ctx);
         self.update_title(&ctx);
         self.run_script(&ctx);
     }

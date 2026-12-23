@@ -540,6 +540,9 @@ pub struct Corner<'a> {
     pub names: &'a [(String, f32)],
     /// How much of the second image shows, while one is blended over the first.
     pub fade: Option<&'a mut f32>,
+    /// The view is drawn for a picture: the slider is not drawn, but its place still takes the
+    /// mouse, so that a click meant for it does not go to the view.
+    pub pictured: bool,
 }
 
 /// Length of the opacity slider at most, and how far above the view's bottom it stands.
@@ -578,6 +581,9 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
     }
     let response = ui.interact(rect, ui.scope_id().with(("view_fade", id)), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(length - 14.0, 4.0));
+    if corner.pictured {
+        return false;
+    }
     let before = *value;
     let left = ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
     if let Some(p) = response.interact_pointer_pos().filter(|_| (left && response.is_pointer_button_down_on()) || response.clicked()) {
@@ -626,17 +632,17 @@ mod tests {
         state.mpr = true;
         state.cursor.y = 3.2;
         let (names, mut fade, mut map) = ([("a".to_string(), 0.5), ("b".to_string(), 0.5)], 0.5, None);
-        let mut frame = |state: &mut crate::ViewState, fade: &mut f32, events: Vec<egui::Event>| {
+        let mut frame = |state: &mut crate::ViewState, fade: &mut f32, pictured: bool, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0))), events, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
                 let r = view.ui(ui, &vol, state, None, &crate::SliceOptions::default());
-                view_corner(ui, "t", r.map.rect, Corner { names: &names, fade: Some(fade) });
+                view_corner(ui, "t", r.map.rect, Corner { names: &names, fade: Some(fade), pictured });
                 map = Some(r.map);
             });
             map.unwrap()
         };
-        frame(&mut state, &mut fade, vec![]);
-        let map = frame(&mut state, &mut fade, vec![]);
+        frame(&mut state, &mut fade, false, vec![]);
+        let map = frame(&mut state, &mut fade, false, vec![]);
         let line = map.project(state.cursor).0.y;
         let slider = map.rect.bottom() - FADE_ABOVE - 11.0;
         assert!((line - slider).abs() < 9.0, "the line crosses the slider: {line}, {slider}");
@@ -645,12 +651,20 @@ mod tests {
             let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
             let (cursor, before) = (state.cursor, fade);
             for events in [vec![egui::Event::PointerMoved(p)], vec![press(p, true)], vec![egui::Event::PointerMoved(q)], vec![press(q, false)], vec![]] {
-                frame(&mut state, &mut fade, events);
+                frame(&mut state, &mut fade, false, events);
             }
             assert_eq!((state.cursor, fade != before), (cursor, button == egui::PointerButton::Primary), "{button:?}");
             assert!(fade >= before, "right shows more");
             assert!(state.frames.is_none());
         }
+        // While a picture is taken it is not there, and a click on its place does nothing at all.
+        let (cursor, before) = (state.cursor, fade);
+        let press = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut state, &mut fade, true, vec![]);
+        for events in [vec![egui::Event::PointerMoved(p)], vec![press(true)], vec![press(false)], vec![]] {
+            frame(&mut state, &mut fade, true, events);
+        }
+        assert_eq!((state.cursor, fade), (cursor, before));
     }
 
     #[test]

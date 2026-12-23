@@ -149,7 +149,8 @@ Whatever an agent reads is sent to its provider, so agents get less than the win
   Browser or Volumes tab is shown, unless *Hide identifiers* is on. The Mesh tab is always
   allowed.
 - Pictures of the views (`picture`) are refused in the same way unless *Hide identifiers* is on,
-  since an agent could read the file it made. They go beside the image by default, and an
+  since an agent could read the file it made; one still waiting when it is switched off is not
+  taken. They go beside the image by default, and an
   existing file is kept unless `overwrite`. Letters burnt into an image's own pixels are not masked.
 - `app_highlight` works on every tab. Where panels may not be read, it finds only
   Polymix's own controls, by their whole label: a label counts only if the program's source has

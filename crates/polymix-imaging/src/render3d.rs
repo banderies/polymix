@@ -122,6 +122,8 @@ pub struct VolumeView3d {
     pub handles: bool,
     /// Show the controls (and the histogram). Off while a picture of the view is taken.
     pub chrome: bool,
+    /// Where the controls were drawn last.
+    controls_at: Rect,
     /// The camera button was clicked, and with Shift (to copy the picture): for the workspace to
     /// take.
     pub picture: Option<bool>,
@@ -467,7 +469,7 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, crop: Crop3d::default(), lines: true, handles: true, chrome: true, picture: None, coarse: false, crop_drag: None, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, crop: Crop3d::default(), lines: true, handles: true, chrome: true, controls_at: Rect::NOTHING, picture: None, coarse: false, crop_drag: None, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
     }
 
     pub(crate) fn crop_id(&self) -> u64 {
@@ -585,6 +587,11 @@ impl VolumeView3d {
             state.window = crate::nav::drag_window(state.window, d);
         }
         if !self.chrome {
+            // (Their place still takes the mouse: a second click on one of them is none on the
+            // view, and does not go there or fill the view area.)
+            if self.controls_at.is_positive() {
+                ui.interact(self.controls_at.intersect(rect), ui.scope_id().with(("volume3d.controls away", self.id)), Sense::click_and_drag());
+            }
             return r;
         }
         self.controls(ui, rect, vol, state, has_labels);
@@ -971,6 +978,7 @@ impl VolumeView3d {
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
+        self.controls_at = child.min_rect();
     }
 }
 

@@ -862,6 +862,7 @@ impl VolumeWorkspace {
             self.viewer_choices = (Some(key), self.overlay_choices(&c.volumes[k]));
         }
         self.viewer.pictures.home = self.viewer.shown_index().and_then(|k| self.derived_dir_for(c.volumes.get(k)?));
+        self.viewer.pictures.hiding = self.hide_ids;
         // Its errors name files, whose paths may hold patients' names.
         if let Some(pick) = self.viewer.ui_with(ui, &label, &self.viewer_choices.1, &|e| self.privacy.path(e)) {
             let (v, l) = self.viewer_choices.1[pick].clone();

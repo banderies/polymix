@@ -67,11 +67,12 @@ impl SegmentationWorkspace {
             self.running = None;
             self.agent_op = false;
         }
-        if let Some((m, error)) = &self.message {
+        // (It may name a file saved before identifiers were hidden.)
+        if let Some((m, error)) = self.message.as_ref().map(|(m, e)| ((self.pictures.mask)(m), e)) {
             if *error {
                 ui.colored_label(crate::WARN, m);
             } else {
-                hint(ui, m);
+                hint(ui, &m);
             }
         }
     }

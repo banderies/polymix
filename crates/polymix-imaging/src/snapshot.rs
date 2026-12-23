@@ -38,6 +38,11 @@ pub struct Request {
     /// the message.
     pub what: String,
     pub place: String,
+    /// Stands for the images in the views when it was asked for ([`Snapshots::drive`]): with others
+    /// in them it is not taken, since its file is named after these.
+    pub subject: u64,
+    /// Asked for by an agent.
+    pub agent: bool,
 }
 
 /// A view on the screen: its number, where it is, and whether it is at rest (the 3D view is drawn
@@ -133,7 +138,9 @@ pub fn button(ui: &mut egui::Ui) -> Option<bool> {
     let look = ui.style().interact(&r);
     ui.painter().rect_filled(rect, look.corner_radius, look.weak_bg_fill);
     camera(ui.painter(), rect.center() + egui::vec2(0.0, 0.5), look.text_color());
-    r.on_hover_text("Save a picture of this view (P) · ⇧ + click: copy it · The camera in the toolbar has more").clicked().then(|| ui.input(|i| i.modifiers.shift))
+    let r = r.on_hover_text("Save a picture of this view (P) · ⇧ + click: copy it · The camera in the toolbar has more");
+    // (A double click is one picture.)
+    (r.clicked() && !r.double_clicked() && !r.triple_clicked()).then(|| ui.input(|i| i.modifiers.shift))
 }
 
 /// A small camera about `at`.
@@ -145,11 +152,22 @@ fn camera(painter: &egui::Painter, at: Pos2, colour: Color32) {
 }
 
 /// Whether P was pressed, for a picture of the view under the pointer, and with Shift (to copy).
+/// Held down, it is one picture.
 pub fn key(ctx: &egui::Context) -> Option<bool> {
+    use egui::{Event, Key, Modifiers};
+    let mut asked = None;
     ctx.input_mut(|i| {
-        let copy = i.consume_key(egui::Modifiers::SHIFT, egui::Key::P);
-        (copy || i.consume_key(egui::Modifiers::NONE, egui::Key::P)).then_some(copy)
-    })
+        i.events.retain(|e| match e {
+            Event::Key { key: Key::P, pressed: true, repeat, modifiers, .. } if modifiers.matches_logically(Modifiers::NONE) || modifiers.matches_logically(Modifiers::SHIFT) => {
+                if !repeat {
+                    asked = Some(modifiers.shift);
+                }
+                false
+            }
+            _ => true,
+        })
+    });
+    asked
 }
 
 /// The view under the pointer, with nothing over it there.
@@ -170,6 +188,20 @@ pub fn taking(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(noted())) == Some(ctx.cumulative_frame_nr())
 }
 
+/// At the end of a frame of the window: no tooltip shows in a frame for a picture. (One stays open
+/// while the pointer rests on its button, and would lie over the views until it moved.)
+pub fn without_tooltips(ctx: &egui::Context) {
+    if !taking(ctx) {
+        return;
+    }
+    let shown = ctx.memory(|m| m.areas().visible_layer_ids());
+    ctx.graphics_mut(|g| {
+        for layer in shown.into_iter().filter(|l| l.order == Order::Tooltip) {
+            *g.entry(layer) = Default::default();
+        }
+    });
+}
+
 /// The window's picture, once it is there.
 type Got = Arc<Mutex<Option<Arc<ColorImage>>>>;
 
@@ -186,21 +218,20 @@ struct Capture {
     request: Request,
     stage: Stage,
     since: Instant,
-    /// The images in the views when it began ([`Snapshots::drive`]).
-    subject: Option<u64>,
     /// The last frame the views were drawn in.
     drawn: Option<u64>,
     /// What keeps it waiting.
     waits: &'static str,
     /// Asked for once more: the window changed while its picture was made.
     again: bool,
-    /// Other images are in the views now.
-    replaced: bool,
+    /// Why it is not to be taken any more. (Told at the next tick.)
+    ended: Option<String>,
 }
 
 const NOT_SHOWN: &str = "The window has to be visible, with the view in it, to take a picture";
 const COVERED: &str = "Something covers the views: close it to take a picture";
 const MOVING: &str = "The 3D view has to be at rest to take a picture";
+const REPLACED: &str = "The image changed before its picture was taken";
 const CHANGED: &str = "The window changed while the picture was taken: try again";
 
 /// The pictures being taken of one workspace's views: one after the other.
@@ -220,7 +251,8 @@ impl Default for Snapshots {
 impl Snapshots {
     /// Take a picture. (One already waiting for the same views is not taken twice.)
     pub fn ask(&mut self, request: Request) {
-        if !self.queue.contains(&request) {
+        let taken_now = self.capturing() && self.now.as_ref().is_some_and(|c| c.request == request);
+        if !taken_now && !self.queue.contains(&request) {
             self.queue.push_back(request);
         }
         self.begin();
@@ -228,7 +260,7 @@ impl Snapshots {
 
     fn begin(&mut self) {
         if self.now.is_none() {
-            self.now = self.queue.pop_front().map(|request| Capture { request, stage: Stage::Settling { frames: 0 }, since: Instant::now(), subject: None, drawn: None, waits: NOT_SHOWN, again: false, replaced: false });
+            self.now = self.queue.pop_front().map(|request| Capture { request, stage: Stage::Settling { frames: 0 }, since: Instant::now(), drawn: None, waits: NOT_SHOWN, again: false, ended: None });
         }
     }
 
@@ -250,8 +282,9 @@ impl Snapshots {
     }
 
     /// After the views were drawn in a frame: `shown` are those on the screen, and `subject` stands
-    /// for the images in them (a picture is of what was there when it was asked for).
-    pub fn drive(&mut self, ctx: &egui::Context, subject: u64, shown: &[Shown]) {
+    /// for the images in them (a picture is of what was there when it was asked for). `agents`:
+    /// whether agents may have pictures now, asked again in every frame up to the one taken.
+    pub fn drive(&mut self, ctx: &egui::Context, subject: u64, shown: &[Shown], agents: Result<(), String>) {
         let frame = ctx.cumulative_frame_nr();
         let Some(c) = self.now.as_mut() else { return };
         if matches!(c.stage, Stage::Writing { .. }) {
@@ -259,9 +292,12 @@ impl Snapshots {
         }
         ctx.request_repaint();
         ctx.data_mut(|d| d.insert_temp(noted(), frame));
-        if *c.subject.get_or_insert(subject) != subject {
-            // (Told at the next tick.)
-            c.replaced = true;
+        if c.request.subject != subject {
+            c.ended = Some(REPLACED.into());
+        } else if let (true, Err(why)) = (c.request.agent, agents) {
+            c.ended = Some(why);
+        }
+        if c.ended.is_some() {
             return;
         }
         let again = c.drawn == Some(frame);
@@ -292,12 +328,9 @@ impl Snapshots {
     }
 
     /// Once a frame, whether the views are shown or not: what became of a picture, if anything.
-    pub fn tick(&mut self, ctx: &egui::Context) -> Option<Result<Taken, String>> {
-        let out = self.step(ctx);
-        if out.is_some() {
-            self.now = None;
-            self.begin();
-        }
+    pub fn tick(&mut self, ctx: &egui::Context) -> Option<(Request, Result<Taken, String>)> {
+        let out = self.step(ctx).and_then(|r| Some((self.now.take()?.request, r)));
+        self.begin();
         if self.busy() {
             if self.capturing() {
                 // (A hidden window is not drawn otherwise.)
@@ -318,8 +351,8 @@ impl Snapshots {
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err("Could not save the picture".into())),
             };
         }
-        if c.replaced {
-            return Some(Err("The image changed before its picture was taken".into()));
+        if let Some(why) = c.ended.take() {
+            return Some(Err(why));
         }
         // A frame without the views: another tab was shown.
         if c.drawn.is_some_and(|d| ctx.cumulative_frame_nr() > d + 1) {
@@ -404,10 +437,11 @@ fn fault(ctx: &egui::Context, rects: &[Rect], shown: &[Shown], views: &[usize]) 
     }
 }
 
-/// Whether a menu, a window or a tooltip lies over any of `rects`.
+/// Whether a menu or a window lies over any of `rects`. (Tooltips are left out of the frame:
+/// [`without_tooltips`].)
 fn covered(ctx: &egui::Context, rects: &[Rect]) -> bool {
     ctx.memory(|m| {
-        let over = m.areas().visible_layer_ids().into_iter().filter(|l| l.order != Order::Background);
+        let over = m.areas().visible_layer_ids().into_iter().filter(|l| !matches!(l.order, Order::Background | Order::Tooltip));
         over.filter_map(|l| m.area_rect(l.id)).any(|a| rects.iter().any(|r| r.intersect(a).is_positive()))
     })
 }
@@ -526,11 +560,15 @@ mod tests {
         asked: Vec<egui::ScreenshotCallback>,
         copied: Vec<ColorImage>,
         said: Vec<Result<Taken, String>>,
+        /// Whether agents may have pictures.
+        agents: Result<(), String>,
+        events: Vec<egui::Event>,
+        texts: Vec<String>,
     }
 
     impl Window {
         fn new() -> Self {
-            Self { ctx: egui::Context::default(), s: Snapshots::default(), asked: Vec::new(), copied: Vec::new(), said: Vec::new() }
+            Self { ctx: egui::Context::default(), s: Snapshots::default(), asked: Vec::new(), copied: Vec::new(), said: Vec::new(), agents: Ok(()), events: Vec::new(), texts: Vec::new() }
         }
 
         fn frame(&mut self, shown: &[Shown]) {
@@ -538,19 +576,21 @@ mod tests {
         }
 
         fn frame_with(&mut self, shown: &[Shown], over: impl Fn(&egui::Context)) {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), events: std::mem::take(&mut self.events), ..Default::default() };
             let ctx = self.ctx.clone();
             let mut out = ctx.run_ui(input, |ui| {
-                self.said.extend(self.s.tick(ui.ctx()));
+                self.said.extend(self.s.tick(ui.ctx()).map(|t| t.1));
                 over(ui.ctx());
                 if !shown.is_empty() {
-                    self.s.drive(ui.ctx(), 7, shown);
+                    self.s.drive(ui.ctx(), 7, shown, self.agents.clone());
                 }
+                without_tooltips(ui.ctx());
             });
             for v in out.viewport_output.values_mut() {
                 self.asked.extend(v.commands.drain(..).filter_map(|c| if let egui::ViewportCommand::Screenshot(s) = c { Some(s) } else { None }));
             }
             self.copied.extend(std::mem::take(&mut out.platform_output.commands).into_iter().filter_map(|c| if let egui::OutputCommand::CopyImage(i) = c { Some(i) } else { None }));
+            self.texts = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
             out.drop_without_applying_deltas();
         }
 
@@ -572,7 +612,7 @@ mod tests {
     }
 
     fn copy(views: &[usize], overlays: Option<bool>) -> Request {
-        Request { views: views.to_vec(), overlays, target: Target::Clipboard, what: "the axial view".into(), place: String::new() }
+        Request { views: views.to_vec(), overlays, target: Target::Clipboard, what: "the axial view".into(), place: String::new(), subject: 7, agent: false }
     }
 
     #[test]
@@ -684,9 +724,94 @@ mod tests {
         w.s.ask(copy(&[], None));
         w.frame(&[VIEW]);
         let ctx = w.ctx.clone();
-        w.s.drive(&ctx, 8, &[VIEW]);
+        w.s.drive(&ctx, 8, &[VIEW], Ok(()));
         w.frame(&[]);
         assert!(w.said[0].as_ref().is_err_and(|e| e.contains("image changed")), "{:?}", w.said);
+    }
+
+    #[test]
+    fn a_picture_is_of_the_image_it_was_asked_for() {
+        // (Another came while its file's name was chosen, or while it waited for its turn.)
+        let mut w = Window::new();
+        w.s.ask(Request { subject: 6, ..copy(&[2], None) });
+        w.s.ask(copy(&[2], None));
+        w.frame(&[VIEW]);
+        w.frame(&[VIEW]);
+        assert_eq!(w.said, [Err(REPLACED.into())]);
+        assert!(w.asked.is_empty() && w.s.capturing(), "the next one is of the image there");
+    }
+
+    #[test]
+    fn an_agents_picture_is_given_up_when_names_show_before_it_is_taken() {
+        let mut w = Window::new();
+        let agents = Request { agent: true, ..copy(&[2], None) };
+        w.s.ask(agents.clone());
+        (0..3).for_each(|_| w.frame(&[VIEW]));
+        assert_eq!(w.asked.len(), 1);
+        w.agents = Err("names show".into());
+        w.frame(&[VIEW]);
+        w.give();
+        w.frame(&[VIEW]);
+        assert_eq!((w.said.pop(), w.copied.len()), (Some(Err("names show".into())), 0));
+        // The user's are not held back.
+        w.s.ask(copy(&[2], None));
+        (0..3).for_each(|_| w.frame(&[VIEW]));
+        w.give();
+        w.frame(&[VIEW]);
+        assert_eq!(w.copied.len(), 1);
+    }
+
+    #[test]
+    fn p_held_down_is_one_picture_and_other_keys_with_it_are_left() {
+        let ctx = egui::Context::default();
+        use egui::Modifiers as M;
+        let ev = |pressed, repeat, modifiers| egui::Event::Key { key: egui::Key::P, physical_key: None, pressed, repeat, modifiers };
+        let press = |repeat, modifiers| {
+            let mut got = (None, false);
+            let out = ctx.run_ui(egui::RawInput { events: vec![ev(true, repeat, modifiers)], ..Default::default() }, |ui| got = (key(ui.ctx()), ui.input(|i| i.key_pressed(egui::Key::P))));
+            out.drop_without_applying_deltas();
+            got
+        };
+        let let_go = || ctx.run_ui(egui::RawInput { events: vec![ev(false, false, M::NONE)], ..Default::default() }, |_| {}).drop_without_applying_deltas();
+        assert_eq!(press(false, M::COMMAND), (None, true), "⌘P is another key");
+        let_go();
+        assert_eq!(press(false, M::NONE), (Some(false), false));
+        assert_eq!(press(true, M::NONE), (None, false), "held");
+        let_go();
+        assert_eq!(press(false, M::SHIFT), (Some(true), false));
+        // Pressed again before the first is taken: the same picture.
+        let mut w = Window::new();
+        w.s.ask(copy(&[2], None));
+        w.frame(&[VIEW]);
+        w.s.ask(copy(&[2], None));
+        assert!(w.s.queue.is_empty());
+    }
+
+    #[test]
+    fn a_tooltip_over_the_view_is_left_out_of_its_picture() {
+        let mut w = Window::new();
+        let button = |ctx: &egui::Context| {
+            egui::Area::new(egui::Id::unique("bar")).order(Order::Background).fixed_pos(pos2(20.0, 5.0)).show(ctx, |ui| {
+                ui.button("Crosshair").on_hover_text("What it does");
+            });
+        };
+        w.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let shows = |w: &Window| w.texts.iter().any(|t| t == "What it does");
+        w.events = vec![egui::Event::PointerMoved(pos2(40.0, 14.0))];
+        for _ in 0..20 {
+            w.frame_with(&[VIEW], button);
+        }
+        assert!(shows(&w), "{:?}", w.texts);
+        w.s.ask(copy(&[2], None));
+        for _ in 0..4 {
+            w.frame_with(&[VIEW], button);
+            assert!(!shows(&w));
+        }
+        w.give();
+        w.frame_with(&[VIEW], button);
+        assert_eq!(w.copied.len(), 1, "{:?}", w.said);
+        w.frame_with(&[VIEW], button);
+        assert!(shows(&w), "it comes back");
     }
 
     #[test]

@@ -326,14 +326,17 @@ impl Viewer {
         self.measure.input(&vol, &responses);
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos().filter(|_| !pictured), mask);
-        if self.measure.profile.open && !pictured {
+        if self.measure.profile.open {
             let mut images = vec![ProfileImage::own(mask(&self.name), self.unit, vol.clone())];
             images.extend(state.fusion.as_ref().map(|f| ProfileImage::over(f, choices)));
-            if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
+            if pictured {
+                self.measure.profile_marks(ui, &vol, &maps, &images);
+            } else if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
                 state.cursor = at;
             }
         }
-        if info {
+        // (Not in a picture of the images alone, but for the slider's place: see `Corner`.)
+        if info || self.info {
             let shows = state.fusion.as_ref().map_or(0.0, |f| match f.compare {
                 polymix_imaging::Compare::Blend => f.opacity,
                 polymix_imaging::Compare::Wipe => 0.5,
@@ -342,14 +345,18 @@ impl Viewer {
             // (The image shown, which is not the one selected while that one loads or cannot be read.)
             let mut names = vec![(mask(&self.name), 1.0 - shows)];
             names.extend(state.fusion.as_ref().map(|f| (format!("+ {}", f.name), shows)));
-            let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend && !pictured).map(|f| &mut f.opacity);
+            if !info {
+                names.clear();
+            }
+            let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend).map(|f| &mut f.opacity);
             for m in &maps {
-                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut() });
+                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut(), pictured });
             }
         }
         self.pictures.rects = vec![rects[0], rects[2], rects[3]];
-        self.pictures.drive(ui.ctx(), Arc::as_ptr(&vol) as usize);
-        self.pictures.say(ui, full);
+        let subject = self.subject();
+        self.pictures.drive(ui.ctx(), subject);
+        self.pictures.say(ui, full, mask);
         pick
     }
 }
