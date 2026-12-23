@@ -1377,7 +1377,9 @@ impl SegmentationWorkspace {
             }
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
-        if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
+        if self.side_by_side() && k.slices != 0 {
+            self.pair_slices(k.slices);
+        } else if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
             polymix_imaging::step_slices(vol, state, plane, k.slices);
         }
         if k.mpr {
@@ -1845,6 +1847,7 @@ impl SegmentationWorkspace {
                 for view in &mut self.views {
                     view.fit();
                 }
+                (0..3).for_each(|k| self.fit_pair(k));
                 self.view3d.reset_camera();
             }
             if !paired {
@@ -1936,7 +1939,9 @@ impl SegmentationWorkspace {
     /// The image shown, with the crosshair and window: for the image slices in the Mesh tab.
     pub fn view_for_mesh(&self) -> Option<ShownImage> {
         let (v, st, src) = (self.volume.as_ref()?, self.state.as_ref()?, self.source.as_ref()?);
-        Some(ShownImage { volume: v.clone(), name: src.label.clone(), cursor: st.cursor.to_array(), window: st.window, placed: self.to_mesh_world() })
+        // (Side by side the crosshair may lie outside this scan.)
+        let cursor = st.cursor.clamp(DVec3::ZERO, DVec3::from_array(v.dims.map(|n| n as f64 - 1.0)));
+        Some(ShownImage { volume: v.clone(), name: src.label.clone(), cursor: cursor.to_array(), window: st.window, placed: self.to_mesh_world() })
     }
 
     /// Whether the Overlay menu asked for the images that can be shown over this one.
@@ -2104,7 +2109,7 @@ impl SegmentationWorkspace {
             info: self.info,
             held: on_point || self.measure.on_one(),
             beside: side.map(|n| pair::NAMES[n]),
-            ..Default::default()
+            slices_of: side.and_then(|n| self.other_slices(n)),
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         if live {

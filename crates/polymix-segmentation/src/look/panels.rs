@@ -549,6 +549,7 @@ impl SegmentationWorkspace {
                 for view in &mut self.views {
                     view.fit();
                 }
+                (0..3).for_each(|k| self.fit_pair(k));
                 self.view3d.reset_camera();
             }
             if !paired {

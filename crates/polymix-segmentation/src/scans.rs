@@ -362,7 +362,7 @@ pub(crate) fn pose_of_params(p: &[f64; 12], c: DVec3) -> DMat4 {
 
 /// A plane's frame as `m` places it: turned as `m` turns, without its scale or shear (an affine
 /// registration's), so that planes stay at right angles.
-fn carried(f: polymix_imaging::oblique::Frame, m: &DMat4) -> polymix_imaging::oblique::Frame {
+pub(crate) fn carried(f: polymix_imaging::oblique::Frame, m: &DMat4) -> polymix_imaging::oblique::Frame {
     let x = m.transform_vector3(DVec3::X).normalize_or(DVec3::X);
     let y = m.transform_vector3(DVec3::Y);
     let y = (y - x * y.dot(x)).normalize_or(x.any_orthonormal_vector());

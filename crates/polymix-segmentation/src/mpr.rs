@@ -92,10 +92,11 @@ impl SegmentationWorkspace {
     pub(crate) fn viewer_bar(&mut self, ui: &mut egui::Ui, k: usize, rect: Rect) {
         // (Side by side there is one under each scan's: their menus stay their own.)
         let side = self.side_by_side().then_some(self.scans.editing_second);
+        let of_both = side.map(|_| self.pair_zoom(k));
         let (Some(vol), Some(state)) = (self.volume.clone(), &mut self.state) else { return };
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(52, 53, 57));
         let mut pick = None;
-        let zoom = self.views[k].nav.zoom;
+        let zoom = of_both.unwrap_or(self.views[k].nav.zoom);
         let slice_mm = vol.geometry.spacing[plane_axes(&vol.geometry, PLANES[k]).slice];
         let (mpr, turned, slab) = (state.mpr, state.frames.is_some(), state.slab);
         let text = |s: String| RichText::new(s).size(12.0).color(Color32::from_gray(225));
@@ -164,7 +165,7 @@ impl SegmentationWorkspace {
                 }
             })
             .response
-            .on_hover_text("Zoom of this view (100%: the whole slice fits)");
+            .on_hover_text(if of_both.is_some() { "Zoom of this view (100%: both scans fit)" } else { "Zoom of this view (100%: the whole slice fits)" });
         });
         match pick {
             Some(Pick::To2d) => self.set_mpr(false),
@@ -175,13 +176,14 @@ impl SegmentationWorkspace {
             }
             Some(Pick::Thickness(mm)) if mm > 0.0 => self.set_slab(Some(if slab.mode == SlabMode::Off { SlabMode::Max } else { slab.mode }), Some(mm)),
             Some(Pick::Thickness(_)) => self.set_slab(Some(SlabMode::Off), None),
+            Some(Pick::Zoom(z)) if of_both.is_some() => self.set_pair_zoom(k, z),
             Some(Pick::Zoom(z)) => {
                 // About the view's middle.
                 let nav = &mut self.views[k].nav;
                 nav.pan *= z / nav.zoom;
                 nav.zoom = z;
             }
-            Some(Pick::Fit) => self.views[k].fit(),
+            Some(Pick::Fit) => self.fit_pair(k),
             None => {}
         }
     }
