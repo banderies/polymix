@@ -912,6 +912,10 @@ impl VolumeView3d {
         if has_labels {
             child.checkbox(&mut self.show_labels, "Segments");
             if self.show_labels {
+                // (A slider does not wrap by itself.)
+                if child.available_size_before_wrap().x < 190.0 {
+                    child.end_row();
+                }
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
