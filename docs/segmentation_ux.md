@@ -39,7 +39,10 @@ is that segment.
   results on the right. Nothing hides anything else, but it takes the most width.
 
 MPR (**2D | MPR | ⟲** in the toolbar, the bar under each slice view, `M` and `R`) works the same in
-every layout.
+every layout. So does the vessel view (*Vessel* in the toolbar, `V`): a pane across the bottom of the
+view area, closed until it is opened. Its top edge is dragged to make it higher, a double-click
+fills the area with it and back, and its controls wrap where it is narrow. It is dark in both
+themes, as the images are.
 
 ## Known limits
 

@@ -8,10 +8,12 @@ aneurysm and stent work. Effort: S, M or L.
 | Feature | Today in Polymix | Effort |
 |---|---|---|
 | Two scans side by side, their scrolling, zoom and angle linked | One in the views at a time, the other blended over it | M–L |
-| A vessel straightened along its centerline (lumen view), and the curved view | Cross-sections only | M |
-| Scrolling along a vessel in cross-section | Partly: one section at a time | S |
-| Narrowing in % against a reference chosen by hand; length between two points of a centerline | Partly | S |
 | Pictures of a view, or of all of them, saved to a file | — | S |
+
+Done since: a vessel straightened along its centerline and its course stretched out flat, scrolling
+along it in cross-section, and narrowing and length measured between places chosen by hand
+(segmentation_tools.md §4). Not taken over from Visage: a ruler in the straightened view, as
+distances along it are true on the centerline only.
 
 ## Useful
 

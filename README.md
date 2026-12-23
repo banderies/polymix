@@ -89,7 +89,9 @@ vesselness overlay), *Guided vessel* segments a vessel through points clicked al
 *Centerline* gives the segment's centerline tree (with at most as many side branches as you
 allow, the longest) with the diameter along each branch, its
 narrowest section (a click there turns the planes across and along the vessel) and a CSV of
-the cross-sections. *Compare along the centerline* cuts another lumen with the same planes and
+the cross-sections. *Follow* takes the slices along the vessel, one of them always across it. *Vessel*
+(V) shows it straightened, with its diameters under it and its course stretched out flat beside it,
+for one scan or both; narrowing and length are measured between places you click. *Compare along the centerline* cuts another lumen with the same planes and
 gives the differences station by station: a repeat or second operator's saved segmentation,
 another scan's (say MRI against cone-beam CT) placed by its registration's `.tfm`, or a mesh
 (Make mesh's surface against its mask). It reports bias and limits of agreement for diameter,
