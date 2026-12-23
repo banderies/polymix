@@ -5,6 +5,8 @@ use super::carry;
 use crate::SegmentationWorkspace;
 use egui::{vec2, Color32, Stroke};
 use glam::DVec3;
+use mm_volume::slice::plane_axes;
+use polymix_imaging::SlabMode;
 
 impl SegmentationWorkspace {
     /// The other scan (0 or 1) than the one under the pointer, and the same anatomy in its
@@ -18,13 +20,18 @@ impl SegmentationWorkspace {
         Some((1 - n, k, carry(here, v, there, pair.to_other(n, self.scans.pose))))
     }
 
-    /// The cross in the other scan's view of the same plane (where that shows the point: with the
-    /// planes not linked it may lie off its slice).
+    /// The cross in the other scan's view of the same plane, where that shows the point: with the
+    /// planes not linked it may lie off its slice, and with a placement that shears them they part
+    /// away from the crosshair. In the slice, for this, is in either scan's, or in the slab.
     pub(super) fn paint_pointer(&self, ui: &egui::Ui) {
         let Some((o, k, v)) = self.pointer_beside().filter(|_| self.info) else { return };
         let Some((_, map)) = self.scans.pair.widgets[o][k].filter(|w| w.1.gap == 0.0) else { return };
         let (at, off) = map.project(v);
-        if off.abs() > 0.5 + 1e-6 {
+        let Some((a, b)) = self.scan_pair() else { return };
+        let mm = [a, b].map(|v| v.geometry.spacing[plane_axes(&v.geometry, crate::PLANES[k]).slice]);
+        let off = off.abs() * map.oblique.map_or(mm[o], |g| g.px);
+        let slab = self.state.as_ref().map(|s| s.slab).filter(|s| s.mode != SlabMode::Off).map_or(0.0, |s| s.mm);
+        if off > 0.5 * mm[0].max(mm[1]).max(slab) + 1e-6 {
             return;
         }
         let painter = ui.painter_at(map.rect);
@@ -50,7 +57,7 @@ impl SegmentationWorkspace {
 mod tests {
     use crate::pair::tests::{beside_middle, Rig};
     use crate::pair::PairLayout;
-    use egui::{Key, Pos2};
+    use egui::{vec2, Key, Pos2};
     use glam::DVec3;
 
     /// Where the cross is drawn: the middle of its arms.
@@ -101,6 +108,38 @@ mod tests {
             rig.idle(2);
             assert!(cross(&rig).is_empty());
         }
+    }
+
+    /// A placement that shears tilts the planes a little: the same anatomy is in the slice still.
+    #[test]
+    fn a_slight_shear_does_not_take_the_cross_away() {
+        for mpr in [false, true] {
+            let mut rig = Rig::paired(PairLayout::Plane);
+            rig.ws.scans.pair.show(PairLayout::Plane, 1);
+            rig.ws.set_mpr(mpr);
+            // (The planes keep their right angles: 13 mm up or down a sagittal plane they are then
+            // 0.33 mm apart, less than half of scan 1's 0.8 mm slices.)
+            let mut shear = glam::DMat4::IDENTITY;
+            shear.x_axis.z = 0.025;
+            rig.ws.scans.set_pose(shear * rig.ws.scans.pose);
+            rig.idle(2);
+            for (n, up) in [(0, 13.0), (0, -13.0), (1, 13.0), (1, -13.0)] {
+                let rect = rig.view(n, 1);
+                let s = rig.ws.sides().unwrap().into_iter().nth(n).unwrap();
+                let look = s.views[1].sight(s.vol, s.state, rect);
+                rig.point(rect.center() + look.cross + vec2(0.0, up * look.ppm));
+                rig.idle(2);
+                assert_eq!(cross(&rig).len(), 1, "scan {}, {up} mm, mpr {mpr}", n + 1);
+            }
+        }
+        // Planes not linked: on another slice it is not shown.
+        let mut rig = Rig::paired(PairLayout::Plane);
+        let turn = glam::DMat4::from_axis_angle(DVec3::X, 0.5);
+        rig.ws.scans.set_pose(turn * rig.ws.scans.pose);
+        rig.ws.scans.pair.set_link("angle", false);
+        rig.point(rig.view(0, 0).center() + vec2(5.0, 90.0));
+        rig.idle(2);
+        assert!(rig.ws.scans.pair.hover.is_some() && cross(&rig).is_empty());
     }
 
     #[test]
