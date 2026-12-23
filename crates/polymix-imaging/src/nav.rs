@@ -18,9 +18,9 @@
 use egui::{PointerButton, Pos2, Rect, Response, Vec2};
 
 /// Points of vertical drag per slice.
-const DRAG_PER_SLICE: f32 = 6.0;
+pub const DRAG_PER_SLICE: f32 = 6.0;
 /// Points of smooth (trackpad) scrolling per slice.
-const SCROLL_PER_SLICE: f32 = 24.0;
+pub const SCROLL_PER_SLICE: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gesture {

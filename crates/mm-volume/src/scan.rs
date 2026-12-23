@@ -154,6 +154,12 @@ fn not_downloaded(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Whether `path` is a cloud file whose contents are not on this computer (now): reading it
+/// would start a download.
+pub fn in_the_cloud(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| not_downloaded(&m))
+}
+
 fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }

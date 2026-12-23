@@ -58,6 +58,11 @@ skips tool folders (virtual environments, version control). It lists:
 - What it recognised but cannot read yet (MINC, Imaris, MRC, …), what failed, and what it
   skipped.
 
+**List** / **Thumbnails** in the toolbar chooses how the images under each study and folder are
+shown: as rows, or as cards with a slice each. On a card, **left drag** up and down scrolls
+through its slices (a clip's frames); the **wheel** does too on the selected card, and scrolls
+the page over the others. The choice is remembered.
+
 Select a series or file for its header (grouped: patient, study, series, equipment,
 acquisition, geometry, pixel) and a slice in the radiological convention. Warnings flag
 missing or uneven slices, gantry tilt, missing orientation and pixel formats not viewable yet.

@@ -2,8 +2,8 @@
 //!
 //! Add a folder and Polymix finds the imaging data in it (DICOM, NIfTI, Analyze, NRRD),
 //! however messy the folder: DICOM is organised Patient → Study → Series like 3D Slicer's
-//! DICOM browser, other files are listed by folder, and the selected volume shows its header
-//! and a thumbnail. It depends only on `polymix-workspace` and `mm-volume`, never on the Mesh
+//! DICOM browser, other files are listed by folder (as rows, or as thumbnails to scroll
+//! through), and the selected volume shows its header and a slice. It depends only on `polymix-workspace` and `mm-volume`, never on the Mesh
 //! workspace, so the two cannot break each other.
 
 mod agent;
@@ -13,6 +13,7 @@ mod preview;
 mod viewer;
 mod privacy;
 mod scan_task;
+mod thumbs;
 
 use mm_volume::model::{Catalog, Kind, Volume};
 use mm_volume::scan::Progress;
@@ -22,6 +23,7 @@ use polymix_workspace::Workspace;
 use preview::Preview;
 use privacy::Privacy;
 use scan_task::ScanTask;
+use thumbs::{Card, Thumbs};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,6 +93,16 @@ impl Show {
     }
 }
 
+/// How the images under a study or folder are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Listing {
+    /// A row of text each.
+    #[default]
+    List,
+    /// A card each, with a slice ([`thumbs`]).
+    Thumbnails,
+}
+
 /// An image of the catalog and its label (names masked as the browser shows them).
 pub type Choice = (Volume, String);
 
@@ -120,6 +132,8 @@ pub struct VolumeWorkspace {
     cache_path: Option<PathBuf>,
     selection: Selection,
     show: Show,
+    listing: Listing,
+    thumbs: Thumbs,
     search: String,
     hide_ids: bool,
     privacy: Arc<Privacy>,
@@ -145,6 +159,7 @@ impl VolumeWorkspace {
         let st = storage.filter(|_| !scripted);
         let roots: Vec<PathBuf> = st.and_then(|s| s.get_string("volume.roots")).map(|r| r.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
         let hide_ids = st.and_then(|s| s.get_string("volume.hide_ids")).is_some_and(|v| v == "1");
+        let listing = if st.and_then(|s| s.get_string("volume.listing")).is_some_and(|v| v == "thumbnails") { Listing::Thumbnails } else { Listing::List };
         let made = st.and_then(|s| s.get_string("volume.made")).map(|r| r.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
         Self {
             scan_soon: !roots.is_empty(),
@@ -155,6 +170,8 @@ impl VolumeWorkspace {
             cache_path: polymix_workspace::data_dir().map(|d| d.join("volume").join("scan-cache.json")),
             selection: Selection::None,
             show: Show { images: true, labels: true, other: false },
+            listing,
+            thumbs: Thumbs::default(),
             search: String::new(),
             hide_ids,
             privacy: Arc::new(Privacy::new(hide_ids, None)),
@@ -175,6 +192,7 @@ impl VolumeWorkspace {
         if self.roots.is_empty() {
             self.catalog = None;
             self.viewer.catalog_changed();
+            self.thumbs.clear();
             self.selection = Selection::None;
             self.preview = None;
             return;
@@ -222,6 +240,7 @@ impl VolumeWorkspace {
                     })
                 });
                 self.viewer.catalog_changed_with(&index);
+                self.thumbs.catalog_changed_with(&index);
                 self.selection = keep.map_or(Selection::None, Selection::Volume);
                 self.privacy = Arc::new(Privacy::new(self.hide_ids, Some(&c)).and(&self.privacy));
                 self.agent_privacy = Arc::new(Privacy::new(true, Some(&c)).and(&self.agent_privacy));
@@ -435,6 +454,7 @@ impl VolumeWorkspace {
                     }
                 }
             }
+            "vol.view" => self.listing = if arg == "thumbnails" { Listing::Thumbnails } else { Listing::List },
             "vol.viewer" => self.viewer.open = arg != "off",
             "vol.picture" => {
                 let label = self.privacy.path(self.viewer.name());
@@ -536,6 +556,9 @@ impl VolumeWorkspace {
                 }
             }
             ui.separator();
+            ui.selectable_value(&mut self.listing, Listing::List, "List").on_hover_text("The images under each study and folder as rows");
+            ui.selectable_value(&mut self.listing, Listing::Thumbnails, "Thumbnails").on_hover_text("The images under each study and folder as pictures, to scroll through");
+            ui.separator();
             ui.label("Show");
             ui.toggle_value(&mut self.show.images, "Images").on_hover_text("Intensity images and time series");
             ui.toggle_value(&mut self.show.labels, "Segmentations").on_hover_text("Segmentations, masks and label maps");
@@ -620,13 +643,7 @@ impl VolumeWorkspace {
     fn volume_row(&mut self, ui: &mut egui::Ui, c: &Catalog, k: usize, label: Option<String>) {
         let v = &c.volumes[k];
         let selected = self.selection == Selection::Volume(k);
-        let dims = v.geometry.as_ref().map(|g| match (g.dims[2], g.dims[3]) {
-            // 2D images, and 2D images over time (cine clips).
-            (1, 1) => format!("{}×{}", g.dims[0], g.dims[1]),
-            (1, t) if v.kind == Kind::Cine => format!("{}×{} · {t} frames", g.dims[0], g.dims[1]),
-            (_, 1) => format!("{}×{}×{}", g.dims[0], g.dims[1], g.dims[2]),
-            _ => format!("{}×{}×{}×{}", g.dims[0], g.dims[1], g.dims[2], g.dims[3]),
-        }).unwrap_or_default();
+        let dims = dims_text(v);
         let name = label.unwrap_or_else(|| self.privacy.path(&v.name));
         let mut text = egui::text::LayoutJob::default();
         let fmt = |color: egui::Color32| egui::TextFormat { color, ..Default::default() };
@@ -643,6 +660,68 @@ impl VolumeWorkspace {
         if r.clicked() {
             self.selection = Selection::Volume(k);
             self.select_volume(k, ui.ctx());
+        }
+    }
+
+    /// Volume `k` in the thumbnail view: what [`Self::volume_row`] says, with a slice.
+    fn volume_card(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, k: usize, label: Option<String>) {
+        let v = &c.volumes[k];
+        // A series selected in the list: the volume of it that is previewed.
+        let in_series = matches!(self.selection, Selection::Series(pi, si, sei) if c.patients[pi].studies[si].series[sei].volumes.contains(&k)) && self.preview.as_ref().is_some_and(|p| p.volume == k);
+        let selected = self.selection == Selection::Volume(k) || in_series;
+        let name = label.unwrap_or_else(|| self.privacy.path(&v.name));
+        let dims = dims_text(v);
+        let line = if v.kind == Kind::Image { dims.clone() } else { format!("{} · {dims}", kind_label(v.kind)) };
+        let r = self.thumbs.card(ui, c, k, &Card { title: name.clone(), line, selected, warn: !v.warnings.is_empty() });
+        file_menu(&r, v.files.first().map(PathBuf::as_path));
+        if r.clicked() {
+            self.selection = Selection::Volume(k);
+            self.select_volume(k, ui.ctx());
+        }
+        r.on_hover_ui(|ui| {
+            ui.label(egui::RichText::new(&name).strong());
+            ui.label(format!("{} · {} · {dims}", kind_label(v.kind), v.format.label()));
+            for w in &v.warnings {
+                ui.colored_label(WARN, w);
+            }
+            if let Some(e) = self.thumbs.error(k) {
+                ui.colored_label(WARN, self.privacy.path(e));
+            }
+            ui.weak(if selected { "Wheel, or left drag up and down: slices" } else { "Left drag up and down: slices · Click: select (the wheel then scrolls its slices)" });
+        });
+    }
+
+    /// Volumes `ks` as rows or as thumbnails, as chosen in the toolbar.
+    fn volumes(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, ks: &[usize]) {
+        match self.listing {
+            Listing::List => ks.iter().for_each(|&k| self.volume_row(ui, c, k, None)),
+            Listing::Thumbnails => {
+                ui.horizontal_wrapped(|ui| ks.iter().for_each(|&k| self.volume_card(ui, c, k, None)));
+            }
+        }
+    }
+
+    /// The series `shown` of a study as thumbnails, one for each volume; those without images
+    /// (reports, screenshots) as rows after them.
+    fn study_cards(&mut self, ui: &mut egui::Ui, c: &Arc<Catalog>, (pi, si): (usize, usize), shown: &[usize]) {
+        let series = &c.patients[pi].studies[si].series;
+        ui.horizontal_wrapped(|ui| {
+            for se in shown.iter().map(|&sei| &series[sei]) {
+                for &k in &se.volumes {
+                    if self.kind_shown(c.volumes[k].kind) {
+                        // The volumes a series was split into are told apart by their own names.
+                        self.volume_card(ui, c, k, (se.volumes.len() == 1).then(|| series_label(se).trim_start().to_string()));
+                    }
+                }
+            }
+        });
+        for &sei in shown {
+            let se = &series[sei];
+            if se.volumes.is_empty() {
+                self.series_rows(ui, c, (pi, si, sei));
+            } else if !se.objects.is_empty() {
+                ui.weak(format!("{}   · also {}", series_label(se).trim_start(), objects_text(se)));
+            }
         }
     }
 
@@ -664,6 +743,7 @@ impl VolumeWorkspace {
             });
             return;
         };
+        self.thumbs.begin();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // DICOM: patients → studies → series.
             let open_all = c.patients.len() <= 4;
@@ -701,11 +781,10 @@ impl VolumeWorkspace {
                                 if s.accession.is_empty() { String::new() } else { format!("  ·  Acc. {}", self.privacy.id(&s.accession)) }
                             );
                             let r = egui::CollapsingHeader::new(format!("{title}   ({} series)", s.series.len())).id_salt(("volume.study", pi, si)).default_open(true).show(ui, |ui| {
-                                for (sei, se) in s.series.iter().enumerate() {
-                                    if !self.series_shown(&c, &patient_text, se) {
-                                        continue;
-                                    }
-                                    self.series_rows(ui, &c, (pi, si, sei));
+                                let shown: Vec<usize> = (0..s.series.len()).filter(|&sei| self.series_shown(&c, &patient_text, &s.series[sei])).collect();
+                                match self.listing {
+                                    Listing::List => shown.iter().for_each(|&sei| self.series_rows(ui, &c, (pi, si, sei))),
+                                    Listing::Thumbnails => self.study_cards(ui, &c, (pi, si), &shown),
                                 }
                             });
                             file_menu(&r.header_response, s.series.iter().find_map(|se| series_file(&c, se)));
@@ -715,11 +794,8 @@ impl VolumeWorkspace {
                         }
                         if !p.other_volumes.is_empty() {
                             ui.weak("Other files with this patient's identifiers");
-                            for &k in &p.other_volumes {
-                                if self.kind_shown(c.volumes[k].kind) {
-                                    self.volume_row(ui, &c, k, None);
-                                }
-                            }
+                            let shown: Vec<usize> = p.other_volumes.iter().copied().filter(|&k| self.kind_shown(c.volumes[k].kind)).collect();
+                            self.volumes(ui, &c, &shown);
                         }
                     });
                     file_menu(&r.header_response, p.studies.iter().flat_map(|s| &s.series).find_map(|se| series_file(&c, se)));
@@ -756,9 +832,7 @@ impl VolumeWorkspace {
                 let open = folders.len() <= 12;
                 for (dir, ks) in &folders {
                     let r = egui::CollapsingHeader::new(format!("{}   ({})", self.privacy.path(dir), ks.len())).id_salt(("volume.folder", dir)).default_open(open).show(ui, |ui| {
-                        for &k in ks {
-                            self.volume_row(ui, &c, k, None);
-                        }
+                        self.volumes(ui, &c, ks);
                     });
                     file_menu(&r.header_response, c.volumes[ks[0]].files.first().and_then(|f| f.parent()));
                 }
@@ -782,6 +856,8 @@ impl VolumeWorkspace {
                 by.sort_by(|a, b| b.1.cmp(a.1));
                 ui.label(by.iter().map(|(e, n)| format!("{} ×{n}", if e.is_empty() { "(no extension)" } else { e.as_str() })).collect::<Vec<_>>().join(",  "));
             });
+            // Within the scroll area, which takes the wheel's movement when it ends.
+            self.thumbs.end(&ctx);
         });
     }
 
@@ -816,15 +892,14 @@ impl VolumeWorkspace {
 
     fn series_rows(&mut self, ui: &mut egui::Ui, c: &Catalog, (pi, si, sei): (usize, usize, usize)) {
         let se = &c.patients[pi].studies[si].series[sei];
-        let number = se.number.map(|n| n.to_string()).unwrap_or_default();
-        let desc = if se.description.is_empty() { "(no description)".to_string() } else { se.description.clone() };
+        let label = series_label(se);
         if se.volumes.len() == 1 && se.objects.is_empty() {
-            self.volume_row(ui, c, se.volumes[0], Some(format!("{number:>4}  {desc}")));
+            self.volume_row(ui, c, se.volumes[0], Some(label));
             return;
         }
         let selected = self.selection == Selection::Series(pi, si, sei);
         let extra = if se.volumes.is_empty() { format!("{} object(s)", se.objects.len()) } else { format!("{} volumes", se.volumes.len()) };
-        let r = ui.selectable_label(selected, format!("{number:>4}  {desc}   · {} · {} files · {extra}", se.modality, se.instances));
+        let r = ui.selectable_label(selected, format!("{label}   · {} · {} files · {extra}", se.modality, se.instances));
         file_menu(&r, series_file(c, se));
         if r.clicked() {
             self.selection = Selection::Series(pi, si, sei);
@@ -839,11 +914,7 @@ impl VolumeWorkspace {
                 }
             }
             if !se.objects.is_empty() {
-                let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-                for o in &se.objects {
-                    *kinds.entry(o.what.as_str()).or_default() += 1;
-                }
-                ui.weak(kinds.iter().map(|(w, n)| format!("{n} × {w}")).collect::<Vec<_>>().join(", "));
+                ui.weak(objects_text(se));
             }
         });
     }
@@ -965,6 +1036,33 @@ fn kind_label(k: Kind) -> &'static str {
     k.label()
 }
 
+/// A volume's size as the browser lists it.
+fn dims_text(v: &Volume) -> String {
+    let Some(g) = &v.geometry else { return String::new() };
+    match (g.dims[2], g.dims[3]) {
+        // 2D images, and 2D images over time (cine clips).
+        (1, 1) => format!("{}×{}", g.dims[0], g.dims[1]),
+        (1, t) if v.kind == Kind::Cine => format!("{}×{} · {t} frames", g.dims[0], g.dims[1]),
+        (_, 1) => format!("{}×{}×{}", g.dims[0], g.dims[1], g.dims[2]),
+        _ => format!("{}×{}×{}×{}", g.dims[0], g.dims[1], g.dims[2], g.dims[3]),
+    }
+}
+
+/// A DICOM series' number and description.
+fn series_label(se: &mm_volume::model::Series) -> String {
+    let number = se.number.map(|n| n.to_string()).unwrap_or_default();
+    format!("{number:>4}  {}", if se.description.is_empty() { "(no description)" } else { &se.description })
+}
+
+/// How many of which objects without images a DICOM series holds.
+fn objects_text(se: &mm_volume::model::Series) -> String {
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for o in &se.objects {
+        *kinds.entry(o.what.as_str()).or_default() += 1;
+    }
+    kinds.iter().map(|(w, n)| format!("{n} × {w}")).collect::<Vec<_>>().join(", ")
+}
+
 /// Right-click menu of a catalog row: show its file (or folder) in Finder, copy its path.
 fn file_menu(r: &egui::Response, path: Option<&Path>) {
     let Some(path) = path else { return };
@@ -1081,6 +1179,10 @@ impl Workspace for VolumeWorkspace {
     fn tick(&mut self, ctx: &egui::Context, active: bool) {
         self.viewer.tick();
         self.viewer.pictures.tick(ctx);
+        self.thumbs.tick(ctx);
+        if !active || self.listing != Listing::Thumbnails {
+            self.thumbs.out_of_sight();
+        }
         if self.scan_soon && self.scan.is_none() {
             self.start_scan(ctx);
         }
@@ -1136,6 +1238,7 @@ impl Workspace for VolumeWorkspace {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("volume.roots", self.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
         storage.set_string("volume.hide_ids", if self.hide_ids { "1" } else { "0" }.into());
+        storage.set_string("volume.listing", if self.listing == Listing::Thumbnails { "thumbnails" } else { "list" }.into());
         let made = &self.made[self.made.len().saturating_sub(MADE_KEPT)..];
         storage.set_string("volume.made", made.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
     }
@@ -1163,7 +1266,7 @@ impl Workspace for VolumeWorkspace {
     }
 
     fn script_idle(&self) -> bool {
-        self.script.is_empty() && self.scan.is_none() && !self.scan_soon && !self.preview.as_ref().is_some_and(|p| p.busy()) && !self.prepare.busy() && !self.viewer.busy() && !self.viewer.pictures.snaps.busy()
+        self.script.is_empty() && self.scan.is_none() && !self.scan_soon && !self.preview.as_ref().is_some_and(|p| p.busy()) && !self.prepare.busy() && !self.viewer.busy() && !self.viewer.pictures.snaps.busy() && !self.thumbs.busy()
     }
 
     fn agent_tools() -> Vec<polymix_workspace::agent::AgentTool> {
@@ -1644,6 +1747,107 @@ mod tests {
                 ws.viewer.show(k, &c.volumes[k], &ctx);
                 assert!(!ws.viewer.busy(), "{name}: shown, not loaded again");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The thumbnail view: a card with a slice for each image, scrolled through by dragging on
+    /// it, and by the wheel once it is selected (else the wheel is the list's); a rescan keeps
+    /// the pictures with their images, and nothing is read for the list view.
+    #[test]
+    fn thumbnails_are_scrolled_through() {
+        use mm_volume::scan::{scan, ScanOptions};
+        use mm_volume::write::{nifti, Data, Intent};
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("pv-thumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let g = grid([40, 30, 21], 1.0, 0.0, [0.0; 3]);
+        let values: Vec<f32> = (0..40 * 30 * 21).map(|i| (i % 50) as f32).collect();
+        // Compressed (held whole while scrolled) and not (read slice by slice).
+        for name in ["a.nii.gz", "b.nii"] {
+            nifti(&dir.join(name), Data::F32(&values), [40, 30, 21], &g, "test", Intent::None).expect("written");
+        }
+        let found = || scan(std::slice::from_ref(&dir), &ScanOptions::default(), None, &|_| true).expect("scanned");
+        let ctx = egui::Context::default();
+        let mut ws = VolumeWorkspace::new(&ctx, None);
+        ws.finish_scan(Ok(found()));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut time = 0.0;
+        let mut frame = |ws: &mut VolumeWorkspace, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ws.browser(ui));
+            let start = Instant::now();
+            while ws.thumbs.busy() {
+                assert!(start.elapsed() < Duration::from_secs(20), "the thumbnails are read");
+                std::thread::sleep(Duration::from_millis(1));
+                ws.thumbs.tick(&ctx);
+            }
+            out
+        };
+        frame(&mut ws, Vec::new());
+        assert_eq!(ws.thumbs.shown(0), None, "the list reads none");
+        ws.listing = Listing::Thumbnails;
+        for _ in 0..3 {
+            frame(&mut ws, Vec::new());
+        }
+        assert_eq!((ws.thumbs.shown(0), ws.thumbs.shown(1)), (Some(10), Some(10)), "the middle slices");
+        assert!(ws.thumbs.error(0).is_none() && ws.thumbs.error(1).is_none());
+
+        fn find(s: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        let wheel = || egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, 1.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() };
+        for k in 0..2 {
+            let name = ws.catalog.as_ref().expect("scanned").volumes[k].name.clone();
+            let out = frame(&mut ws, Vec::new());
+            // On the picture, above the name.
+            let at = out.shapes.iter().find_map(|c| find(&c.shape, &name)).expect("the card is drawn") + egui::vec2(60.0, -60.0);
+            let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&mut ws, vec![egui::Event::PointerMoved(at)]);
+            // The wheel over a card not selected is the list's.
+            frame(&mut ws, vec![wheel()]);
+            assert_eq!(ws.thumbs.shown(k), Some(10), "{name}");
+            // A drag up goes on through the slices, and selects nothing.
+            let before = ws.selection;
+            frame(&mut ws, vec![button(at, true)]);
+            for up in [20.0, 38.0, 50.0] {
+                frame(&mut ws, vec![egui::Event::PointerMoved(at - egui::vec2(0.0, up))]);
+            }
+            frame(&mut ws, vec![button(at - egui::vec2(0.0, 50.0), false)]);
+            frame(&mut ws, Vec::new());
+            let dragged = ws.thumbs.shown(k).expect("a picture");
+            assert!((15..=18).contains(&dragged), "{name}: slice {dragged}");
+            assert_eq!(ws.selection, before);
+            // Selected by a click, the wheel scrolls it, one slice a notch, to the last at most.
+            frame(&mut ws, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut ws, vec![button(at, true)]);
+            frame(&mut ws, vec![button(at, false)]);
+            assert_eq!(ws.selection, Selection::Volume(k), "{name}");
+            for _ in 0..5 {
+                frame(&mut ws, Vec::new());
+            }
+            frame(&mut ws, vec![wheel()]);
+            frame(&mut ws, Vec::new());
+            assert_eq!(ws.thumbs.shown(k), Some(dragged + 1), "{name}");
+            for _ in 0..8 {
+                frame(&mut ws, vec![wheel()]);
+            }
+            frame(&mut ws, Vec::new());
+            assert_eq!(ws.thumbs.shown(k), Some(20), "{name}");
+        }
+        // A new image listed among them: they keep their pictures under their new numbers.
+        nifti(&dir.join("0.nii"), Data::F32(&values), [40, 30, 21], &g, "test", Intent::None).expect("written");
+        ws.finish_scan(Ok(found()));
+        let c = ws.catalog.clone().expect("scanned");
+        assert_eq!(c.volumes.len(), 3);
+        for (k, v) in c.volumes.iter().enumerate() {
+            assert_eq!(ws.thumbs.shown(k), (!v.files[0].ends_with("0.nii")).then_some(20), "{}", v.name);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

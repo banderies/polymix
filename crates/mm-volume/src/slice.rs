@@ -334,6 +334,45 @@ pub fn raw_slice(v: &Volume, data: &VolumeData, k: usize) -> Result<SliceImage> 
     Ok(SliceImage { width, height, values, mm_per_pixel, invert: false, auto_window, rgb: None })
 }
 
+/// Slice `k` of 3D volume `t` of a raw-format volume, read from the file without the slices
+/// after it, and only that slice held in memory (for thumbnails). Of a compressed file what
+/// comes before the slice has to be decompressed too.
+pub fn read_raw_slice(v: &Volume, t: usize, k: usize) -> Result<SliceImage> {
+    let Voxels::Raw { file, file_offset, gzip, skip, interleave, dtype, big_endian, slope, intercept } = &v.voxels else { bail!("not a raw-format volume") };
+    let g = v.geometry.as_ref().context("no geometry")?;
+    let [nx, ny, nz, volumes] = g.dims;
+    if k >= nz {
+        bail!("slice {k} out of range");
+    }
+    if t >= volumes.max(1) {
+        bail!("there is no volume {} (of {})", t + 1, volumes.max(1));
+    }
+    let stride = (*interleave).max(1);
+    // The slice as a volume of its own: its data start further on in the file. Interleaved
+    // components are told apart by `t` still; blocks of a 4D file by where the data start.
+    let slices_before = if stride > 1 { k } else { t * nz + k };
+    let before = *skip + (slices_before * nx * ny * stride * dtype.size()) as u64;
+    let (file_offset, skip) = if *gzip { (*file_offset, before) } else { (*file_offset + before, 0) };
+    let (volumes, t) = if stride > 1 { (volumes, t) } else { (1, 0) };
+    let one = Volume {
+        format: v.format,
+        kind: v.kind,
+        name: String::new(),
+        files: Vec::new(),
+        bytes: 0,
+        geometry: Some(Geometry { dims: [nx, ny, 1, volumes], ..g.clone() }),
+        data_type: v.data_type,
+        fields: Vec::new(),
+        warnings: Vec::new(),
+        voxels: Voxels::Raw { file: file.clone(), file_offset, gzip: *gzip, skip, interleave: *interleave, dtype: *dtype, big_endian: *big_endian, slope: *slope, intercept: *intercept },
+        window: None,
+        photometric: None,
+        patient: None,
+        frame_time_ms: None,
+    };
+    raw_slice(&one, &load_raw_at(&one, t, usize::MAX)?, 0)
+}
+
 /// A DICOM file open for reading its slices one after another ([`dicom_slice_from`]).
 pub type DicomFile = dicom_object::DefaultDicomObject;
 
@@ -797,6 +836,39 @@ mod tests {
             }
         }
         assert!(checked > 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reading one slice gives the slice of the whole volume, for every way data are stored.
+    #[test]
+    fn one_slice_read_is_the_slice_of_the_whole() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("mmv-one-slice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = rng(11);
+        let (dims, volumes) = ([7usize, 5, 4], 3usize);
+        for (case, dtype) in [DataType::I16, DataType::F32, DataType::Rgb24, DataType::F64].iter().copied().cycle().take(16).enumerate() {
+            let (gzip, stride) = (case % 3 == 0, if case % 5 < 2 { volumes } else { 1 });
+            let data: Vec<u8> = (0..11 + dims.iter().product::<usize>() * volumes * dtype.size()).map(|_| r() as u8 & 0x3f).collect();
+            let body = if gzip {
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                e.write_all(&data).unwrap();
+                e.finish().unwrap()
+            } else {
+                data
+            };
+            let p = dir.join(format!("v{case}.raw"));
+            std::fs::write(&p, [vec![1u8; 6], body].concat()).unwrap();
+            let mut v = volume_with([DVec3::X, DVec3::Y, DVec3::Z], Voxels::Raw { file: p, file_offset: 6, gzip, skip: 11, interleave: stride, dtype, big_endian: case % 2 == 1, slope: 0.5, intercept: 3.0 });
+            v.geometry = Some(Geometry::from_axes([dims[0], dims[1], dims[2], volumes], [1.0, 2.0, 3.0], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO));
+            for t in 0..volumes {
+                let whole = load_raw_at(&v, t, usize::MAX).unwrap();
+                for k in 0..dims[2] {
+                    assert_eq!(read_raw_slice(&v, t, k).unwrap(), raw_slice(&v, &whole, k).unwrap(), "case {case} {dtype:?} t {t} slice {k}");
+                }
+            }
+            assert!(read_raw_slice(&v, 0, dims[2]).is_err() && read_raw_slice(&v, volumes, 0).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

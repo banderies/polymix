@@ -236,6 +236,8 @@ The library behind the Browser workspace: no GUI, fully unit-tested.
 - [x] **M13.1 Browser UI**: Add folder / Rescan / Cancel, sources, the DICOM tree and the
       other-files table, filters, search, details panel, Hide identifiers.
 - [x] **M13.2 Thumbnail** with slice slider and window / level.
+- [x] **M13.2b Thumbnail view** (*List* / *Thumbnails*): a card with a slice for each image
+      under its study or folder, scrolled through in place; only cards in sight are read.
 - [x] **M13.3 Open from the Finder**: Open With / double-click / Dock icon for images and
       folders (Apple Event handler); the opened file is selected after its scan.
 
