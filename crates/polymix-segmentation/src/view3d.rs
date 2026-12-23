@@ -452,8 +452,9 @@ impl SegmentationWorkspace {
             let i = [0, 1, 2].map(|a| v[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize);
             round(vol.get(i[0], i[1], i[2]) as f64, 4)
         };
-        let (whose, value) = match self.scans.other_volume().zip(self.other_to_voxel()).filter(|_| p.other) {
-            Some((other, m)) => (" of the other scan", value(other, m.transform_point3(v))),
+        let (whose, value) = match self.scans.other_volume().filter(|_| p.other) {
+            // (In this view it is where the placement has it.)
+            Some(other) => (" of the other scan", value(other, other.geometry.matrix().inverse().transform_point3(self.scans.to_other_world().transform_point3(ras)))),
             None => ("", value(vol, v)),
         };
         format!("{what}{whose}, {at}, RAS {} mm, value {value}{}", vec3(ras.to_array(), 2), if p.other { " in the other scan" } else { "" })

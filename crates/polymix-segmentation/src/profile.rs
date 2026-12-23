@@ -1,6 +1,6 @@
 //! The values along a distance drawn in the slice views (`polymix_imaging::profile`): of the
-//! scan in the views, and of the image shown over it or of the other scan where the placement
-//! puts it, also while it is faded out or hidden.
+//! scan in the views, and of the image shown over it or of the other scan at the same place (as
+//! [`SegmentationWorkspace::to_other_as_kept`]), also while it is faded out or hidden.
 
 use crate::SegmentationWorkspace;
 use glam::DVec3;
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 impl SegmentationWorkspace {
     /// The images graphed: the one in the views, and a second.
-    fn profile_images(&self) -> Vec<ProfileImage> {
+    pub(crate) fn profile_images(&self) -> Vec<ProfileImage> {
         let Some(vol) = &self.volume else { return Vec::new() };
         let unit = |s: Option<&crate::Source>| s.and_then(|s| s.image.as_deref()).map_or("", ProfileImage::unit_of);
         let label = self.source.as_ref().map_or_else(|| "This image".to_string(), |s| s.label.clone());

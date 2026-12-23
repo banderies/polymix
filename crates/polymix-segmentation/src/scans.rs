@@ -816,11 +816,22 @@ impl SegmentationWorkspace {
         self.fusion_job.is_some() || self.scans.other.as_ref().is_some_and(|o| o.fusion_job.is_some())
     }
 
-    /// Voxel coordinates of the scan in the views → the other scan's, where the placement puts
-    /// it (shown or not).
+    /// The scan in the views' world → the other's, as they are looked at: by the placement, and
+    /// side by side with their places linked as far apart as they are kept.
+    pub(crate) fn to_other_as_kept(&self) -> DMat4 {
+        let pair = &self.scans.pair;
+        if self.side_by_side() && pair.linked && pair.links.place {
+            pair.to_other(self.scans.editing_second as usize, self.scans.pose)
+        } else {
+            self.scans.to_other_world()
+        }
+    }
+
+    /// Voxel coordinates of the scan in the views → the other scan's (shown or not), as
+    /// [`Self::to_other_as_kept`].
     pub(crate) fn other_to_voxel(&self) -> Option<DMat4> {
         let (vol, other) = (self.volume.as_ref()?, self.scans.other_volume()?);
-        Some(other.geometry.matrix().inverse() * self.scans.to_other_world() * vol.geometry.matrix())
+        Some(other.geometry.matrix().inverse() * self.to_other_as_kept() * vol.geometry.matrix())
     }
 
     /// The other scan as it is shown over the one in the views, where the placement puts it.

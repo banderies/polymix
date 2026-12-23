@@ -369,7 +369,7 @@ impl SegmentationWorkspace {
         if let Some(h) = self.pane.held.as_ref().filter(|h| h.key == p.key) {
             s = if self.vessels.away { h.s } else { s };
         } else if let Some(h) = &self.pane.held {
-            let to = if h.second == second { glam::DMat4::IDENTITY } else { self.scans.to_other_world().inverse() };
+            let to = if h.second == second { glam::DMat4::IDENTITY } else { self.to_other_as_kept().inverse() };
             let there = p.path.nearest(to.transform_point3(h.at)).0;
             let f = p.path.at(there);
             let [along, down] = [h.along, h.down].map(|x| to.transform_vector3(x).normalize());
@@ -674,7 +674,7 @@ impl SegmentationWorkspace {
         let to_voxel = vol.geometry.matrix().inverse();
         let img = StripImage {
             vol,
-            to_voxel: if here { to_voxel } else { to_voxel * self.scans.to_other_world() },
+            to_voxel: if here { to_voxel } else { to_voxel * self.to_other_as_kept() },
             window: state.window,
             colour_map: if here || self.side_by_side() { state.colour_map } else { self.scans.look.colour_map },
             slab,
@@ -1533,6 +1533,39 @@ mod tests {
             assert!(mm(&rig).contains(&format!("{:.1}", length * 0.6)), "{} of {length}", mm(&rig));
             assert_eq!(rig.ws.vessels.marks.items.len(), 1);
         }
+    }
+
+    /// The vessel in the other scan and the line graph's second curve are at the anatomy the
+    /// slices show beside each other, also when that is not where the placement has it.
+    #[test]
+    fn scans_kept_apart_are_so_in_the_pane_and_the_graph() {
+        let mut rig = Rig::paired(PairLayout::Columns);
+        rig.idle(2);
+        let to_voxel = |rig: &Rig| rig.ws.profile_images().pop().unwrap().to_voxel;
+        let at = rig.ws.state.as_ref().unwrap().cursor;
+        let beside = |rig: &Rig| rig.ws.scans.other.as_ref().unwrap().state.as_ref().unwrap().cursor;
+        assert!(to_voxel(&rig).transform_point3(at).distance(beside(&rig)) < 1e-6);
+        // Scan 1 moved alone, and linked again.
+        rig.ws.scans.pair.linked = false;
+        rig.idle(1);
+        rig.ws.state.as_mut().unwrap().cursor += DVec3::new(0.0, 4.0, 1.0);
+        rig.idle(1);
+        let placed = rig.ws.scans.to_other_world();
+        assert_eq!(rig.ws.to_other_as_kept(), placed, "not linked, there is only the placement");
+        rig.ws.scans.pair.linked = true;
+        rig.idle(2);
+        let apart = rig.ws.scans.pair.apart().expect("kept apart");
+        for _ in 0..2 {
+            let at = rig.ws.state.as_ref().unwrap().cursor;
+            assert!(to_voxel(&rig).transform_point3(at).distance(beside(&rig)) < 1e-6);
+            let (here, w) = (rig.ws.to_other_as_kept(), rig.crosshair());
+            assert!((here.transform_point3(w).distance(rig.ws.scans.to_other_world().transform_point3(w)) - apart).abs() < 1e-6);
+            rig.ws.switch_scan().unwrap();
+            rig.idle(2);
+        }
+        // And one over the other: the placement alone.
+        rig.ws.set_side_by_side(false).unwrap();
+        assert_eq!(rig.ws.to_other_as_kept(), rig.ws.scans.to_other_world());
     }
 
     #[test]
