@@ -1175,10 +1175,11 @@ impl Measurements {
                 return;
             }
         }
-        // A click on one already there selects it, but for the tools that need no more than a
-        // click (which may mark something on a line).
+        // A click on the line of one already there selects it, but for the tools that need no
+        // more than a click (which may mark something on a line). On its end, a new one starts
+        // where it ended.
         if let (Some((map, v)), true, false) = (clicked, self.pending.is_empty(), matches!(tool, MeasureTool::Point | MeasureTool::Text)) {
-            if let Some((k, _)) = self.at(vol, &map, map.project(v).0, false) {
+            if let Some((k, None)) = self.at(vol, &map, map.project(v).0, false) {
                 self.selected = Some(k);
                 return;
             }
@@ -1980,6 +1981,11 @@ mod tests {
         // One clicked while the tool is in use: no point is placed.
         b.click(20.0, 10.0);
         assert_eq!((b.m.selected(), b.m.pending.len()), (Some(0), 0));
+        // On its end, another one starts; Backspace takes that back first.
+        b.click(30.0, 10.0);
+        assert_eq!((b.m.selected(), b.m.pending.len()), (Some(0), 1));
+        backspace(&mut b);
+        assert_eq!((ys(&b).len(), b.m.pending.len()), (3, 0));
         // A line begun goes first, without the one selected.
         b.click(45.0, 50.0);
         assert_eq!((b.m.selected(), b.m.pending.len()), (None, 1));

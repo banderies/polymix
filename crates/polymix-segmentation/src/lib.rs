@@ -2700,11 +2700,11 @@ pub(crate) mod tests {
         for text in ["scan", "+ other", "0 %"] {
             assert!(shown.iter().any(|t| t == text), "{text}: {shown:?}");
         }
-        // The slider, dragged up in the axial view: more of the second image; no slice moves.
+        // The slider, dragged right in the axial view: more of the second image; no slice moves.
         let cursor = ws.state.as_ref().unwrap().cursor;
         let view = ws.rects[0];
-        let at = |y: f32| egui::pos2(view.left() + 17.0, view.top() + y);
-        drag(&mut ws, at(130.0), at(90.0));
+        let at = |x: f32| egui::pos2(view.left() + x, view.bottom() - 37.0);
+        drag(&mut ws, at(20.0), at(70.0));
         let opacity = ws.state.as_ref().unwrap().fusion.as_ref().unwrap().opacity;
         assert!((0.3..1.0).contains(&opacity), "{opacity}");
         assert_eq!(ws.state.as_ref().unwrap().cursor, cursor);
