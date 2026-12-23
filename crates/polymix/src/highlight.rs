@@ -125,7 +125,8 @@ impl Highlight {
         if r.clicked() || r.drag_started() {
             return false;
         }
-        if let Some(p) = place_of(ctx, &r).filter(|p| p.share > 0.0 && !p.covered) {
+        // (Not into a picture of the views.)
+        if let Some(p) = place_of(ctx, &r).filter(|p| p.share > 0.0 && !p.covered && !polymix_imaging::snapshot::taking(ctx)) {
             self.paint(ctx, p.shown, now - self.started);
         }
         true

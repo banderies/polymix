@@ -22,7 +22,8 @@ const STACK_MIN_IMAGES: usize = 16;
 /// What a scan leaves out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanOptions {
-    /// Folder names to skip (case-insensitive), e.g. virtual environments.
+    /// Folder names to skip (case-insensitive), e.g. virtual environments, and the pictures
+    /// Polymix saves of its views (20 of one size would be taken for a volume).
     pub skip_folders: Vec<String>,
     /// Skip folders whose name starts with a dot.
     pub skip_hidden: bool,
@@ -33,7 +34,7 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            skip_folders: ["node_modules", "__pycache__", "venv", "env", "site-packages", "dist-packages", "$recycle.bin"].iter().map(|s| s.to_string()).collect(),
+            skip_folders: ["node_modules", "__pycache__", "venv", "env", "site-packages", "dist-packages", "$recycle.bin", "polymix pictures"].iter().map(|s| s.to_string()).collect(),
             skip_hidden: true,
             threads: std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4),
         }
@@ -547,6 +548,8 @@ mod tests {
         std::fs::write(mk("niftis/fake.nii.gz"), gzip(b"hello")).unwrap();
         for k in 0..20u8 {
             image::GrayImage::from_pixel(8, 6, image::Luma([k])).save(mk(&format!("export/INV2/slice{k}.png"))).unwrap();
+            // Polymix's own pictures of its views are no volume.
+            image::GrayImage::from_pixel(8, 6, image::Luma([k])).save(mk(&format!("niftis/Polymix pictures/brain axial {k}.png"))).unwrap();
         }
         for k in 0..16 {
             std::fs::write(mk(&format!("export/broken/slice{k:03}.jpg")), b"\xff\xd8\xff").unwrap();
@@ -663,7 +666,7 @@ mod tests {
         let mut cache = FileCache::default();
         let c = scan(std::slice::from_ref(&root), &opts, Some(&mut cache), &|_| true).unwrap();
         assert_eq!(c.skipped.folders, skipped_by_a_second_walk(&root, &opts));
-        assert_eq!(c.skipped.folders.len(), 6);
+        assert_eq!(c.skipped.folders.len(), 7);
         assert!(cache.is_changed());
         assert!(cache.save_if_changed(&saved).unwrap());
         assert!(!cache.is_changed() && !cache.save_if_changed(&saved).unwrap());

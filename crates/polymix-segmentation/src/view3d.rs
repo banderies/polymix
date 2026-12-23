@@ -199,7 +199,7 @@ impl SegmentationWorkspace {
     /// The slice planes and the crosshair over the 3D view (with the lines in the slices, and
     /// everything drawn over the images).
     pub(crate) fn paint_planes_3d(&mut self, ui: &egui::Ui, vol: &LoadedVolume, rect: Rect) {
-        if self.info && self.crosshair && self.view3d.planes {
+        if self.info_shown() && self.crosshair && self.view3d.planes {
             self.shown_3d(|ws, labels, over| {
                 if let Some(state) = &ws.state {
                     ws.view3d.paint_planes(ui, vol, state, labels, over, rect);

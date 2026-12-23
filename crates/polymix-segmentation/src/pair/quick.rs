@@ -45,6 +45,12 @@ pub(super) fn moved(a: &[Cut; 3], b: &[Cut; 3]) -> [bool; 3] {
 }
 
 impl SegmentationWorkspace {
+    /// Whether scan `n`'s view `k` is drawn in full, for a picture of it. (Side by side only.)
+    pub(crate) fn drawn_in_full(&self, ctx: &egui::Context, n: usize, k: usize) -> bool {
+        let q = &self.scans.pair.quick;
+        !q.moved[n][k] && q.until[n][k] <= ctx.input(|i| i.time)
+    }
+
     /// Before scan `n`'s views are drawn, lent to the workspace: which of them quickly. None with
     /// a shape or a measurement half drawn over them.
     pub(super) fn draw_quickly(&mut self, ctx: &egui::Context, n: usize) {

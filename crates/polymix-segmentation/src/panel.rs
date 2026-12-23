@@ -36,7 +36,8 @@ impl SegmentationWorkspace {
         let n = self.measure.items.len();
         fold(ui, "segmentation.measurements", if n > 0 { format!("Measurements ({n})") } else { "Measurements".into() }, false, |ui| {
             let dims = self.volume.as_ref().map_or([1; 3], |v| v.dims);
-            if let Some(at) = self.measure.list(ui, dims) {
+            let mask = self.pictures.mask.clone();
+            if let Some(at) = self.measure.list(ui, dims, &*mask) {
                 self.go_to_measurement(self.measure.selected(), at);
             }
         });
@@ -66,11 +67,12 @@ impl SegmentationWorkspace {
             self.running = None;
             self.agent_op = false;
         }
-        if let Some((m, error)) = &self.message {
+        // (It may name a file saved before identifiers were hidden.)
+        if let Some((m, error)) = self.message.as_ref().map(|(m, e)| ((self.pictures.mask)(m), e)) {
             if *error {
                 ui.colored_label(crate::WARN, m);
             } else {
-                hint(ui, m);
+                hint(ui, &m);
             }
         }
     }

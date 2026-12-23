@@ -622,7 +622,7 @@ impl PolymixApp {
                 let path = PathBuf::from(arg);
                 let ctx2 = ctx.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
-                    if let Err(e) = save_png(&path, &img) {
+                    if let Err(e) = polymix_imaging::snapshot::save_png(&path, &img) {
                         log::error!("screenshot failed: {e}");
                     }
                     done.store(true, Ordering::SeqCst);
@@ -716,6 +716,10 @@ impl eframe::App for PolymixApp {
                 w.name_images(&|name| volume.shown_name(name));
             }
             self.named_by = by;
+        }
+        // The texts typed at measurements there may hold names as well.
+        if let (Some(volume), Slot::Live(w)) = (self.volume.live(), &mut self.segmentation) {
+            w.set_name_mask(volume.shown_mask(), volume.hides_identifiers());
         }
         // Images that can be shown over the one in Volumes (its Overlay menu): listed
         // again when asked, when another is shown, when the catalog changes, or when *Hide
@@ -825,6 +829,7 @@ impl eframe::App for PolymixApp {
         self.ui_access.private(self.identifiers_hidden().err());
         self.agents.window(&ctx);
         self.ui_access.paint(&ctx);
+        polymix_imaging::snapshot::without_tooltips(&ctx);
         self.update_title(&ctx);
         self.run_script(&ctx);
     }
@@ -983,17 +988,6 @@ fn pointer_frames(arg: &str) -> Option<VecDeque<Vec<egui::Event>>> {
     }
     frames.push_back(Vec::new());
     Some(frames)
-}
-
-fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> anyhow::Result<()> {
-    let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let mut enc = png::Encoder::new(f, img.size[0] as u32, img.size[1] as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut w = enc.write_header()?;
-    let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-    w.write_image_data(&bytes)?;
-    Ok(())
 }
 
 #[cfg(test)]

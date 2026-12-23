@@ -87,9 +87,9 @@ Volumes.)
 |---|---|
 | `volume_catalog` | Folders, scan state, the DICOM tree (patients numbered), every volume (kind, format, dimensions, spacing), selected and previewed volume with its slice and window, image preparation (operation, running, last result) (`search`, `limit`) |
 | `volume_info` | One volume (`volume`): grid and voxel → RAS affine, orientation, data type, warnings, files, header fields by group |
-| `volume_do` | Browser's actions: select a volume (Volumes then shows it), slice, window, add / remove a folder, rescan, cancel the scan, prepare an image (N4, denoise, resample, crop, reorient, register, subtract, normalise, vesselness, slab, time points, phase contrast, de-identified export), cancel it |
+| `volume_do` | Browser's actions: select a volume (Volumes then shows it), slice, window, add / remove a folder, rescan, cancel the scan, prepare an image (N4, denoise, resample, crop, reorient, register, subtract, normalise, vesselness, slab, time points, phase contrast, de-identified export), cancel it; a picture of the viewer's views, saved or copied (`picture`) |
 | `segmentation_state` | The volume shown (grid, value range, window), crosshair voxel / RAS / value, segments with voxel counts and volumes in mL, effect and every effect's settings (with Otsu's threshold), masking, undo, display, two scans (which is in use, how scan 2 is placed; side by side: the views shown, what is linked, each crosshair, how far apart they are kept, points per mm), running operation, message, a waiting volume-switch prompt |
-| `segmentation_do` | Volumes' actions: add, select, rename / recolour / show / remove segments; threshold (or its preview), paint and erase strokes, flood fill, islands, margin, smoothing, logical operations; apply, cancel; masking; undo, redo; make a mesh for the Mesh tab; save (.seg.nrrd, .nii.gz); move the crosshair; a vessel's centerline: choose the path shown along it (`vessel_view`), go along it with the planes following (`go_to_section`, `step_along`), measure a narrowing against chosen places or a length (`measure_along`); window, opacity and views; two scans (`two_scans`: open, place, register, fade, or `side_by_side` with its layout and links; the reply of a move is given once the other scan has followed); how the 3D view shows the volume (`view_3d`), what is seen at a point of it (`pick_3d`) and its crop (`crop_3d`); answer the volume-switch prompt |
+| `segmentation_do` | Volumes' actions: add, select, rename / recolour / show / remove segments; threshold (or its preview), paint and erase strokes, flood fill, islands, margin, smoothing, logical operations; apply, cancel; masking; undo, redo; make a mesh for the Mesh tab; save (.seg.nrrd, .nii.gz); move the crosshair; a vessel's centerline: choose the path shown along it (`vessel_view`), go along it with the planes following (`go_to_section`, `step_along`), measure a narrowing against chosen places or a length (`measure_along`); window, opacity and views; two scans (`two_scans`: open, place, register, fade, or `side_by_side` with its layout and links; the reply of a move is given once the other scan has followed); how the 3D view shows the volume (`view_3d`), what is seen at a point of it (`pick_3d`) and its crop (`crop_3d`); a picture of one view or all of them, saved or copied (`picture`); answer the volume-switch prompt |
 | `segmentation_profile` | The values along a distance measured in Volumes, for each image shown, and the width at a level if one was set |
 
 Lengths are in millimetres. Volume numbers stay valid until the folders are scanned again.
@@ -148,6 +148,10 @@ Whatever an agent reads is sent to its provider, so agents get less than the win
 - Screenshots and panel reads show the window as it is. They are therefore refused while the
   Browser or Volumes tab is shown, unless *Hide identifiers* is on. The Mesh tab is always
   allowed.
+- Pictures of the views (`picture`) are refused in the same way unless *Hide identifiers* is on,
+  since an agent could read the file it made; one still waiting when it is switched off is not
+  taken. They go beside the image by default, and an
+  existing file is kept unless `overwrite`. Letters burnt into an image's own pixels are not masked.
 - `app_highlight` works on every tab. Where panels may not be read, it finds only
   Polymix's own controls, by their whole label: a label counts only if the program's source has
   it word for word. Rows made from your data (patients, studies, series, files) are never found,
@@ -219,7 +223,7 @@ gets an error saying so.
   `volume_do`'s description), not a JSON Schema.
 - *Hide identifiers* and the Browser's filters are left to the user.
 - `app_ui` sees the shown tab only, plus open windows. Painted views (the 3D viewport, slice
-  views) are not widgets, so `app_screenshot` and the read tools cover them.
+  views) are not widgets, so `app_screenshot`, `picture` and the read tools cover them.
 - Nothing is pushed to agents: they ask again (or `app_wait`) to see changes.
 - Long operations block nothing, but an agent's single wait is at most 25 s, so it waits again
   for longer work.

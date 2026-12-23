@@ -70,15 +70,29 @@ pub struct Viewer {
     crosshair: bool,
     /// What is written and drawn over the views is shown (Space).
     info: bool,
+    /// Pictures of the views being taken.
+    pub pictures: crate::picture::Pictures,
 }
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), unit: "", loading_unit: "", error: None, smooth: true, crosshair: true, info: true }
+        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), unit: "", loading_unit: "", error: None, smooth: true, crosshair: true, info: true, pictures: Default::default() }
     }
 }
 
 impl Viewer {
+    /// The viewer open on an image, as after it was read.
+    #[cfg(test)]
+    pub(crate) fn showing(k: usize, vol: Arc<LoadedVolume>, name: &str) -> Self {
+        let state = Some(ViewState::new(&vol));
+        Self { open: true, volume: Some((k, vol)), state, name: name.into(), ..Self::default() }
+    }
+
+    /// The own name (not masked) of the image shown.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn busy(&self) -> bool {
         self.loading.is_some() || self.fusion_job.is_some()
     }
@@ -213,6 +227,7 @@ impl Viewer {
     /// `name` is the image selected's.
     pub fn ui_with(&mut self, ui: &mut egui::Ui, name: &str, choices: &[(Volume, String)], mask: &dyn Fn(&str) -> String) -> Option<usize> {
         let mut pick = None;
+        let mut picture = None;
         // (Hide identifiers renames the image compared too.)
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()).filter(|f| !f.source.is_empty()) {
             f.name = mask(&f.source);
@@ -254,7 +269,15 @@ impl Viewer {
             ui.toggle_value(&mut self.smooth, "Smooth");
             ui.separator();
             self.measure.tool_buttons(ui);
+            picture = self.pictures.menu(ui);
         });
+        if self.volume.is_some() {
+            let label = mask(&self.name);
+            if let Some(how) = picture {
+                self.take_picture(ui.ctx(), &label, self.pictures.snaps.choice.view, how);
+            }
+            self.picture_keys(ui.ctx(), &label);
+        }
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             if !layers::fusion_controls(ui, "volume.viewer", f) {
                 self.state.as_mut().expect("checked").fusion = None;
@@ -278,7 +301,9 @@ impl Viewer {
         }
         self.measure.delete_key(ui.ctx());
         self.info |= self.measure.take_used();
-        self.measure.hidden = !self.info;
+        // (As the picture being taken is to have it, with nothing of the mouse.)
+        let (info, pictured) = (self.pictures.snaps.info(self.info), self.pictures.snaps.capturing());
+        self.measure.hidden = !info;
         // T swaps the images compared.
         if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::T)) {
             if let Some(f) = &mut state.fusion {
@@ -291,7 +316,7 @@ impl Viewer {
         let full = ui.available_rect_before_wrap();
         let rects = Layout::Row.rects(full, 2.0);
         let left = self.measure.takes_left(ui.ctx(), &vol, true);
-        let opts = SliceOptions { left_drag_scrolls: !left, held: self.measure.on_one(), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false, info: self.info, ..Default::default() };
+        let opts = SliceOptions { left_drag_scrolls: !left, held: self.measure.on_one(), crosshair: self.crosshair, smooth: self.smooth, brush_mm: None, tool_secondary_drag: false, info, chrome: !pictured, ..Default::default() };
         let mut responses = Vec::new();
         for (view, rect) in self.views.iter_mut().zip([rects[0], rects[2], rects[3]]) {
             let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view.ui(ui, &vol, state, None, &opts)).inner;
@@ -300,15 +325,18 @@ impl Viewer {
         ui.allocate_rect(full, egui::Sense::hover());
         self.measure.input(&vol, &responses);
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
-        self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos());
+        self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos().filter(|_| !pictured), mask);
         if self.measure.profile.open {
             let mut images = vec![ProfileImage::own(mask(&self.name), self.unit, vol.clone())];
             images.extend(state.fusion.as_ref().map(|f| ProfileImage::over(f, choices)));
-            if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
+            if pictured {
+                self.measure.profile_marks(ui, &vol, &maps, &images);
+            } else if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
                 state.cursor = at;
             }
         }
-        if self.info {
+        // (Not in a picture of the images alone, but for the slider's place: see `Corner`.)
+        if info || self.info {
             let shows = state.fusion.as_ref().map_or(0.0, |f| match f.compare {
                 polymix_imaging::Compare::Blend => f.opacity,
                 polymix_imaging::Compare::Wipe => 0.5,
@@ -317,11 +345,18 @@ impl Viewer {
             // (The image shown, which is not the one selected while that one loads or cannot be read.)
             let mut names = vec![(mask(&self.name), 1.0 - shows)];
             names.extend(state.fusion.as_ref().map(|f| (format!("+ {}", f.name), shows)));
+            if !info {
+                names.clear();
+            }
             let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend).map(|f| &mut f.opacity);
             for m in &maps {
-                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut(), foot: self.views.iter().find(|v| v.plane == m.plane).map_or(0.0, |v| v.foot()) });
+                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut(), foot: self.views.iter().find(|v| v.plane == m.plane).map_or(0.0, |v| v.foot()), pictured });
             }
         }
+        self.pictures.rects = vec![rects[0], rects[2], rects[3]];
+        let subject = self.subject();
+        self.pictures.drive(ui.ctx(), subject);
+        self.pictures.say(ui, full, mask);
         pick
     }
 }

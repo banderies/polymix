@@ -13,6 +13,7 @@ pub mod guard;
 pub mod jobs;
 mod spinner;
 pub mod style;
+pub mod pictures;
 
 pub use jobs::in_job_pool;
 pub use spinner::spinner;
@@ -100,12 +101,7 @@ pub fn derived_dir() -> Option<PathBuf> {
 
 /// A file in `dir` for a derived image: `source`'s name made safe, with `suffix`, not taken yet.
 pub fn derived_path(dir: &std::path::Path, source: &str, suffix: &str, ext: &str) -> PathBuf {
-    let base = source.trim_end_matches(".gz").trim_end_matches(".nii");
-    let mut safe: String = base.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
-    safe = safe.trim().chars().take(60).collect();
-    if safe.is_empty() {
-        safe = "image".into();
-    }
+    let safe = safe_name(source);
     let mut p = dir.join(format!("{safe}{suffix}{ext}"));
     let mut n = 2;
     while p.exists() {
@@ -113,6 +109,17 @@ pub fn derived_path(dir: &std::path::Path, source: &str, suffix: &str, ext: &str
         n += 1;
     }
     p
+}
+
+/// An image's name as a file can have it, without its extension.
+pub(crate) fn safe_name(source: &str) -> String {
+    let base = source.trim_end_matches(".gz").trim_end_matches(".nii");
+    let mut safe: String = base.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
+    safe = safe.trim().chars().take(60).collect();
+    if safe.is_empty() {
+        safe = "image".into();
+    }
+    safe
 }
 
 /// Where Polymix keeps per-user files (autosave, parts, logs, catalogs).

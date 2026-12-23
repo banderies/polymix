@@ -120,6 +120,15 @@ pub struct VolumeView3d {
     /// Draw the crop's box, and its handles.
     pub lines: bool,
     pub handles: bool,
+    /// Show the controls (and the histogram). Off while a picture of the view is taken.
+    pub chrome: bool,
+    /// Where the controls were drawn last.
+    controls_at: Rect,
+    /// The camera button was clicked, and with Shift (to copy the picture): for the workspace to
+    /// take.
+    pub picture: Option<bool>,
+    /// The last frame was drawn coarser, for speed: the view was moving.
+    coarse: bool,
     pub(crate) crop_drag: Option<crop3d::Drag>,
     yaw: f32,
     pitch: f32,
@@ -460,7 +469,7 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, crop: Crop3d::default(), lines: true, handles: true, crop_drag: None, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, crop: Crop3d::default(), lines: true, handles: true, chrome: true, controls_at: Rect::NOTHING, picture: None, coarse: false, crop_drag: None, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
     }
 
     pub(crate) fn crop_id(&self) -> u64 {
@@ -577,10 +586,23 @@ impl VolumeView3d {
         if let Some(d) = self.crop_handles(ui, vol, rect) {
             state.window = crate::nav::drag_window(state.window, d);
         }
+        if !self.chrome {
+            // (Their place still takes the mouse: a second click on one of them is none on the
+            // view, and does not go there or fill the view area.)
+            if self.controls_at.is_positive() {
+                ui.interact(self.controls_at.intersect(rect), ui.scope_id().with(("volume3d.controls away", self.id)), Sense::click_and_drag());
+            }
+            return r;
+        }
         self.controls(ui, rect, vol, state, has_labels);
         let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
         crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
         r
+    }
+
+    /// Whether the last frame was drawn in full: the view, and what it shows, was at rest.
+    pub fn still(&self) -> bool {
+        !self.coarse
     }
 
     /// Have the GPU cast the volume into `rect`, and `over` over it.
@@ -595,6 +617,7 @@ impl VolumeView3d {
         // a magnified view is drawn at half size; the first frame after it stops is drawn in
         // full.
         let moving = self.moving(ui.ctx().cumulative_frame_nr(), &uniforms);
+        self.coarse = moving;
         let camera = self.camera(vol);
         let height_px = rect.height() * ui.ctx().pixels_per_point();
         let half = moving && up.offscreen && Self::pixels_per_texel(&camera, vol, height_px, up.stride) >= HALF_SIZE_MAGNIFICATION;
@@ -614,6 +637,7 @@ impl VolumeView3d {
             let mut uniforms = v.uniforms_from(&camera, Some(o.to_world), o.volume, o.window, &self.crop.planes(vol, state), l, rect, bg, &up);
             // (It moves with the camera, and by itself while it is being placed.)
             let moving = v.moving(ui.ctx().cumulative_frame_nr(), &uniforms);
+            self.coarse |= moving;
             let half = moving && up.offscreen && Self::pixels_per_texel(&camera, o.volume, height_px, up.stride) >= HALF_SIZE_MAGNIFICATION;
             if moving {
                 if self.mode == Mode3d::Mip {
@@ -929,6 +953,7 @@ impl VolumeView3d {
             }
         });
         self.crop_menu(&mut child, vol, state);
+        self.picture = crate::snapshot::button(&mut child).or(self.picture);
         match self.mode {
             Mode3d::Surface => {
                 let (lo, hi) = (vol.range.0 as f64, vol.range.1 as f64);
@@ -953,6 +978,7 @@ impl VolumeView3d {
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
+        self.controls_at = child.min_rect();
     }
 }
 

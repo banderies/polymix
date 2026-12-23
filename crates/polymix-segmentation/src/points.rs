@@ -71,6 +71,11 @@ impl Points {
         (self.hot, self.selected, self.held) = (None, None, None);
     }
 
+    /// The one under the pointer is not lit up in this frame.
+    pub fn unlit(&mut self) {
+        self.hot = None;
+    }
+
     /// The pointer is over this view: of the scan just taken for the tools, whose points are to
     /// be found in the frame it was pressed in.
     pub fn enter(&mut self, map: ViewMap) {
@@ -424,7 +429,7 @@ impl SegmentationWorkspace {
     pub(crate) fn paint_points_3d(&self, ui: &egui::Ui, vol: &LoadedVolume, rect: egui::Rect) {
         let project = self.view3d.projector(vol, rect);
         let painter = ui.painter_at(rect);
-        let ends: &[DVec3] = if self.info { &self.vessels.ends } else { &[] };
+        let ends: &[DVec3] = if self.info_shown() { &self.vessels.ends } else { &[] };
         for (set, points) in [(Set::Markers, &self.markers[..]), (Set::Ends, ends)] {
             for (k, p) in points.iter().enumerate() {
                 let (p, out) = self.points.shown(set, k, *p);
@@ -434,7 +439,7 @@ impl SegmentationWorkspace {
                 }
             }
         }
-        if self.info {
+        if self.info_shown() {
             self.paint_matches(|v, draw| {
                 if let Some(at) = project(v) {
                     draw(&painter, at, true);

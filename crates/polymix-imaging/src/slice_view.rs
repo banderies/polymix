@@ -132,6 +132,9 @@ pub struct SliceOptions {
     pub along: bool,
     /// This view is across a vessel: how far along it, and how long it is, mm.
     pub note: Option<[f64; 2]>,
+    /// What is there for the mouse: the handles on the MPR lines, what is under the pointer, the
+    /// brush and the histogram. Off while a picture of the view is taken ([`crate::snapshot`]).
+    pub chrome: bool,
 }
 
 /// How a view is looked at, whatever the image in it: screen points per millimetre, and where
@@ -144,7 +147,7 @@ pub struct Sight {
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, beside: None, slices_of: None, centre: None, turning: false, along: false, note: None }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, beside: None, slices_of: None, centre: None, turning: false, along: false, note: None, chrome: true }
     }
 }
 
@@ -1304,9 +1307,11 @@ impl SliceView {
             (None, Some(p)) if !primary && !secondary && !opts.held => mpr::hit(&scouts, p, busy),
             _ => None,
         };
+        let hot = hot.filter(|_| opts.chrome);
         self.paint(ui, &map, vol, &grid, state, opts, ev.hover.filter(|_| hot.is_none()));
-        if state.mpr {
-            mpr::paint(ui, &map, &scouts, state, busy, hot, self.grab.as_ref(), ui.ctx().pointer_latest_pos());
+        // (The frame around an MPR view is not part of a picture of the image alone.)
+        if state.mpr && (opts.info || opts.chrome) {
+            mpr::paint(ui, &map, &scouts, state, busy, opts.chrome, hot, self.grab.as_ref(), ui.ctx().pointer_latest_pos());
         }
         // (Over the crosshair's and MPR's lines, which may cross there.)
         if let Some(name) = opts.beside.filter(|_| missed && opts.info) {
@@ -1322,7 +1327,9 @@ impl SliceView {
         // (And above the opacity slider, while two images are blended.)
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
         let bottom = rect.bottom() - (self.foot + 3.0).max(24.0) - if blended { crate::layers::FADE_ROOM } else { 0.0 };
-        histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
+        if opts.chrome {
+            histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
+        }
         SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, along_undone, tool_drag, double_clicked: ev.double_clicked, map }
     }
 
@@ -1571,18 +1578,18 @@ impl SliceView {
         if let Some(t) = self.texture.as_ref().filter(|_| !missed) {
             painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
-        // The wipe's divider.
-        if let Some(f) = state.fusion.as_ref().filter(|f| f.compare == Compare::Wipe) {
-            let x = img.min.x + img.width() * ((f.wipe * map.size[0] as f32).round() / map.size[0] as f32);
-            painter.vline(x, img.y_range(), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
-        }
-        if let (Some(r), Some(p)) = (opts.brush_mm, pointer) {
+        if let (Some(r), Some(p)) = (opts.brush_mm.filter(|_| opts.chrome), pointer) {
             painter.circle_stroke(p, (r * map.points_per_mm(vol.geometry.spacing)).max(1.5), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
         let axes = grid.axes;
         self.foot = 0.0;
         if !opts.info {
             return;
+        }
+        // The wipe's divider.
+        if let Some(f) = state.fusion.as_ref().filter(|f| f.compare == Compare::Wipe) {
+            let x = img.min.x + img.width() * ((f.wipe * map.size[0] as f32).round() / map.size[0] as f32);
+            painter.vline(x, img.y_range(), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
         if opts.crosshair && !state.mpr {
             match (&map.oblique, &state.frames) {

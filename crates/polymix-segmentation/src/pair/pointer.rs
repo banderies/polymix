@@ -24,7 +24,7 @@ impl SegmentationWorkspace {
     /// planes not linked it may lie off its slice, and with a placement that shears them they part
     /// away from the crosshair. In the slice, for this, is in either scan's, or in the slab.
     pub(super) fn paint_pointer(&self, ui: &egui::Ui) {
-        let Some((o, k, v)) = self.pointer_beside().filter(|_| self.info) else { return };
+        let Some((o, k, v)) = self.pointer_beside().filter(|_| self.info && !self.pictured()) else { return };
         let Some((_, map)) = self.scans.pair.widgets[o][k].filter(|w| w.1.gap == 0.0) else { return };
         let (at, off) = map.project(v);
         let Some((a, b)) = self.scan_pair() else { return };
