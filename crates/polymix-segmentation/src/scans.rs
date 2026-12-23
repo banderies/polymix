@@ -629,7 +629,9 @@ impl SegmentationWorkspace {
         };
         // MPR stays on, its planes through the same anatomy.
         let planes = self.state.as_ref().map(|s| (s.mpr, s.slab, s.frames.map(|f| f.map(|f| carried(f, &to_other)))));
+        let in_3d = self.view3d.planes;
         self.swap_in()?;
+        self.view3d.planes = in_3d;
         if let (Some(v), Some(s), Some(p)) = (&self.volume, &mut self.state, at) {
             let ijk = v.geometry.matrix().inverse().transform_point3(p);
             if (0..3).all(|a| ijk[a] >= -0.5 && ijk[a] <= v.dims[a] as f64 - 0.5) {

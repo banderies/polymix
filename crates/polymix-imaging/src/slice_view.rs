@@ -324,7 +324,7 @@ pub fn grid_frames(vol: &LoadedVolume) -> [Frame; 3] {
 }
 
 /// Voxel coordinates `v` brought into the volume.
-pub(crate) fn within(vol: &LoadedVolume, v: DVec3) -> DVec3 {
+pub fn within(vol: &LoadedVolume, v: DVec3) -> DVec3 {
     DVec3::from([0, 1, 2].map(|a| v[a].clamp(0.0, vol.dims[a] as f64 - 1.0)))
 }
 

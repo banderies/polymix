@@ -278,7 +278,7 @@ impl Measurements {
         let item = self.profiled();
         let (mut open, mut seen) = (true, Seen::default());
         let corner = ui.max_rect().right_top();
-        egui::Window::new(TITLE).id(egui::Id::NULL.with("measure.profile")).open(&mut open).default_pos(pos2((corner.x - 470.0).max(20.0), corner.y + 36.0)).default_size(vec2(430.0, 320.0)).collapsible(false).show(ui.ctx(), |ui| {
+        egui::Window::new(TITLE).id(egui::Id::NULL.with("measure.profile")).open(&mut open).default_pos(pos2((corner.x - 470.0).max(20.0), corner.y + 36.0)).default_size(vec2(430.0, 320.0)).collapsible(false).fade_in(false).show(ui.ctx(), |ui| {
             match item {
                 Some(k) => seen = graphs(ui, vol, &mut self.items[k], images),
                 None => {
@@ -351,7 +351,7 @@ fn graphs(ui: &mut egui::Ui, vol: &LoadedVolume, m: &mut Measurement, images: &[
     let height = ((ui.available_height() - text) / images.len().max(1) as f32).clamp(80.0, 600.0);
     let mut plots = Vec::new();
     let mut widths = Vec::new();
-    for ((image, line), set) in images.iter().zip(&lines).zip(sets) {
+    for ((image, line), mut set) in images.iter().zip(&lines).zip(sets) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().hline(r.x_range(), r.center().y, Stroke::new(3.0, image.colour));
@@ -359,11 +359,18 @@ fn graphs(ui: &mut egui::Ui, vol: &LoadedVolume, m: &mut Measurement, images: &[
             if !image.unit.is_empty() {
                 ui.weak(image.unit);
             }
+            if let Some(e) = &set {
+                ui.strong(width(line, e).text(e)).on_hover_text(ABOUT_WIDTH);
+            }
         });
-        let set = set.map(|e| edge_row(ui, &image.key, e, line));
-        if let Some(e) = set {
-            m.set_edge(&image.key, Some(e));
-            widths.push((image.colour, width(line, &e)));
+        if let Some(e) = set.as_mut() {
+            let was = *e;
+            edge_row(ui, &image.key, e, line);
+            if *e != was {
+                m.set_edge(&image.key, Some(*e));
+                ui.ctx().request_repaint();
+            }
+            widths.push((image.colour, width(line, e)));
         }
         plots.push(Plot::new(ui, line, set, image, height));
     }
@@ -401,14 +408,15 @@ fn header(ui: &mut egui::Ui, m: &mut Measurement, images: &[ProfileImage], lines
     });
 }
 
-/// The level's settings for one image, and the width at it.
-fn edge_row(ui: &mut egui::Ui, key: &str, mut e: EdgeSetting, line: &Profile) -> EdgeSetting {
+/// The level's settings for one image.
+fn edge_row(ui: &mut egui::Ui, key: &str, e: &mut EdgeSetting, line: &Profile) {
     ui.push_id(("profile.edge", key), |ui| {
         ui.horizontal(|ui| {
-            let speed = line.range().map_or(1.0, |(lo, hi)| ((hi - lo) / 300.0).max(1e-4));
+            let span = line.range().map_or(1.0, |(lo, hi)| hi - lo).max(1e-3);
+            let digits = (3.0 - span.log10().floor()).clamp(0.0, 6.0) as usize;
             for (name, x, about) in [("Base", &mut e.base, "The low value"), ("Peak", &mut e.peak, "The high value")] {
                 ui.label(name).on_hover_text(about);
-                ui.add(egui::DragValue::new(x).speed(speed).max_decimals(4));
+                ui.add(egui::DragValue::new(x).speed(span / 300.0).max_decimals(digits));
             }
             ui.add(egui::DragValue::new(&mut e.percent).range(1.0..=99.0).speed(0.2).max_decimals(0).suffix(" %")).on_hover_text("How far from what is around the structure (0) to the structure (100)");
             ui.selectable_value(&mut e.dark, false, "Bright").on_hover_text("The structure is brighter than what is around it");
@@ -418,10 +426,8 @@ fn edge_row(ui: &mut egui::Ui, key: &str, mut e: EdgeSetting, line: &Profile) ->
                     (e.base, e.peak) = (lo, hi);
                 }
             }
-            ui.strong(width(line, &e).text(&e)).on_hover_text(ABOUT_WIDTH);
         });
     });
-    e
 }
 
 /// The values as tab-separated text: the distance, then a column per image (empty outside it).
@@ -452,10 +458,13 @@ fn ticks(lo: f64, hi: f64, n: f64) -> (Vec<f64>, usize) {
         return (Vec::new(), 0);
     }
     let ten = 10f64.powf(raw.log10().floor());
-    let step = ten * [1.0, 2.0, 5.0, 10.0].into_iter().find(|m| ten * m >= raw).unwrap_or(10.0);
-    let first = (lo / step).ceil() as i64;
-    let at = (first..first + 50).map(|k| k as f64 * step).take_while(|x| *x <= hi + step * 1e-6).collect();
-    (at, (-step.log10().floor()).max(0.0) as usize)
+    let at = |step: f64| {
+        let first = (lo / step).ceil() as i64;
+        (first..first + 200).map(|k| k as f64 * step).take_while(|x| *x <= hi + step * 1e-6).collect::<Vec<_>>()
+    };
+    // The largest steps that leave enough of them.
+    let step = ten * [10.0, 5.0, 2.0, 1.0].into_iter().find(|m| at(ten * m).len() as f64 >= (0.7 * n).round().max(2.0)).unwrap_or(1.0);
+    (at(step), (-step.log10().floor()).max(0.0) as usize)
 }
 
 /// One image's graph.
@@ -500,7 +509,7 @@ impl Plot {
         let font = FontId::proportional(10.0);
         let grid = Stroke::new(1.0, weak.gamma_multiply(0.25));
         painter.rect_filled(self.response.rect, 2.0, ui.visuals().extreme_bg_color);
-        let (at, digits) = ticks(self.values.0, self.values.1, (self.inner.height() / 30.0).max(2.0) as f64);
+        let (at, digits) = ticks(self.values.0, self.values.1, (self.inner.height() / 25.0).max(2.0) as f64);
         for v in at {
             let y = self.at(0.0, v).y;
             painter.hline(self.inner.x_range(), y, grid);
@@ -689,6 +698,7 @@ mod tests {
     #[test]
     fn round_numbers_on_the_axes() {
         assert_eq!(ticks(-3.0, 98.0, 3.0), (vec![0.0, 50.0], 0));
+        assert_eq!(ticks(2.8, 43.8, 2.0), (vec![20.0, 40.0], 0));
         assert_eq!(ticks(0.0, 1.0, 5.0), (vec![0.0, 0.2, 0.4, 0.6000000000000001, 0.8, 1.0], 1));
         assert!(ticks(1.0, 1.0, 3.0).0.is_empty());
     }

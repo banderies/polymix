@@ -149,6 +149,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "smooth_slices": ws.smooth,
             "colour_map": ws.state.as_ref().map(|s| s.colour_map.key()),
             "layout": ws.layout.key(),
+            "view_3d": ws.view3d_state(),
             "oblique_planes": ws.state.as_ref().and_then(|s| s.frames).map(|f| f.iter().map(|fr| json!({"right": vec3(fr[0].to_array(), 3), "down": vec3(fr[1].to_array(), 3), "normal": vec3(fr[2].to_array(), 3)})).collect::<Vec<_>>()),
             "mpr": ws.state.as_ref().map(|s| s.mpr || s.frames.is_some()),
             "slab": ws.state.as_ref().map(|s| json!({"mode": s.slab.mode.key(), "mm": s.slab.mm})),
@@ -591,6 +592,27 @@ pub fn actions() -> Vec<Action> {
             }),
         ),
         Action::new(
+            "view_3d",
+            "How the 3D view shows the volume, and from where",
+            json!({
+                "mode": arg::choice(&["mip", "volume", "surface"], "Maximum intensity projection, volume rendering (opacity rises across the window) or the first surface at the threshold"),
+                "threshold": arg::number("Surface: the threshold, in the image's values (until set, the window's centre)"),
+                "opacity": arg::number("Volume: opacity, 0.1–5 (1 at first)"),
+                "segments": arg::boolean("Show the segments"),
+                "smoothing": arg::integer("Smoothing of the segments' surfaces, 0–8"),
+                "planes": arg::boolean("Outline the slice planes and mark the crosshair"),
+                "yaw_deg": arg::number("Turn about the patient's long axis: 0 from in front, 90 from the patient's right (R)"),
+                "pitch_deg": arg::number("From above (positive) or below, −88 to 88"),
+                "zoom": arg::number("1: the whole volume; up to 40"),
+            }),
+        ),
+        Action::new(
+            "pick_3d",
+            "What is seen at a point of the 3D view (as a click there): its voxel, RAS position, value and what was hit; the crosshair and the slices go there",
+            json!({"x": arg::number("Across the 3D view, 0 (left) – 1 (right)"), "y": arg::number("Down the 3D view, 0 (top) – 1 (bottom)"), "move": arg::boolean("Move the crosshair there (default true)")}),
+        )
+        .required(&["x", "y"]),
+        Action::new(
             "overlay",
             "Show another image over this one, or compare the two: `choice` is a number or name from segmentation_state's overlay_choices (images of the Browser workspace's catalog overlapping this one; resampled onto this grid in the background: app_wait). compare: blend (see-through by opacity), wipe (the first left of a divider at `wipe` 0–1, the second right), toggle (one or the other: showing_second). remove: stop showing it",
             json!({
@@ -704,6 +726,12 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     }
     if action == "go_to" || action == "display" {
         return view(ws, action, a, &vol);
+    }
+    if action == "view_3d" {
+        return ws.view3d_act(a);
+    }
+    if action == "pick_3d" {
+        return ws.pick3d_act(&vol, a);
     }
     if action == "overlay" {
         return overlay(ws, a, vol, ctx);

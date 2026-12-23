@@ -30,7 +30,9 @@ const MAX_TEXELS: usize = 160_000_000;
 /// Edge (in texels) of the bricks whose value ranges and occupancy let rays skip empty space.
 const BRICK: usize = 8;
 /// Samples per texel along the ray.
-const RATE: f32 = 1.5;
+pub(crate) const RATE: f32 = 1.5;
+/// Opacity of the brightest voxel in Volume, at opacity 1.
+pub(crate) const OPACITY: f32 = 0.12;
 /// Samples per texel of a MIP while the view moves.
 const MOVING_MIP_RATE: f32 = 1.0;
 /// Pixels per texel from which a moving view is drawn at half size: below it, the rays of a
@@ -108,6 +110,8 @@ pub struct VolumeView3d {
     /// Something drawn over the view has the left button (a seed under the pointer, or
     /// dragged): the camera does not turn.
     pub held: bool,
+    /// Show the slice planes and the crosshair ([`crate::planes3d`]).
+    pub planes: bool,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -436,7 +440,7 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, planes: true, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
     }
 
     pub fn reset_camera(&mut self) {
@@ -457,7 +461,20 @@ impl VolumeView3d {
         ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1.0))
     }
 
-    fn camera(&self, vol: &LoadedVolume) -> Camera {
+    /// How the camera is turned (radians: about the patient's axis from in front of the face,
+    /// and up) and zoomed.
+    pub fn aim(&self) -> (f32, f32, f32) {
+        (self.yaw, self.pitch, self.zoom)
+    }
+
+    /// Turn and zoom the camera, as far as the mouse can.
+    pub fn set_aim(&mut self, yaw: f32, pitch: f32, zoom: f32) {
+        if yaw.is_finite() && pitch.is_finite() && zoom.is_finite() {
+            (self.yaw, self.pitch, self.zoom) = (yaw, pitch.clamp(-1.55, 1.55), zoom.clamp(0.1, 40.0));
+        }
+    }
+
+    pub(crate) fn camera(&self, vol: &LoadedVolume) -> Camera {
         let (c, r) = Self::bounds(vol);
         let fov = 30f32.to_radians();
         let dist = (r as f32 / (fov * 0.5).sin()) * 1.05 / self.zoom;
@@ -783,10 +800,9 @@ impl VolumeView3d {
         self.uniforms_from(&self.camera(vol), None, vol, state.window, labels, rect, bg, up)
     }
 
-    /// `vol` seen by `camera`, which is in `vol`'s own world, or in another that `placed` maps
-    /// to it.
-    #[allow(clippy::too_many_arguments)]
-    fn uniforms_from(&self, &(eye, target, up_dir, fov): &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
+    /// How far along the camera's axis the rays start and end: about `vol`, wherever `placed`
+    /// (the camera's world → its own) has it.
+    pub(crate) fn near_far(&(eye, target, _, _): &Camera, placed: Option<DMat4>, vol: &LoadedVolume) -> (f32, f32) {
         let (centre, r) = Self::bounds(vol);
         let dist = (eye - target).length();
         // Rays run from the near plane to the far one: about the volume, wherever it is.
@@ -800,6 +816,14 @@ impl VolumeView3d {
         };
         let near = (depth - r * 1.2).max(dist * 0.01);
         let far = (depth + r * 1.2).max(near * 1.01);
+        (near, far)
+    }
+
+    /// `vol` seen by `camera`, which is in `vol`'s own world, or in another that `placed` maps
+    /// to it.
+    #[allow(clippy::too_many_arguments)]
+    fn uniforms_from(&self, &(eye, target, up_dir, fov): &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
+        let (near, far) = Self::near_far(&(eye, target, up_dir, fov), placed, vol);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
         let view = glam::camera::rh::view::look_at_mat4(eye, target, up_dir);
         let inv_view_proj = (proj * view).inverse();
@@ -831,7 +855,7 @@ impl VolumeView3d {
             dims: [up.tex_dims[0] as f32, up.tex_dims[1] as f32, up.tex_dims[2] as f32, RATE],
             window: [norm(c - w * 0.5), norm(c + w * 0.5), norm(threshold), match self.mode { Mode3d::Mip => 0.0, Mode3d::Volume => 1.0, Mode3d::Surface => 2.0 }],
             // Opacity per sample, which stands for `stride` voxels along the ray.
-            labels: [if self.show_labels && labels.is_some() { 1.0 } else { 0.0 }, labels.map(|l| l.opacity.max(0.5)).unwrap_or(1.0), 0.12 * self.opacity * up.stride as f32, if vol.invert { 1.0 } else { 0.0 }],
+            labels: [if self.show_labels && labels.is_some() { 1.0 } else { 0.0 }, labels.map(|l| l.opacity.max(0.5)).unwrap_or(1.0), OPACITY * self.opacity * up.stride as f32, if vol.invert { 1.0 } else { 0.0 }],
             background: [bgc[0], bgc[1], bgc[2], 1.0],
             light: [light.x, light.y, light.z, 0.0],
             bricks: [nb[0] as f32, nb[1] as f32, nb[2] as f32, BRICK as f32],
@@ -862,6 +886,7 @@ impl VolumeView3d {
             }
             Mode3d::Mip => {}
         }
+        child.checkbox(&mut self.planes, "Planes").on_hover_text("The slice planes and the crosshair, outlined where they cut the volume");
         if has_labels {
             child.checkbox(&mut self.show_labels, "Segments");
             if self.show_labels {

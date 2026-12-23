@@ -12,11 +12,13 @@ pub(crate) struct Bench {
     /// The texts of the last frame, and where they stood.
     pub texts: Vec<(String, Rect)>,
     pub modifiers: Modifiers,
+    /// The lines and outlines of the last frame: the colour and where they start and end.
+    pub lines: Vec<(egui::Color32, [Pos2; 2])>,
 }
 
 impl Bench {
     pub fn new(ws: SegmentationWorkspace) -> Self {
-        let mut b = Self { ctx: egui::Context::default(), ws, texts: Vec::new(), modifiers: Modifiers::NONE };
+        let mut b = Self { ctx: egui::Context::default(), ws, texts: Vec::new(), lines: Vec::new(), modifiers: Modifiers::NONE };
         b.settle();
         b
     }
@@ -36,7 +38,9 @@ impl Bench {
             ws.views_ui(&mut ui.new_child(egui::UiBuilder::new().max_rect(views).id_salt("views")), None);
         });
         self.texts.clear();
+        self.lines.clear();
         out.shapes.iter().for_each(|s| texts(&s.shape, &mut self.texts));
+        out.shapes.iter().for_each(|s| lines(&s.shape, &mut self.lines));
     }
 
     /// Two frames without the mouse, for what is laid out by the one before; a click after them
@@ -112,6 +116,14 @@ fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
     match s {
         egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
         egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+        _ => {}
+    }
+}
+
+fn lines(s: &egui::Shape, out: &mut Vec<(egui::Color32, [Pos2; 2])>) {
+    match s {
+        egui::Shape::LineSegment { points, stroke } => out.push((stroke.color, *points)),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| lines(s, out)),
         _ => {}
     }
 }

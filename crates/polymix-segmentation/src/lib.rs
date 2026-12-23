@@ -32,6 +32,7 @@ pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
 mod vessels;
+mod view3d;
 
 use eframe::egui_wgpu;
 use effects::{Effect, Histogram, IslandOp, LogicalOp, Op, Outcome, Settings, SmoothMethod};
@@ -368,7 +369,7 @@ impl SegmentationWorkspace {
             error: None,
             state: None,
             views: PLANES.map(SliceView::new),
-            view3d: VolumeView3d::new(),
+            view3d: view3d::remembered(storage),
             crosshair: true,
             info: storage.filter(|_| !polymix_workspace::scripted()).and_then(|s| s.get_string("segmentation.info")).is_none_or(|v| v != "off"),
             crosshair_2d: None,
@@ -1442,6 +1443,7 @@ impl SegmentationWorkspace {
             // Counts and positions only: never patients' names.
             "seg.log" => self.log(arg),
             "seg.ruler" | "seg.profile" | "seg.profile.edge" => self.profile_step(cmd, arg),
+            "seg.pick3d" | "seg.planes3d" | "seg.view3d" => self.view3d_step(cmd, arg),
             // Two scans. seg.scan2:<part of a name> opens it as scan 2; seg.switch[:1|2] brings
             // a scan into the views; seg.fade:<0–1>; seg.pose:<turn R,A,S °>,<shift R,A,S mm>
             // [,<scale %>]; seg.pick:<scan 1|2>,<segment index | v (visible)>;
@@ -1989,6 +1991,8 @@ impl SegmentationWorkspace {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if let Some(m) = self.points.mouse_hint() {
                     m
+                } else if over_3d && !self.clicks_in_3d() {
+                    "Click: go there · Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if over_3d {
                     "Left drag: rotate · Right drag: pan · Middle drag or wheel: zoom · Double-click: fill the view area / back to four views"
                 } else if self.vessels.placing {
@@ -2205,7 +2209,7 @@ impl SegmentationWorkspace {
         view3d.held = self.points.in_3d();
         let (aim, mut over_3d) = (self.points.aim_3d(&ctx), None);
         let (mut picked, mut stroking, mut clicked) = (None, false, false);
-        let mut cut_3d = None;
+        let (mut cut_3d, mut went) = (None, None);
         if rect.is_positive() {
             let r3 = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| view3d.ui_with(ui, render_state, vol, state, labels3d.as_ref(), over)).inner;
             let on_point = aim.and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
@@ -2216,6 +2220,7 @@ impl SegmentationWorkspace {
             let command = ui.input(|i| i.modifiers.command);
             stroking = paints && command && r3.dragged_by(egui::PointerButton::Primary);
             clicked = r3.clicked() && !r3.double_clicked();
+            went = r3.interact_pointer_pos().filter(|_| !command);
             if stroking || clicked {
                 picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
             }
@@ -2260,7 +2265,12 @@ impl SegmentationWorkspace {
             ctx.request_repaint();
         }
         self.input_3d(vol, effect, picked, stroking, clicked, &ctx);
+        if let Some(p) = went.filter(|_| clicked && !self.clicks_in_3d()) {
+            self.go_to_seen(vol, rect, p);
+            ctx.request_repaint();
+        }
         if rect.is_positive() {
+            self.paint_planes_3d(ui, vol, rect);
             self.paint_points_3d(ui, vol, rect);
             // The centerline, over it (it goes with the rest of what is drawn over the images).
             if self.info {
@@ -2351,6 +2361,7 @@ impl Workspace for SegmentationWorkspace {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("segmentation.look", self.look.look.key().to_string());
         storage.set_string("segmentation.info", if self.info { "on" } else { "off" }.to_string());
+        storage.set_string("segmentation.planes3d", if self.view3d.planes { "on" } else { "off" }.to_string());
     }
 
     fn title(&self) -> String {

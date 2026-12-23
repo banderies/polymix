@@ -1,0 +1,446 @@
+//! What is seen under the pointer in the 3D view, and where: the point a click there goes to.
+//! It follows the ray the picture was made with (`shaders/volume3d.wgsl`), sampled as the
+//! picture is.
+
+use crate::oblique::placed_value;
+use crate::render3d::{Mode3d, Over, VolumeView3d, OPACITY, RATE};
+use crate::slice_view::{LabelOverlay, ViewState};
+use egui::{Pos2, Rect};
+use glam::{DMat4, DVec3, DVec4};
+use mm_volume::load::LoadedVolume;
+
+/// A sample more see-through than this is not drawn (as in the shader).
+const FAINTEST: f64 = 0.002;
+/// The least a structure must add to a pixel to be seen there.
+const SEEN: f64 = 0.05;
+/// The share of a pixel that a structure in front of brighter or thicker ones must give for a
+/// click to go to it: a bright vessel two voxels thick gives about twice that.
+const SHARE: f64 = 0.1;
+
+/// What a click hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// A shown segment (its label).
+    Segment(u8),
+    /// The surface at the threshold, or a face cut through it.
+    Surface,
+    /// The structure that gives the pixel most of what is seen (Volume).
+    Opacity,
+    /// The brightest value behind the pixel (MIP).
+    Brightest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picked {
+    /// Voxel coordinates of the volume in the view.
+    pub voxel: DVec3,
+    pub hit: Hit,
+    /// In the other scan, faded over this one.
+    pub other: bool,
+    /// How far from the camera it lies.
+    pub depth_mm: f64,
+}
+
+/// A line of sight through a volume.
+pub(crate) struct Ray {
+    /// Voxel coordinates `a + d · t`, from `t0` to `t1`.
+    pub a: DVec3,
+    pub d: DVec3,
+    pub t0: f64,
+    pub t1: f64,
+    /// It starts on a face cut through the volume.
+    pub cap: bool,
+}
+
+impl Ray {
+    fn at(&self, t: f64) -> DVec3 {
+        self.a + self.d * t
+    }
+}
+
+/// What is looked at: a volume with how it is shown, and where it lies (the view's world → its
+/// own).
+struct Scene<'a> {
+    vol: &'a LoadedVolume,
+    window: (f64, f64),
+    labels: Option<&'a LabelOverlay<'a>>,
+    placed: Option<DMat4>,
+}
+
+impl VolumeView3d {
+    /// The line of sight through `p` in the view drawn in `rect`, where it passes through `vol`
+    /// (placed as [`Self::uniforms_from`] has it) on the inner side of every one of `planes`
+    /// (in the view's world: kept where `n · x + w` is not negative).
+    pub(crate) fn ray(&self, vol: &LoadedVolume, viewed: &LoadedVolume, placed: Option<DMat4>, planes: &[DVec4], rect: Rect, p: Pos2) -> Option<Ray> {
+        let camera = self.camera(viewed);
+        let (eye, target, up, fov) = camera;
+        let (near, far) = Self::near_far(&camera, placed, vol);
+        let (eye, target) = (eye.as_dvec3(), target.as_dvec3());
+        let forward = (target - eye).normalize();
+        let right = forward.cross(up.as_dvec3()).normalize();
+        let high = (fov as f64 * 0.5).tan();
+        let wide = high * (rect.width() / rect.height().max(1.0)).max(1e-3) as f64;
+        let x = ((p.x - rect.min.x) / rect.width().max(1.0) * 2.0 - 1.0) as f64;
+        let y = (1.0 - (p.y - rect.min.y) / rect.height().max(1.0) * 2.0) as f64;
+        // (A millimetre along it is one towards the target.)
+        let towards = forward + right * (x * wide) + right.cross(forward) * (y * high);
+        let (from, to) = (eye + towards * near as f64, eye + towards * far as f64);
+        let to_voxel = vol.geometry.matrix().inverse() * placed.unwrap_or(DMat4::IDENTITY);
+        let a = to_voxel.transform_point3(from);
+        let d = to_voxel.transform_point3(to) - a;
+        let (mut t0, mut t1) = (0f64, 1f64);
+        for k in 0..3 {
+            let (lo, hi) = (-0.5, vol.dims[k] as f64 - 0.5);
+            if d[k].abs() < 1e-12 {
+                if a[k] < lo || a[k] > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (u, v) = ((lo - a[k]) / d[k], (hi - a[k]) / d[k]);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+        let mut cap = false;
+        for n in planes {
+            let (f, g) = (n.dot(from.extend(1.0)), n.dot(to.extend(1.0)));
+            if f < 0.0 && g < 0.0 {
+                return None;
+            }
+            if (f < 0.0) != (g < 0.0) {
+                let t = f / (f - g);
+                if f < 0.0 && t > t0 {
+                    (t0, cap) = (t, true);
+                } else if g < 0.0 {
+                    t1 = t1.min(t);
+                }
+            }
+        }
+        (t0 < t1).then_some(Ray { a, d, t0, t1, cap })
+    }
+
+    /// What is seen at `p` in the view drawn in `rect`: a shown segment before the image; the
+    /// image as the mode shows it. With another scan faded over this one, the one that shows
+    /// more is looked at first; what is found there is given in this one's voxel coordinates.
+    pub fn pick_at(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, over: Option<&Over>, rect: Rect, p: Pos2) -> Option<Picked> {
+        let planes: Vec<DVec4> = Vec::new();
+        let own = Scene { vol, window: state.window, labels, placed: None };
+        let other = over.filter(|o| o.opacity > 0.0).map(|o| (Scene { vol: o.volume, window: o.window, labels: o.labels.as_ref(), placed: Some(o.to_world) }, o.opacity));
+        let look = |s: &Scene| {
+            let ray = self.ray(s.vol, vol, s.placed, &planes, rect, p)?;
+            let (t, hit) = self.along(s, &ray)?;
+            let world = s.vol.geometry.world(ray.at(t));
+            let world = s.placed.map_or(world, |m| m.inverse().transform_point3(world));
+            let voxel = vol.geometry.matrix().inverse().transform_point3(world);
+            Some(Picked { voxel, hit, other: s.placed.is_some(), depth_mm: world.distance(self.camera(vol).0.as_dvec3()) })
+        };
+        match other {
+            Some((o, share)) if share >= 1.0 => look(&o),
+            Some((o, share)) if share >= 0.5 => look(&o).or_else(|| look(&own)),
+            Some((o, _)) => look(&own).or_else(|| look(&o)),
+            None => look(&own),
+        }
+    }
+
+    /// The first place along `ray` where what the pixel shows of `s` lies.
+    fn along(&self, s: &Scene, ray: &Ray) -> Option<(f64, Hit)> {
+        let vol = s.vol;
+        let n = ((ray.t1 - ray.t0) * ray.d.length() * RATE as f64).ceil().max(1.0) as usize;
+        let dt = (ray.t1 - ray.t0) / n as f64;
+        let labels = s.labels.filter(|l| self.show_labels && l.labels.len() == vol.voxel_count());
+        let segment = |x: DVec3| {
+            let l = labels?;
+            let [i, j, k] = [0, 1, 2].map(|a| x[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize);
+            let id = l.labels[vol.index(i, j, k)];
+            (id != 0 && l.colours.get(id as usize).is_some_and(|c| c.a() > 0)).then_some(id)
+        };
+        let value = |t: f64| placed_value(vol, ray.at(t), true) as f64;
+        let (lo, hi) = (s.window.0 - s.window.1 * 0.5, s.window.0 + s.window.1 * 0.5);
+        let grey = |v: f64| {
+            let g = ((v - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
+            if vol.invert { 1.0 - g } else { g }
+        };
+        let threshold = self.threshold.unwrap_or(s.window.0);
+        let mut brightest: Option<(f64, f64)> = None;
+        let mut volume = Runs::default();
+        for k in 0..n {
+            let t = ray.t0 + (k as f64 + 0.5) * dt;
+            if let Some(id) = segment(ray.at(t)) {
+                // (Not one the image in front leaves nothing of.)
+                if 1.0 - volume.seen >= SEEN {
+                    return Some((if k == 0 && ray.cap { ray.t0 } else { t }, Hit::Segment(id)));
+                }
+            }
+            let v = value(t);
+            if v.is_nan() {
+                volume.end();
+                continue;
+            }
+            match self.mode {
+                Mode3d::Mip => {
+                    if brightest.is_none_or(|(m, _)| v > m) {
+                        brightest = Some((v, t));
+                    }
+                }
+                Mode3d::Volume => {
+                    let g = grey(v);
+                    volume.add(t, g, (g * g * (OPACITY * self.opacity / RATE) as f64).clamp(0.0, 1.0));
+                    if volume.seen > 0.98 {
+                        break;
+                    }
+                }
+                Mode3d::Surface if v >= threshold => {
+                    if k == 0 {
+                        return Some((ray.t0, Hit::Surface));
+                    }
+                    // Between the last sample before it and this one.
+                    let (mut out, mut inside) = (t - dt, t);
+                    for _ in 0..12 {
+                        let m = 0.5 * (out + inside);
+                        if value(m) >= threshold { inside = m } else { out = m }
+                    }
+                    return Some((inside, Hit::Surface));
+                }
+                Mode3d::Surface => {}
+            }
+        }
+        match self.mode {
+            Mode3d::Mip => brightest.map(|(_, t)| (t, Hit::Brightest)),
+            Mode3d::Volume => volume.best().map(|t| (t, Hit::Opacity)),
+            Mode3d::Surface => None,
+        }
+    }
+}
+
+/// The structures a Volume ray goes through: stretches of samples that are drawn, with what is
+/// not drawn between them.
+#[derive(Default)]
+struct Runs {
+    /// How much of the pixel is covered so far.
+    seen: f64,
+    /// Of each: its samples (place and grey level), and how much of the pixel it gives.
+    runs: Vec<(Vec<(f64, f64)>, f64)>,
+    open: bool,
+}
+
+impl Runs {
+    fn add(&mut self, t: f64, grey: f64, opacity: f64) {
+        if opacity <= FAINTEST {
+            self.open = false;
+            return;
+        }
+        if !std::mem::replace(&mut self.open, true) {
+            self.runs.push((Vec::new(), 0.0));
+        }
+        let gives = (1.0 - self.seen) * opacity;
+        self.seen += gives;
+        if let Some((samples, sum)) = self.runs.last_mut() {
+            samples.push((t, grey));
+            *sum += gives;
+        }
+    }
+
+    fn end(&mut self) {
+        self.open = false;
+    }
+
+    /// Where the structure starts that a click means: the first that gives a fair share of the
+    /// pixel and is not a mere haze before a much brighter one, or else the one that gives most.
+    /// Within it, the first place half as bright as it gets.
+    fn best(&self) -> Option<f64> {
+        let peak = |r: &(Vec<(f64, f64)>, f64)| r.0.iter().map(|s| s.1).fold(0.0, f64::max);
+        let most = self.runs.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let run = self.runs.iter().find(|r| r.1 >= SHARE && peak(r) >= 0.5 * peak(most)).unwrap_or(most);
+        if run.1 < SEEN {
+            return None;
+        }
+        let half = 0.5 * peak(run);
+        run.0.iter().find(|s| s.1 >= half).map(|s| s.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{vec2, Color32};
+    use mm_volume::geometry::Geometry;
+    use std::sync::Arc;
+
+    const RECT: Rect = Rect { min: Pos2 { x: 30.0, y: 20.0 }, max: Pos2 { x: 430.0, y: 320.0 } };
+
+    /// A volume of 1 mm voxels whose values are `f` of their place, looked at from in front (the
+    /// camera towards −A), window 0 to 100.
+    fn scene(dims: [usize; 3], f: impl Fn(DVec3) -> f64) -> (LoadedVolume, ViewState, VolumeView3d) {
+        let g = Geometry::from_axes([dims[0], dims[1], dims[2], 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let at = |k: usize| DVec3::new((k % dims[0]) as f64, (k / dims[0] % dims[1]) as f64, (k / (dims[0] * dims[1])) as f64);
+        let values = (0..dims.iter().product()).map(|k| f(at(k)) as f32).collect();
+        let vol = LoadedVolume::from_values("t", dims, values, g);
+        let mut state = ViewState::new(&vol);
+        state.window = (50.0, 100.0);
+        let mut view = VolumeView3d::new();
+        view.set_aim(0.0, 0.0, 1.0);
+        (vol, state, view)
+    }
+
+    fn pick(s: &(LoadedVolume, ViewState, VolumeView3d), labels: Option<&LabelOverlay>, p: Pos2) -> Option<Picked> {
+        s.2.pick_at(&s.0, &s.1, labels, None, RECT, p)
+    }
+
+    /// Between `lo` and `hi` along A.
+    fn slab(y: f64, lo: f64, hi: f64) -> bool {
+        y >= lo - 0.01 && y <= hi + 0.01
+    }
+
+    #[test]
+    fn volume_goes_to_a_small_vessel_in_front_of_a_thick_bright_one() {
+        // (From in front: the tube at A 28 to 30, then nothing, then bone behind.)
+        for (tube, bone) in [(100.0, 100.0), (70.0, 100.0), (100.0, 60.0)] {
+            let s = scene([32, 40, 32], |p| if slab(p.y, 28.0, 30.0) && (p.x - 15.0).abs() < 2.5 { tube } else if p.y <= 16.0 { bone } else { 0.0 });
+            let hit = pick(&s, None, RECT.center()).expect("the tube");
+            assert!(hit.voxel.y > 27.0 && hit.voxel.y < 31.5, "{tube} before {bone}: {hit:?}");
+            assert_eq!(hit.hit, Hit::Opacity);
+            // Beside it: the bone.
+            let beside = s.2.project(&s.0, RECT, DVec3::new(26.0, 16.0, 16.0)).unwrap();
+            let hit = pick(&s, None, beside).expect("the bone");
+            assert!((hit.voxel.y - 16.5).abs() < 1.2, "{hit:?}");
+        }
+    }
+
+    #[test]
+    fn volume_passes_through_what_is_not_drawn_and_through_haze() {
+        // Tissue too see-through to be drawn (grey 0.15), and one just visible (0.2), up to the
+        // vessel itself.
+        for haze in [15.0, 20.0] {
+            let s = scene([32, 220, 32], |p| if slab(p.y, 40.0, 46.0) { 100.0 } else if p.y > 46.0 { haze } else { 0.0 });
+            let hit = pick(&s, None, RECT.center()).expect("the vessel");
+            assert!((hit.voxel.y - 46.5).abs() < 1.5, "through {haze}: {hit:?}");
+        }
+        // Nothing but what is not drawn: nothing.
+        let s = scene([32, 60, 32], |_| 15.0);
+        assert_eq!(pick(&s, None, RECT.center()), None);
+        // The opacity setting decides that, as in the picture.
+        let mut s = scene([32, 60, 32], |p| if slab(p.y, 20.0, 22.0) { 40.0 } else { 0.0 });
+        s.2.opacity = 5.0;
+        assert!(pick(&s, None, RECT.center()).is_some());
+        s.2.opacity = 0.2;
+        assert_eq!(pick(&s, None, RECT.center()), None);
+    }
+
+    #[test]
+    fn surface_is_found_between_the_voxels_and_mip_at_the_brightest() {
+        // Rising by 4 a voxel towards the back, from A 39 to 0.
+        let mut s = scene([32, 40, 32], |p| (39.0 - p.y) * 4.0);
+        s.2.mode = Mode3d::Surface;
+        for threshold in [30.0, 61.0, 99.5] {
+            s.2.threshold = Some(threshold);
+            let hit = pick(&s, None, RECT.center()).unwrap();
+            assert!((hit.voxel.y - (39.0 - threshold / 4.0)).abs() < 0.05 && hit.hit == Hit::Surface, "{hit:?}");
+            // (As far away as the camera is.)
+            let from = s.2.camera(&s.0).0.as_dvec3().distance(hit.voxel);
+            assert!((hit.depth_mm - from).abs() < 1e-3);
+        }
+        // Without one of its own: the window's centre.
+        s.2.threshold = None;
+        assert!((pick(&s, None, RECT.center()).unwrap().voxel.y - 26.5).abs() < 0.05);
+        s.2.mode = Mode3d::Mip;
+        let s = (s.0, s.1, s.2);
+        assert!(pick(&s, None, RECT.center()).unwrap().voxel.y < 0.8);
+        assert_eq!(pick(&s, None, RECT.min + vec2(1.0, 1.0)), None);
+    }
+
+    #[test]
+    fn an_inverted_image_is_picked_as_it_looks() {
+        // Dark on bright, shown bright on dark.
+        let mut s = scene([32, 40, 32], |p| if slab(p.y, 20.0, 25.0) { 0.0 } else { 100.0 });
+        s.0.invert = true;
+        let hit = pick(&s, None, RECT.center()).unwrap();
+        assert!((hit.voxel.y - 25.3).abs() < 1.2, "{hit:?}");
+    }
+
+    #[test]
+    fn what_is_picked_lies_under_the_pointer_in_every_mode() {
+        let mut s = scene([40, 40, 40], |p| if p.distance(DVec3::splat(19.5)) < 14.0 { 100.0 } else { 0.0 });
+        s.2.set_aim(0.7, 0.4, 1.8);
+        for mode in Mode3d::ALL {
+            s.2.mode = mode;
+            for by in [vec2(0.0, 0.0), vec2(60.0, -35.0), vec2(-80.0, 20.0)] {
+                let p = RECT.center() + by;
+                let hit = pick(&s, None, p).unwrap();
+                assert!(s.2.project(&s.0, RECT, hit.voxel).unwrap().distance(p) < 0.5, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn segments_first_unless_hidden_from_sight() {
+        let mut s = scene([32, 40, 32], |p| if slab(p.y, 30.0, 34.0) { 60.0 } else { 0.0 });
+        let labels: Vec<u8> = (0..32 * 40 * 32).map(|k| if k / 32 % 40 < 16 { 3 } else { 0 }).collect();
+        let mut colours = vec![Color32::RED; 4];
+        let shown = LabelOverlay { labels: &labels, colours: &colours, opacity: 1.0, version: 1 };
+        for mode in Mode3d::ALL {
+            s.2.mode = mode;
+            let hit = pick(&s, Some(&shown), RECT.center()).unwrap();
+            // (A surface in front hides it.)
+            let want = if mode == Mode3d::Surface { Hit::Surface } else { Hit::Segment(3) };
+            assert_eq!(hit.hit, want, "{mode:?}");
+        }
+        s.2.mode = Mode3d::Volume;
+        s.2.opacity = 5.0;
+        s.1.window = (30.0, 60.0);
+        assert_eq!(pick(&s, Some(&shown), RECT.center()).unwrap().hit, Hit::Opacity, "nothing is left of it behind that");
+        s.2.opacity = 1.0;
+        s.2.show_labels = false;
+        assert_eq!(pick(&s, Some(&shown), RECT.center()).unwrap().hit, Hit::Opacity);
+        s.2.show_labels = true;
+        colours[3] = Color32::TRANSPARENT;
+        let hidden = LabelOverlay { labels: &labels, colours: &colours, opacity: 1.0, version: 1 };
+        assert_eq!(pick(&s, Some(&hidden), RECT.center()).unwrap().hit, Hit::Opacity);
+    }
+
+    /// With the other scan over this one, the one that shows more is picked, where it is placed.
+    #[test]
+    fn the_scan_that_shows_more_is_picked() {
+        let s = scene([32, 40, 32], |p| if slab(p.y, 28.0, 32.0) { 100.0 } else { 0.0 });
+        let (other, _, mut view) = scene([32, 40, 32], |p| if slab(p.y, 10.0, 14.0) { 1000.0 } else { 0.0 });
+        let other = Arc::new(other);
+        // This one's world → the other's: 3 mm further forward here than there, and turned.
+        let to_world = DMat4::from_rotation_z(0.1) * DMat4::from_translation(DVec3::new(0.0, -3.0, 0.0));
+        let mut look = |opacity: f32| {
+            let over = Over { view: &mut view, volume: &other, window: (500.0, 1000.0), labels: None, to_world, opacity };
+            s.2.pick_at(&s.0, &s.1, None, Some(&over), RECT, RECT.center()).map(|h| h.voxel)
+        };
+        for opacity in [0.0, 0.2] {
+            assert!((look(opacity).unwrap().y - 32.5).abs() < 1.0);
+        }
+        for opacity in [0.5, 0.8, 1.0] {
+            let there = to_world.transform_point3(look(opacity).unwrap());
+            assert!((there.y - 14.5).abs() < 1.0, "{there}");
+        }
+        // Where the one has nothing, the other is taken while it shows at all.
+        let mut dim = |opacity: f32| {
+            let over = Over { view: &mut view, volume: &other, window: (5000.0, 10.0), labels: None, to_world, opacity };
+            s.2.pick_at(&s.0, &s.1, None, Some(&over), RECT, RECT.center()).is_some()
+        };
+        assert!(dim(0.8) && !dim(1.0));
+    }
+
+    #[test]
+    fn planes_cut_the_line_of_sight() {
+        let s = scene([32, 40, 32], |_| 100.0);
+        let ray = |planes: &[DVec4]| s.2.ray(&s.0, &s.0, None, planes, RECT, RECT.center());
+        let whole = ray(&[]).unwrap();
+        assert!(!whole.cap && (whole.at(whole.t0).y - 39.5).abs() < 1e-6 && (whole.at(whole.t1).y + 0.5).abs() < 1e-6);
+        // Only what lies behind A 20.
+        let behind = DVec3::NEG_Y.extend(20.0);
+        let cut = ray(&[behind]).unwrap();
+        assert!(cut.cap && (cut.at(cut.t0).y - 20.0).abs() < 1e-6 && cut.t1 == whole.t1);
+        // And in front of A 10.
+        let cut = ray(&[behind, DVec3::Y.extend(-10.0)]).unwrap();
+        assert!((cut.at(cut.t1).y - 10.0).abs() < 1e-6);
+        // Nothing left.
+        assert!(ray(&[DVec3::Y.extend(-50.0)]).is_none());
+        assert!(ray(&[behind, DVec3::Y.extend(-30.0)]).is_none());
+        // A plane in front of the volume cuts nothing, and makes no face.
+        assert!(!ray(&[DVec3::NEG_Y.extend(45.0)]).unwrap().cap);
+    }
+}
