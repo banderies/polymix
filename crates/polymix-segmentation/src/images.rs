@@ -304,14 +304,35 @@ impl SegmentationWorkspace {
         Ok(format!("Point {} on scan {}", self.scans.points[n].len(), n + 1))
     }
 
+    /// Point number `k` of the scan in the views, put at the crosshair.
+    pub(crate) fn move_match_point(&mut self, k: usize) -> Result<String, String> {
+        let (Some(v), Some(s)) = (&self.volume, &self.state) else { return Err("No scan is open".into()) };
+        let n = self.scans.editing_second as usize;
+        let p = self.scans.points[n].get_mut(k).ok_or_else(|| format!("There is no point {} on scan {}", k + 1, n + 1))?;
+        *p = v.geometry.world(s.cursor);
+        Ok(format!("Moved point {} on scan {}", k + 1, n + 1))
+    }
+
+    /// Scan `n`'s points (0: scan 1) in voxels of the scan in the views, where the placement
+    /// puts them; none without a second scan.
+    pub(crate) fn match_points(&self, n: usize) -> Vec<DVec3> {
+        let Some(vol) = self.volume.as_ref().filter(|_| self.scans.other.is_some()) else { return Vec::new() };
+        let to_voxel = vol.geometry.matrix().inverse();
+        let map = if n == self.scans.editing_second as usize { to_voxel } else { to_voxel * self.scans.to_other_world().inverse() };
+        self.scans.points[n].iter().map(|p| map.transform_point3(*p)).collect()
+    }
+
     pub(crate) fn remove_match_point(&mut self, k: usize) -> Result<String, String> {
         if self.scans.points.iter().all(|p| k >= p.len()) {
             return Err(format!("There is no point {}", k + 1));
         }
+        let both = self.scans.points.iter().all(|p| k < p.len());
         for p in self.scans.points.iter_mut().filter(|p| k < p.len()) {
             p.remove(k);
         }
-        Ok(format!("Removed point {}", k + 1))
+        // (The ones after it have moved up: none stays selected in its place.)
+        self.points.forget();
+        Ok(format!("Removed point {}{}", k + 1, if both { " from both scans" } else { "" }))
     }
 
     /// Place scan 2 so its points lie on scan 1's (one undo step).
@@ -349,31 +370,35 @@ impl SegmentationWorkspace {
         })
     }
 
-    /// The matched points in the slice views: this scan's filled, the other's (where it is
-    /// placed) as rings.
+    /// The matched points in the slice views (see [`Self::paint_matches`]).
     pub(crate) fn paint_match_points(&self, ui: &egui::Ui, maps: &[ViewMap]) {
-        let Some(vol) = self.volume.as_ref().filter(|_| self.scans.other.is_some()) else { return };
-        let to_voxel = vol.geometry.matrix().inverse();
+        self.paint_matches(|v, draw| {
+            for m in maps {
+                let (at, d) = m.project(v);
+                if d.abs() <= crate::points::MATCH_ON_SLICE {
+                    draw(&ui.painter_at(m.rect), at);
+                }
+            }
+        });
+    }
+
+    /// Draw the matched points: this scan's filled, the other's (where it is placed) as rings.
+    /// `each` is given where one is (in voxels) and what draws it at a place on the screen.
+    pub(crate) fn paint_matches(&self, each: impl Fn(DVec3, &dyn Fn(&egui::Painter, egui::Pos2))) {
         let here = self.scans.editing_second as usize;
-        let from_other = self.scans.to_other_world().inverse();
-        for (n, points) in self.scans.points.iter().enumerate() {
-            let map = if n == here { to_voxel } else { to_voxel * from_other };
-            for (k, p) in points.iter().enumerate() {
-                let v = map.transform_point3(*p);
-                for m in maps {
-                    let (at, d) = m.project(v);
-                    if d.abs() > 1.5 {
-                        continue;
-                    }
-                    let painter = ui.painter_at(m.rect);
+        for n in [0, 1] {
+            for (k, p) in self.match_points(n).into_iter().enumerate() {
+                let (v, out) = if n == here { self.points.shown(crate::points::Set::Matches, k, p) } else { (p, 0.0) };
+                each(v, &|painter, at| {
                     if n == here {
+                        crate::points::ring(painter, at, 4.0, out);
                         painter.circle_filled(at, 4.0, POINT[n]);
                     } else {
                         painter.circle_stroke(at, 6.0, Stroke::new(1.5, POINT[n]));
                     }
                     let off = if n == here { egui::vec2(6.0, -4.0) } else { egui::vec2(8.0, 12.0) };
                     painter.text(at + off, egui::Align2::LEFT_BOTTOM, format!("{}", k + 1), egui::FontId::proportional(12.0), POINT[n]);
-                }
+                });
             }
         }
     }
@@ -460,7 +485,7 @@ impl SegmentationWorkspace {
         let n = [self.scans.points[0].len(), self.scans.points[1].len()];
         egui::CollapsingHeader::new(RichText::new("Match points").strong()).id_salt("segmentation.points").default_open(n != [0, 0]).show(ui, |ui| {
             let here = self.scans.editing_second as usize;
-            ui.weak("Mark the same landmarks in both scans, in the same order: click one in a view, Add, then switch scans and add its match. Three or more (best four, spread out) turn scan 2 as well as move it.");
+            ui.weak("Mark the same landmarks in both scans, in the same order: click one in a view, Add, then switch scans and add its match. Three or more (best four, spread out) turn scan 2 as well as move it. In a view, drag a point to move it in this scan; right-click it to delete it in both.");
             ui.horizontal(|ui| {
                 if ui.button(format!("Add point {} on scan {}", n[here] + 1, here + 1)).on_hover_text("At the crosshair, in the scan in the views").clicked() {
                     act = Some(self.add_match_point());
@@ -474,8 +499,8 @@ impl SegmentationWorkspace {
             egui::Grid::new("segmentation.points").num_columns(4).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
                 for k in 0..n[0].max(n[1]) {
                     let pair = [self.scans.points[0].get(k), self.scans.points[1].get(k)];
-                    if ui.add_enabled(pair[here].is_some(), egui::Button::new(format!("{}", k + 1)).small()).on_hover_text("Put the crosshair on it").clicked() {
-                        go = pair[here].copied();
+                    if ui.add_enabled(pair[here].is_some(), egui::Button::new(format!("{}", k + 1)).small()).on_hover_text("Put the crosshair on it and select it (Backspace deletes it in both scans)").clicked() {
+                        go = pair[here].copied().map(|p| (k, p));
                     }
                     ui.label(RichText::new(match pair {
                         [Some(_), Some(_)] => "both scans".to_string(),
@@ -492,8 +517,9 @@ impl SegmentationWorkspace {
                     ui.end_row();
                 }
             });
-            if let (Some(p), Some(v), Some(s)) = (go, &self.volume, &mut self.state) {
+            if let (Some((k, p)), Some(v), Some(s)) = (go, &self.volume, &mut self.state) {
                 s.cursor = v.geometry.matrix().inverse().transform_point3(p);
+                self.select_point(Some((crate::points::Set::Matches, k)));
             }
             if let Some(k) = remove {
                 act = Some(self.remove_match_point(k));
@@ -548,6 +574,9 @@ impl SegmentationWorkspace {
         }
         if let Some(k) = a.opt_usize("remove_point") {
             done.push(self.remove_match_point(k.checked_sub(1).ok_or("Points are counted from 1")?)?);
+        }
+        if let Some(k) = a.opt_usize("move_point") {
+            done.push(self.move_match_point(k.checked_sub(1).ok_or("Points are counted from 1")?)?);
         }
         if a.opt_bool("clear_points") == Some(true) {
             self.scans.points = Default::default();
@@ -708,5 +737,96 @@ pub(crate) mod tests {
         assert_eq!([ws.scans.points[0].len(), ws.scans.points[1].len()], [3, 3]);
         act(&mut ws, &ctx, "two_scans", json!({"clear_points": true})).unwrap();
         assert!(ws.scans.points.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn matched_points_are_moved_and_deleted_in_the_views() {
+        let ctx = egui::Context::default();
+        let (mut ws, truth) = two(&ctx);
+        ws.scans.set_pose(truth);
+        ws.running = None;
+        let frame = |ws: &mut SegmentationWorkspace, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ws.keys(ui.ctx());
+                ws.views_ui(ui, None)
+            });
+        };
+        let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let drag = |ws: &mut SegmentationWorkspace, button, from: egui::Pos2, to: egui::Pos2| {
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+            for e in [egui::Event::PointerMoved(from), press(from, true), egui::Event::PointerMoved(to), press(to, false)] {
+                frame(ws, vec![e]);
+            }
+            frame(ws, Vec::new());
+        };
+        let world = |ws: &SegmentationWorkspace, v: DVec3| ws.volume.as_ref().unwrap().geometry.world(v);
+        for second in [false, true] {
+            if ws.scans.editing_second != second {
+                ws.switch_scan().unwrap();
+            }
+            let (here, there) = (second as usize, !second as usize);
+            frame(&mut ws, Vec::new());
+            let c = ws.rects[0].center();
+            let (a, b, d, e) = (c + egui::vec2(-50.0, -20.0), c + egui::vec2(40.0, -20.0), c + egui::vec2(10.0, 50.0), c + egui::vec2(-20.0, 60.0));
+            let under = |ws: &mut SegmentationWorkspace, p| {
+                frame(ws, vec![egui::Event::PointerMoved(p)]);
+                let v = ws.hover.expect("over the image").1;
+                world(ws, v)
+            };
+            let [wa, wb, wd, we] = [a, b, d, e].map(|p| under(&mut ws, p));
+            // Two in this scan; the first one's match is a ring somewhere else in the view.
+            let across = ws.scans.to_other_world();
+            ws.scans.points[here] = vec![wa, wb];
+            ws.scans.points[there] = vec![across.transform_point3(we), across.transform_point3(we + (wb - wa))];
+            frame(&mut ws, Vec::new());
+            let theirs = ws.scans.points[there].clone();
+            let cursor = ws.state.as_ref().unwrap().cursor;
+            // A drag moves it in this scan, and nothing else.
+            drag(&mut ws, left, a, d);
+            let p = ws.scans.points.clone();
+            assert!(p[here][0].distance(wd) < 1e-6 && p[here][1] == wb && p[there] == theirs, "{second}: {p:?}");
+            assert_eq!((ws.state.as_ref().unwrap().cursor, ws.scans.pose), (cursor, truth), "{second}");
+            // A ring lets a click by, to the crosshair: its match is marked there.
+            drag(&mut ws, left, e, e);
+            let at = world(&ws, ws.state.as_ref().unwrap().cursor);
+            assert!(at.distance(we) < 1e-6 && ws.scans.points == p, "{second}: {at} for {we}");
+            // Backspace deletes the pair of the one clicked.
+            drag(&mut ws, left, b, b);
+            for pressed in [true, false] {
+                frame(&mut ws, vec![egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            }
+            assert_eq!((&ws.scans.points[here], &ws.scans.points[there]), (&p[here][..1].to_vec(), &p[there][..1].to_vec()), "{second}");
+            // So does a right click, on the ring too.
+            drag(&mut ws, right, e, e);
+            assert!(ws.scans.points.iter().all(Vec::is_empty), "{second}");
+            assert!(ws.message.as_ref().is_some_and(|m| m.0 == "Removed point 1 from both scans"), "{:?}", ws.message);
+            // Not while nothing is shown over the images.
+            ws.scans.points[here] = vec![wa];
+            ws.info = false;
+            frame(&mut ws, Vec::new());
+            drag(&mut ws, right, a, a);
+            assert_eq!(ws.scans.points[here], [wa]);
+            ws.info = true;
+            // In the 3D view, over what is seen there.
+            (ws.view3d.mode, ws.view3d.threshold) = (polymix_imaging::render3d::Mode3d::Surface, Some(-1e9));
+            frame(&mut ws, Vec::new());
+            let project = |ws: &SegmentationWorkspace| {
+                let v = ws.match_points(here)[0];
+                ws.view3d.project(ws.volume.as_ref().unwrap(), ws.rects[1], v).unwrap()
+            };
+            let (from, to) = (project(&ws), project(&ws) + egui::vec2(15.0, 10.0));
+            drag(&mut ws, left, from, to);
+            assert!(project(&ws).distance(to) < 3.0, "{second}: {:?} for {to:?}", project(&ws));
+            drag(&mut ws, right, to, to);
+            assert!(ws.scans.points[here].is_empty());
+        }
+        // Agents move one to the crosshair.
+        act(&mut ws, &ctx, "two_scans", json!({"add_point": true})).unwrap();
+        ws.state.as_mut().unwrap().cursor += DVec3::X;
+        let to = world(&ws, ws.state.as_ref().unwrap().cursor);
+        act(&mut ws, &ctx, "two_scans", json!({"move_point": 1})).unwrap();
+        assert_eq!(ws.scans.points[1], [to]);
+        assert!(act(&mut ws, &ctx, "two_scans", json!({"move_point": 2})).is_err());
     }
 }
