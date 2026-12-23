@@ -238,6 +238,56 @@ fn a_change_of_the_placement_and_its_undo_leave_the_vessel_followed() {
     }
 }
 
+/// Linked anew, the scan in use stays where the user took it, whatever vessel the other one was
+/// gone along before.
+#[test]
+fn linked_anew_the_scan_in_use_stays_though_the_other_ones_vessel_was_followed() {
+    let elsewhere = |rig: &mut Rig| {
+        let v = rig.state(1).cursor + DVec3::new(5.0, -4.0, 3.0);
+        rig.ws.state.as_mut().unwrap().cursor = v;
+        rig.idle(2);
+        rig.state(1).cursor
+    };
+    // Side by side switched on after a look at scan 2 alone.
+    let (mut rig, _) = rig();
+    rig.ws.set_side_by_side(false).unwrap();
+    rig.idle(2);
+    assert_eq!(rig.ws.in_use(), 1);
+    let v = elsewhere(&mut rig);
+    rig.ws.set_side_by_side(true).unwrap();
+    rig.idle(3);
+    assert!(rig.state(1).cursor.distance(v) < 0.51 && rig.apart() < 1e-6, "{} for {v}", rig.state(1).cursor);
+
+    // Not linked for a while, then linked and aligned again.
+    let (mut rig, _) = self::rig();
+    rig.ws.scans.pair.linked = false;
+    rig.idle(2);
+    let v = elsewhere(&mut rig);
+    rig.ws.scans.pair.linked = true;
+    rig.idle(2);
+    let ctx = rig.ctx.clone();
+    act(&mut rig.ws, &ctx, "two_scans", json!({"align_again": true})).unwrap();
+    rig.idle(3);
+    assert!(rig.state(1).cursor.distance(v) < 0.51 && rig.apart() < 1e-6, "{} for {v}", rig.state(1).cursor);
+
+    // The planes alone not linked, and straight in scan 2.
+    let (mut rig, _) = self::rig();
+    rig.ws.scans.pair.set_link("angle", false);
+    rig.idle(2);
+    rig.ws.straighten();
+    rig.idle(2);
+    let straight = rig.state(1).frames;
+    rig.ws.scans.pair.set_link("angle", true);
+    rig.idle(3);
+    let grid = polymix_imaging::grid_frames(rig.ws.volume.as_ref().unwrap());
+    let turned = |a: Option<[[DVec3; 3]; 3]>, b: Option<[[DVec3; 3]; 3]>| {
+        let of = |f: Option<[[DVec3; 3]; 3]>| f.unwrap_or(grid);
+        (0..3).map(|k| 1.0 - of(a)[k][2].dot(of(b)[k][2]).abs()).fold(0.0, f64::max)
+    };
+    let now = rig.state(1).frames;
+    assert!(turned(now, straight) < 1e-9, "{now:?} for {straight:?}");
+}
+
 /// Whether the planes follow is one setting for both scans, however they are shown afterwards.
 #[test]
 fn following_switched_off_stays_off_in_the_other_scan() {
