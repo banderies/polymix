@@ -137,7 +137,8 @@ impl SegmentationWorkspace {
         self.sync_path();
         let other = self.other_lumen().and_then(Result::ok);
         let readings = self.read_marks(&None);
-        let mut open = false;
+        let (mut open, mut along) = (false, self.vessel_shown());
+        let was = along;
         let title = match &self.vessels.result {
             Some(r) => format!("Centerline ({} branch{})", r.tree.branches.len(), if r.tree.branches.len() == 1 { "" } else { "es" }),
             None => "Centerline".into(),
@@ -249,6 +250,7 @@ impl SegmentationWorkspace {
                     None if v.align => "Not following now: press in the graph to start".into(),
                     None => "Only the crosshair goes along".into(),
                 });
+                crate::look::toggle(ui, &mut along, "Vessel view").on_hover_text("The vessel straightened, with its diameters under it, across the bottom of the views (V)");
             }
             self.marks_ui(ui);
             let Some(r) = &self.vessels.result else { return };
@@ -263,8 +265,11 @@ impl SegmentationWorkspace {
             }
         });
         // (Folded away, nothing would say that a tool of it is in use.)
-        if !open && self.vessels.marks.tool.is_some() {
+        if !open && self.vessels.marks.tool.is_some() && !self.vessel_shown() {
             self.vessels.marks.choose(None);
+        }
+        if along != was {
+            self.show_vessel(along);
         }
         if extract {
             self.extract_centerline(&ctx);
@@ -402,7 +407,7 @@ impl SegmentationWorkspace {
 
 /// The dashed lines of the narrowings in the graph: the reference diameter, from the narrow place
 /// to the places it was taken at.
-fn references(readings: &[Reading]) -> Vec<[(f64, f64); 2]> {
+pub(crate) fn references(readings: &[Reading]) -> Vec<[(f64, f64); 2]> {
     readings
         .iter()
         .filter_map(|r| {
@@ -414,7 +419,7 @@ fn references(readings: &[Reading]) -> Vec<[(f64, f64); 2]> {
         .collect()
 }
 
-fn lengths(readings: &[Reading]) -> Vec<[f64; 2]> {
+pub(crate) fn lengths(readings: &[Reading]) -> Vec<[f64; 2]> {
     readings.iter().filter(|r| matches!(r.found, Ok(Measured::Length(_)))).filter_map(|r| Some([r.places[0]?, r.places[1]?])).collect()
 }
 

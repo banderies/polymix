@@ -794,6 +794,20 @@ impl SegmentationWorkspace {
         Some(other.geometry.matrix().inverse() * self.scans.to_other_world() * vol.geometry.matrix())
     }
 
+    /// The other scan as it is shown over the one in the views, where the placement puts it.
+    pub(crate) fn other_over(&self) -> Option<Fusion> {
+        let (sc, to_voxel) = (&self.scans, self.other_to_voxel()?);
+        let (other, l) = (sc.other.as_ref()?, sc.look);
+        Some(Fusion {
+            opacity: if sc.editing_second { 1.0 - l.fade } else { l.fade },
+            compare: l.compare,
+            wipe: l.wipe,
+            showing: l.showing_second != sc.editing_second,
+            window: other.state.as_ref()?.window,
+            ..Fusion::placed(other.label(), other.volume.clone()?, to_voxel, l.colour_map)
+        })
+    }
+
     /// Show the other scan over the one in the views, where the placement puts it (each frame,
     /// before the toolbar and the views); not while the Overlay menu's image is shown.
     pub(crate) fn place_other(&mut self) {
@@ -803,10 +817,9 @@ impl SegmentationWorkspace {
             self.drop_ours();
             return;
         }
-        let to_voxel = self.other_to_voxel();
+        let f = self.other_over();
         let sc = &self.scans;
-        let (Some(other), Some(state)) = (sc.other.as_ref(), self.state.as_mut()) else { return };
-        let (Some(ov), Some(os), Some(to_voxel)) = (&other.volume, &other.state, to_voxel) else { return };
+        let (Some(f), Some(state)) = (f, self.state.as_mut()) else { return };
         let ours = state.fusion.as_ref().map(|f| sc.is_ours(f));
         if !sc.show {
             if ours == Some(true) {
@@ -817,15 +830,6 @@ impl SegmentationWorkspace {
         if ours == Some(false) {
             return;
         }
-        let l = sc.look;
-        let f = Fusion {
-            opacity: if sc.editing_second { 1.0 - l.fade } else { l.fade },
-            compare: l.compare,
-            wipe: l.wipe,
-            showing: l.showing_second != sc.editing_second,
-            window: os.window,
-            ..Fusion::placed(other.label(), ov.clone(), to_voxel, l.colour_map)
-        };
         if state.fusion.as_ref() != Some(&f) {
             state.fusion = Some(f);
         }
@@ -863,10 +867,10 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// The corners of the slice views: the images shown, by name (top), and the slider (bottom) that
-    /// fades between them. With two scans it goes from scan 1 to scan 2, whichever is in the
-    /// views.
-    pub(crate) fn view_corners(&mut self, ui: &mut egui::Ui, maps: &[polymix_imaging::ViewMap]) {
+    /// The images shown, by name, and how much each shows (0–1); and what the slider between them
+    /// stands at, when they are blended. With two scans it goes from scan 1 to scan 2, whichever
+    /// is in the views.
+    pub(crate) fn corner_names(&self) -> (Vec<(String, f32)>, Option<f32>) {
         let fusion = self.state.as_ref().and_then(|s| s.fusion.as_ref());
         let blended = fusion.is_some_and(|f| f.compare == Compare::Blend);
         let ours = fusion.is_some_and(|f| self.scans.is_ours(f));
@@ -875,7 +879,7 @@ impl SegmentationWorkspace {
             Compare::Wipe => 0.5,
             Compare::Toggle => f.showing as u8 as f32,
         });
-        let mut fade = if ours && self.scans.editing_second { 1.0 - shows } else { shows };
+        let fade = if ours && self.scans.editing_second { 1.0 - shows } else { shows };
         let mut names = Vec::new();
         if self.scans.other.is_some() {
             let (first, second) = self.scan_labels();
@@ -893,13 +897,28 @@ impl SegmentationWorkspace {
         if let Some(f) = fusion.filter(|_| !ours) {
             names.push((format!("+ {}", f.name), shows));
         }
+        (names, blended.then_some(fade))
+    }
+
+    /// The corners of the slice views: the images shown, by name (top), and the slider (bottom) that
+    /// fades between them.
+    pub(crate) fn view_corners(&mut self, ui: &mut egui::Ui, maps: &[polymix_imaging::ViewMap]) {
+        let (names, mut fade) = self.corner_names();
         let mut changed = false;
         for m in maps {
-            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: blended.then_some(&mut fade) });
+            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: fade.as_mut() });
         }
-        if !changed {
-            return;
+        if let Some(fade) = fade.filter(|_| changed) {
+            self.set_fade(fade);
+            ui.ctx().request_repaint();
         }
+    }
+
+    /// The slider between the images was moved to `fade`.
+    pub(crate) fn set_fade(&mut self, fade: f32) {
+        let fusion = self.state.as_ref().and_then(|s| s.fusion.as_ref());
+        // (Side by side there is none: the slider is that of the other scan over this one.)
+        let ours = fusion.map_or(self.side_by_side(), |f| self.scans.is_ours(f));
         if ours {
             self.scans.look.fade = fade;
         }
@@ -907,7 +926,6 @@ impl SegmentationWorkspace {
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             f.opacity = opacity;
         }
-        ui.ctx().request_repaint();
     }
 
     /// The Move tool's drags in the slice views: a left drag moves the other scan over this

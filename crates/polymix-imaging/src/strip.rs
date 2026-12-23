@@ -289,8 +289,6 @@ pub struct StripResponse {
     pub pressed: bool,
     /// The press that moved along turned into a window / level drag: back to where it was.
     pub undone: bool,
-    /// Clicked while the left button is a tool's: mm along.
-    pub clicked: Option<f64>,
     /// The wheel, in slices (positive = on; fractions of one too).
     pub scroll: f32,
     /// Turned about the vessel by this many degrees.
@@ -323,9 +321,8 @@ pub struct StripView {
 }
 
 impl StripView {
-    /// Show the picture of `img` on `grid` in the space left in `ui`. `left_free`: the left
-    /// button moves along the vessel (else it is a tool's).
-    pub fn ui(&mut self, ui: &mut egui::Ui, grid: &StripGrid, img: &StripImage, left_free: bool) -> StripResponse {
+    /// Show the picture of `img` on `grid` in the space left in `ui`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, grid: &StripGrid, img: &StripImage) -> StripResponse {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let turn_wheel = response.hovered() && ui.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.ctrl);
@@ -336,10 +333,10 @@ impl StripView {
             turn += (a.y - b.y) * TURN_PER_POINT;
         }
         let map = self.map(grid, rect);
-        let (pressed, undone) = self.press(ui, &response, left_free);
+        let (pressed, undone) = self.press(ui, &response);
         let along = |p: Pos2| map.at(p).0.clamp(0.0, grid.columns.len() as f64 * grid.px);
         // (A click that came and went between two frames too.)
-        let at = if self.scrubbing || (left_free && response.clicked() && !ui.input(|i| i.modifiers.alt)) { response.interact_pointer_pos() } else { None };
+        let at = if self.scrubbing || (response.clicked() && !ui.input(|i| i.modifiers.alt)) { response.interact_pointer_pos() } else { None };
         self.update(ui.ctx(), grid, img);
         self.paint(ui, &map, img);
         let key = (volume_id(img.vol), img.vol.range.0.to_bits(), img.vol.range.1.to_bits());
@@ -349,7 +346,6 @@ impl StripView {
             scrub: at.map(along),
             pressed,
             undone,
-            clicked: ev.clicked.filter(|_| !left_free).map(along),
             scroll: ev.wheel,
             turn,
             window: ev.window,
@@ -366,13 +362,13 @@ impl StripView {
 
     /// Follow the left button: whether it was pressed for moving along just now, and whether
     /// that has just become another gesture.
-    fn press(&mut self, ui: &egui::Ui, r: &egui::Response, left_free: bool) -> (bool, bool) {
+    fn press(&mut self, ui: &egui::Ui, r: &egui::Response) -> (bool, bool) {
         let (pressed, primary, others, alt) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.modifiers.alt));
         let was = self.scrubbing;
-        if pressed && r.is_pointer_button_down_on() && left_free && !others && !alt {
+        if pressed && r.is_pointer_button_down_on() && !others && !alt {
             self.scrubbing = true;
         }
-        self.scrubbing &= primary && !others && left_free;
+        self.scrubbing &= primary && !others;
         (self.scrubbing && !was, was && primary && others)
     }
 
@@ -737,11 +733,11 @@ mod tests {
     }
 
     /// One frame of `v` alone in a window of 600 × 200.
-    fn frame(ctx: &egui::Context, v: &mut StripView, g: &StripGrid, img: &StripImage, left_free: bool, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) -> StripResponse {
+    fn frame(ctx: &egui::Context, v: &mut StripView, g: &StripGrid, img: &StripImage, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) -> StripResponse {
         let mut out = None;
         events.insert(0, egui::Event::ModifiersChanged(modifiers));
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))), events, ..Default::default() };
-        let _ = ctx.run_ui(input, |ui| out = Some(v.ui(ui, g, img, left_free)));
+        let _ = ctx.run_ui(input, |ui| out = Some(v.ui(ui, g, img)));
         out.unwrap()
     }
 
@@ -756,49 +752,47 @@ mod tests {
         let g = StripGrid::lumen(&bend(), 0.0, 10.0, 0.7, SIDE).unwrap();
         let (ctx, mut v, img) = (egui::Context::default(), StripView::default(), image(&vol));
         let none = Modifiers::default();
-        let go = |v: &mut StripView, free: bool, e: Vec<egui::Event>, m: Modifiers| frame(&ctx, v, &g, &img, free, e, m);
-        go(&mut v, true, vec![], none);
-        let map = go(&mut v, true, vec![egui::Event::PointerMoved(Pos2::new(300.0, 100.0))], none).map;
+        let go = |v: &mut StripView, e: Vec<egui::Event>, m: Modifiers| frame(&ctx, v, &g, &img, e, m);
+        go(&mut v, vec![], none);
+        let map = go(&mut v, vec![egui::Event::PointerMoved(Pos2::new(300.0, 100.0))], none).map;
         // A press goes there at once, and a drag on from it.
         let (a, b) = (map.screen(10.0, 1.0), map.screen(20.0, 0.0));
-        let r = go(&mut v, true, button(a, Primary, true, none), none);
+        let r = go(&mut v, button(a, Primary, true, none), none);
         assert!(r.pressed && (r.scrub.unwrap() - 10.0).abs() < 1e-2);
-        let r = go(&mut v, true, vec![egui::Event::PointerMoved(b)], none);
+        let r = go(&mut v, vec![egui::Event::PointerMoved(b)], none);
         assert!(!r.pressed && (r.scrub.unwrap() - 20.0).abs() < 1e-2);
-        let r = go(&mut v, true, vec![egui::Event::PointerMoved(Pos2::new(3000.0, 0.0))], none);
+        let r = go(&mut v, vec![egui::Event::PointerMoved(Pos2::new(3000.0, 0.0))], none);
         assert!((r.scrub.unwrap() - g.columns.len() as f64 * g.px).abs() < 1e-6, "no farther than the end");
         // The right button too: window / level, and back to where it was.
-        let r = go(&mut v, true, button(b, Secondary, true, none), none);
+        let r = go(&mut v, button(b, Secondary, true, none), none);
         assert!(r.undone && r.scrub.is_none());
-        let r = go(&mut v, true, vec![egui::Event::PointerMoved(b + Vec2::new(9.0, 4.0))], none);
+        let r = go(&mut v, vec![egui::Event::PointerMoved(b + Vec2::new(9.0, 4.0))], none);
         assert!(!r.undone && r.scrub.is_none() && r.window == Some(Vec2::new(9.0, 4.0)));
-        go(&mut v, true, button(b, Secondary, false, none), none);
-        let r = go(&mut v, true, vec![egui::Event::PointerMoved(a)], none);
+        go(&mut v, button(b, Secondary, false, none), none);
+        let r = go(&mut v, vec![egui::Event::PointerMoved(a)], none);
         assert!(r.scrub.is_none(), "until the left one is let go too");
-        go(&mut v, true, button(a, Primary, false, none), none);
+        go(&mut v, button(a, Primary, false, none), none);
         // Wheel: along; with shift: about; with ⌘: closer.
         let wheel = |y: f32, modifiers| vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, y), phase: egui::TouchPhase::Move, modifiers, source: egui::MouseWheelSource::Wheel }];
-        let r = go(&mut v, true, wheel(2.0, none), none);
+        let r = go(&mut v, wheel(2.0, none), none);
         assert_eq!((r.scroll, r.turn), (2.0, 0.0));
-        let r = go(&mut v, true, wheel(1.0, Modifiers::SHIFT), Modifiers::SHIFT);
+        let r = go(&mut v, wheel(1.0, Modifiers::SHIFT), Modifiers::SHIFT);
         assert_eq!((r.scroll, r.turn), (0.0, 5.0));
         // ⌥ + drag upwards turns it, and does not go along.
-        let r = go(&mut v, true, button(a, Primary, true, Modifiers::ALT), Modifiers::ALT);
+        let r = go(&mut v, button(a, Primary, true, Modifiers::ALT), Modifiers::ALT);
         assert!(r.scrub.is_none());
-        go(&mut v, true, vec![egui::Event::PointerMoved(a - Vec2::new(0.0, 20.0))], Modifiers::ALT);
-        let r = go(&mut v, true, vec![egui::Event::PointerMoved(a - Vec2::new(0.0, 30.0))], Modifiers::ALT);
+        go(&mut v, vec![egui::Event::PointerMoved(a - Vec2::new(0.0, 20.0))], Modifiers::ALT);
+        let r = go(&mut v, vec![egui::Event::PointerMoved(a - Vec2::new(0.0, 30.0))], Modifiers::ALT);
         assert_eq!((r.turn, r.scrub), (5.0, None));
-        go(&mut v, true, button(a, Primary, false, Modifiers::ALT), Modifiers::ALT);
+        go(&mut v, button(a, Primary, false, Modifiers::ALT), Modifiers::ALT);
         // Right drag: pan.
-        go(&mut v, true, button(a, Secondary, true, none), none);
-        go(&mut v, true, vec![egui::Event::PointerMoved(a + Vec2::new(30.0, 10.0))], none);
-        let r = go(&mut v, true, button(a + Vec2::new(30.0, 10.0), Secondary, false, none), none);
+        go(&mut v, button(a, Secondary, true, none), none);
+        go(&mut v, vec![egui::Event::PointerMoved(a + Vec2::new(30.0, 10.0))], none);
+        let r = go(&mut v, button(a + Vec2::new(30.0, 10.0), Secondary, false, none), none);
         assert!((r.map.screen(10.0, 1.0) - a - Vec2::new(30.0, 10.0)).length() < 0.01 && r.scrub.is_none());
-        // The left button a tool's: a click says where.
+        // A click that came and went within a frame.
         let at = r.map.screen(12.0, 0.0);
-        let r = go(&mut v, false, button(at, Primary, true, none), none);
-        assert!(r.scrub.is_none() && r.clicked.is_none());
-        let r = go(&mut v, false, button(at, Primary, false, none), none);
-        assert!((r.clicked.unwrap() - 12.0).abs() < 1e-2);
+        let r = go(&mut v, [button(at, Primary, true, none), button(at, Primary, false, none)].concat(), none);
+        assert!((r.scrub.unwrap() - 12.0).abs() < 1e-2 && r.response.clicked());
     }
 }

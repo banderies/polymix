@@ -138,7 +138,7 @@ impl Vessels {
     }
 
     /// The starts a path to the tip of `branch` can have, and what they are called.
-    fn starts(&self, branch: usize) -> Vec<(PathStart, String)> {
+    pub fn starts(&self, branch: usize) -> Vec<(PathStart, String)> {
         let Some(tree) = self.result.as_ref().map(|r| &r.tree) else { return Vec::new() };
         let mut out = match tree.branches.get(branch).map(|b| b.parent) {
             Some(Some(_)) => vec![(PathStart::Junction, "where it branches off".to_string()), (PathStart::Root, "the start".into())],
@@ -196,7 +196,8 @@ impl SegmentationWorkspace {
         };
         let key = (r.id, v.start, v.branch);
         if v.path.as_ref().is_some_and(|p| p.key == key) {
-            return self.place_at_crosshair();
+            self.place_at_crosshair();
+            return self.carry_turn();
         }
         let old = v.path.take().map(|p| p.path.at(v.s).centre);
         let cursor = self.state.as_ref().map(|s| vol.geometry.world(s.cursor));
@@ -207,6 +208,7 @@ impl SegmentationWorkspace {
         v.seen = None;
         self.follow_path();
         self.place_at_crosshair();
+        self.carry_turn();
     }
 
     /// While the vessel is not followed, the place on the path is where the crosshair is: moved

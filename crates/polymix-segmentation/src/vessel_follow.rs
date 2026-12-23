@@ -37,6 +37,8 @@ struct Rest {
     local: [Frame; 3],
     set: [Frame; 3],
     cursor: DVec3,
+    /// How the vessel view was turned.
+    turn: f64,
 }
 
 /// `f` in the frame of the path at `at`.
@@ -50,9 +52,10 @@ impl Following {
         Self { across, local: frames.map(|f| local(&f, at)), set: frames, cursor, recentre: [true; 3], rest: None }
     }
 
-    /// Anew at `at`: the view most nearly across the vessel becomes its cross-section.
-    fn start(at: &PathFrame, cursor: DVec3) -> Self {
-        let (frames, across) = vessel_frames(at.tangent, at.u);
+    /// Anew at `at`: the view most nearly across the vessel becomes its cross-section. One of the
+    /// others shows the vessel as the vessel view has it, turned by `turn` (radians).
+    fn start(at: &PathFrame, cursor: DVec3, turn: f64) -> Self {
+        let (frames, across) = vessel_frames(at.tangent, at.dir(turn));
         Self::of(frames, across, at, cursor)
     }
 
@@ -104,7 +107,7 @@ impl SegmentationWorkspace {
             return;
         }
         let new = self.vessels.following.is_none();
-        let f = self.vessels.following.get_or_insert_with(|| Following::start(&at, cursor));
+        let f = self.vessels.following.get_or_insert_with(|| Following::start(&at, cursor, self.pane.turn_deg.to_radians()));
         (f.set, f.cursor, f.recentre) = (f.frames(&at), cursor, [true; 3]);
         self.put(new);
     }
@@ -124,6 +127,17 @@ impl SegmentationWorkspace {
         if turned && (self.stroke.is_some() || self.sketch.as_ref().is_some_and(|s| s.dragging)) {
             self.planes_moved();
         }
+    }
+
+    /// Turn the two views along the vessel followed by `angle` (radians) about it.
+    pub(crate) fn turn_following(&mut self, angle: f64) {
+        let v = &mut self.vessels;
+        let (Some(f), Some(p)) = (&mut v.following, &v.path) else { return };
+        for j in (0..3).filter(|j| *j != f.across) {
+            f.local[j] = polymix_imaging::oblique::rotated(f.local[j], DVec3::X, angle);
+        }
+        f.set = f.frames(&p.path.at(v.s));
+        self.put(false);
     }
 
     /// `n` voxels on along the vessel (towards the path's end; fractions of one too).
@@ -191,12 +205,18 @@ impl SegmentationWorkspace {
         // A drag taken back (the other button joined it) puts all of it back.
         if let Some(r) = f.rest.filter(|r| held && (r.set, r.cursor) == (now, st.cursor)) {
             (v.s, f.local, f.set, f.cursor) = (r.s, r.local, r.set, r.cursor);
+            self.pane.turn_deg = r.turn;
         }
         let at = p.path.at(v.s);
         if now != f.set {
             // (Against the vessel, not against the frame before: a slow turn is one too.)
             if now[f.across][2].dot(at.tangent).abs() < SAME - 1e-9 {
                 return self.stop_following("Stopped following the vessel: its cross-section was tilted");
+            }
+            // (The vessel view turns with the two views along the vessel.)
+            if let Some(j) = (0..3).find(|&j| j != f.across && now[j][2] != f.set[j][2]) {
+                let (a, b) = (f.set[j][2], now[j][2]);
+                self.pane.turn_by(a.cross(b).dot(at.tangent).atan2(a.dot(b)));
             }
             for j in (0..3).filter(|&j| now[j] != f.set[j]) {
                 f.local[j] = local(&now[j], &at);
@@ -214,7 +234,7 @@ impl SegmentationWorkspace {
             }
         }
         if !held {
-            f.rest = Some(Rest { s: v.s, local: f.local, set: f.set, cursor: f.cursor });
+            f.rest = Some(Rest { s: v.s, local: f.local, set: f.set, cursor: f.cursor, turn: self.pane.turn_deg });
         }
     }
 
@@ -320,6 +340,7 @@ impl SegmentationWorkspace {
                 let (a, b) = (frames[view][0], stored[0]);
                 let angle = a.cross(b).dot(at.tangent).atan2(a.dot(b));
                 frames = frames.map(|x| polymix_imaging::oblique::rotated(x, at.tangent, angle));
+                self.pane.turn_by(angle);
             }
             frames[view] = stored;
             f.local = frames.map(|x| local(&x, &at));
@@ -504,7 +525,7 @@ pub(crate) mod tests {
                 }
                 let vol = volume("a", [DVec3::X, DVec3::Y, DVec3::Z]);
                 let path = VesselPath::new(&line(&vol, &points, 1).tree.branches[0], 0.8).unwrap();
-                let f = Following::start(&path.at(0.0), DVec3::ZERO);
+                let f = Following::start(&path.at(0.0), DVec3::ZERO, 0.0);
                 let hand = |f: &Frame| f[0].cross(f[1]).dot(f[2]);
                 let (mut was, mut t) = (f.frames(&path.at(0.0)), path.at(0.0).tangent);
                 assert!(was[f.across][2].dot(t).abs() > SAME);

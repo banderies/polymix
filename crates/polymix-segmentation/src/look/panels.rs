@@ -552,6 +552,7 @@ impl SegmentationWorkspace {
                 }
                 (0..3).for_each(|k| self.fit_pair(k));
                 self.view3d.reset_camera();
+                self.pane.fit();
             }
             if !paired {
                 egui::ComboBox::from_id_salt("segmentation.look.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
@@ -563,6 +564,9 @@ impl SegmentationWorkspace {
                 });
             }
             self.pair_button(ui);
+            if !paired {
+                self.vessel_button(ui);
+            }
             polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.checkbox(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");

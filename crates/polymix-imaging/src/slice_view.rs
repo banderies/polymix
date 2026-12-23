@@ -911,7 +911,7 @@ impl Grid {
 /// Take the wheel events of this frame from the input (so the slice controls do not see
 /// them) and return them in notches. macOS turns Shift + wheel into a horizontal scroll, so
 /// either direction counts.
-pub(crate) fn take_wheel(ctx: &egui::Context) -> f32 {
+pub fn take_wheel(ctx: &egui::Context) -> f32 {
     ctx.input_mut(|i| {
         let mut notches = 0.0;
         for e in &i.raw.events {

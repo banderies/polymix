@@ -175,15 +175,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
             "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
         })),
-        "vessel_view": ws.vessels.path.as_ref().map(|p| json!({
-            "to_the_tip_of_branch": p.key.2 + 1,
-            "from": crate::vessel_path::start_key(p.key.1),
-            "at_mm": (!ws.vessels.away).then(|| round(ws.vessels.s, 2)),
-            "length_mm": round(p.path.length(), 2),
-            "following": ws.vessels.following.is_some(),
-            "measured_along": ws.vessels.marks.items.len(),
-            "cross_section_view": ws.across().map(|k| format!("{:?}", PLANES[k]).to_lowercase()),
-        })),
+        "vessel_view": vessel_view_json(ws),
         "comparison": ws.compare.result.as_ref().map(|r| json!({
             "reference": r.reference,
             "test": r.test_kind,
@@ -198,11 +190,26 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "message": ws.message.as_ref().map(|(text, error)| json!({"text": polymix_workspace::guard::scrub_paths(text), "error": error})),
         "maximized_view": ws.maximized.map(|k| match k {
             1 => "3d".to_string(),
+            crate::vessel_pane::FULL => "vessel".to_string(),
             k => format!("{:?}", PLANES[[0, 0, 1, 2][k.min(3)]]).to_lowercase(),
         }),
         "meshes_waiting_for_mesh_tab": ws.outbox.len(),
         "note": ws.volume.is_none().then_some("No volume loaded: the Volumes tab loads the volume selected in the Browser workspace when the tab is shown."),
     })
+}
+
+/// The vessel view as it is set, and the path along the centerline (null without one).
+fn vessel_view_json(ws: &SegmentationWorkspace) -> Value {
+    let mut v = ws.pane_json();
+    let p = ws.vessels.path.as_ref();
+    v["to_the_tip_of_branch"] = json!(p.map(|p| p.key.2 + 1));
+    v["from"] = json!(p.map(|p| crate::vessel_path::start_key(p.key.1)));
+    v["at_mm"] = json!(p.filter(|_| !ws.vessels.away).map(|_| round(ws.vessels.s, 2)));
+    v["length_mm"] = json!(p.map(|p| round(p.path.length(), 2)));
+    v["following"] = json!(ws.vessels.following.is_some());
+    v["measured_along"] = json!(ws.vessels.marks.items.len());
+    v["cross_section_view"] = json!(ws.across().map(|k| format!("{:?}", PLANES[k]).to_lowercase()));
+    v
 }
 
 /// The path shown along the centerline: distances along the vessel count from its start.
@@ -676,8 +683,8 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "vessel_view",
-            "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. Says where on the path the views are, and the diameter there",
-            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: junction with `branch`, otherwise as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it")}),
+            "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. show opens or closes the vessel view, a pane under the slices with the vessel straightened along that path (start at the left) and its diameters: turn_deg turns it about itself, across_mm is how much it shows across the vessel, scans shows two scans blended or one above the other (both). Says where on the path the views are, and the diameter there",
+            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: junction with `branch`, otherwise as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it"), "show": arg::boolean("Open or close the vessel view"), "turn_deg": arg::number("How the vessel is turned about itself, degrees (0: the head up at the path's start, or the front)"), "across_mm": arg::number("Shown across the vessel, mm (2–200)"), "scans": arg::choice(&["blended", "both"], "Two scans in the vessel view: blended, or scan 1 above scan 2")}),
         ),
         Action::new(
             "measure_along",
@@ -797,7 +804,7 @@ pub fn actions() -> Vec<Action> {
                 "crosshair": arg::boolean("Show the crosshair"),
                 "info": arg::boolean("Show what is written and drawn over the slice views (names, positions, directions, crosshair, measurements, opacity slider; the user's Space key)"),
                 "smooth_slices": arg::boolean("Interpolate the slices"),
-                "maximize": arg::choice(&["axial", "sagittal", "coronal", "3d", "none"], "The view filling the view area (none: all four)"),
+                "maximize": arg::choice(&["axial", "sagittal", "coronal", "3d", "vessel", "none"], "The view filling the view area (none: all of them; vessel: the vessel view, opened if it is not)"),
                 "colour_map": arg::choice(&polymix_imaging::ColourMap::ALL.map(|m| m.key()), "Colours of the image"),
                 "window_preset": arg::choice(&polymix_imaging::layers::CT_PRESETS.map(|p| p.0), "A CT window (Hounsfield units)"),
                 "slab": arg::choice(&polymix_imaging::SlabMode::ALL.map(|m| m.key()), "Thick slabs in the slice views: max (MIP), min (MinIP), mean, or off"),
@@ -1128,7 +1135,15 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             at_on_path(ws)
         }
         "vessel_view" => {
+            let shows = ws.pane_act(a)?;
+            // (Opened, closed and set without a centerline too.)
+            if ws.vessels.result.is_none() && shows && !["branch", "from", "at_mm", "follow"].iter().any(|k| a.has(k)) {
+                return Ok(format!("The vessel view is {}; there is no centerline to show in it yet: centerline first", if ws.vessel_shown() { "open" } else { "closed" }));
+            }
             choose_path(ws, a)?;
+            if let Some(deg) = a.opt_f64("turn_deg") {
+                ws.turn_vessel(deg);
+            }
             if let Some(on) = a.opt_bool("follow") {
                 ws.set_following(on);
             }
@@ -1794,7 +1809,11 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
     }
     if let Some(m) = a.opt_str("maximize") {
         ws.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == m);
+        if m == "vessel" {
+            ws.fill_vessel(true);
+        }
     }
+    let state = ws.state.as_mut().ok_or("No volume")?;
     if let Some(m) = a.opt_str("colour_map") {
         state.colour_map = polymix_imaging::ColourMap::ALL.into_iter().find(|x| x.key() == m).ok_or("unknown colour map")?;
     }

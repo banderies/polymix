@@ -191,7 +191,7 @@ impl Marks {
     }
 
     /// What the next click in the graph does.
-    fn hint(&self) -> Option<&'static str> {
+    pub fn hint(&self) -> Option<&'static str> {
         Some(match (self.tool?, self.pending.len(), self.open.is_some()) {
             (Kind::Narrowing, _, true) if self.selected != self.open => "Click a second normal place for the narrowing just made (not the one selected), or Esc to keep the one",
             (Kind::Narrowing, _, true) => "Click a second normal place, on the other side of the narrowing, or Esc to keep the one",
@@ -480,38 +480,42 @@ impl SegmentationWorkspace {
         Ok(format!("{} ({}){other}{warned}", x.text(), x.details(i)))
     }
 
+    /// The tools that measure along the vessel.
+    pub(crate) fn mark_tools(&mut self, ui: &mut egui::Ui) {
+        let label = self.vessels.result.as_ref().map(|r| r.label);
+        let here = self.vessels.path.as_ref().filter(|_| !self.vessels.away).map(|p| p.path.at(self.vessels.s).centre);
+        let m = &mut self.vessels.marks;
+        for (kind, text, hover) in [
+            (Kind::Narrowing, "Narrowing", "How narrow a place is against one or two normal places you choose: click the narrow place in the graph, then a normal one, then a second normal one if you like"),
+            (Kind::Length, "Length", "The length along the vessel between two places clicked in the graph, and the diameters between them"),
+        ] {
+            let mut on = m.tool == Some(kind);
+            if look::toggle(ui, &mut on, text).on_hover_text(hover).clicked() {
+                m.choose(on.then_some(kind));
+            }
+        }
+        if m.tool.is_some() && ui.add_enabled(here.is_some(), egui::Button::new("Here")).on_hover_text("Put the next point where the crosshair is along the vessel").on_disabled_hover_text("The crosshair is not in the vessel along this path").clicked() {
+            if let (Some(p), Some(label)) = (here, label) {
+                m.place(p, label);
+            }
+        }
+    }
+
     /// The tools and the list, under the graph. Without a centerline the list alone.
     pub(crate) fn marks_ui(&mut self, ui: &mut egui::Ui) {
         let other = self.other_lumen();
         let readings = self.read_marks(&other);
-        let label = self.vessels.result.as_ref().map(|r| r.label);
         let traced = self.vessels.path.is_some();
-        let here = self.vessels.path.as_ref().filter(|_| !self.vessels.away).map(|p| p.path.at(self.vessels.s).centre);
         let stale = self.vessels.result.as_ref().zip(self.seg.as_ref()).is_some_and(|(r, s)| r.version != s.version);
         let name = |l: u8| self.seg.as_ref().and_then(|s| s.index_of(l).map(|k| s.segments[k].name.clone())).unwrap_or_else(|| "a segment removed since".into());
         let names: Vec<String> = self.vessels.marks.items.iter().map(|i| name(i.label)).collect();
-        let m = &mut self.vessels.marks;
         if traced {
-            ui.horizontal(|ui| {
-                for (kind, text, hover) in [
-                    (Kind::Narrowing, "Narrowing", "How narrow a place is against one or two normal places you choose: click the narrow place in the graph, then a normal one, then a second normal one if you like"),
-                    (Kind::Length, "Length", "The length along the vessel between two places clicked in the graph, and the diameters between them"),
-                ] {
-                    let mut on = m.tool == Some(kind);
-                    if look::toggle(ui, &mut on, text).on_hover_text(hover).clicked() {
-                        m.choose(on.then_some(kind));
-                    }
-                }
-                if m.tool.is_some() && ui.add_enabled(here.is_some(), egui::Button::new("Here")).on_hover_text("Put the next point where the crosshair is along the vessel").on_disabled_hover_text("The crosshair is not in the vessel along this path").clicked() {
-                    if let (Some(p), Some(label)) = (here, label) {
-                        m.place(p, label);
-                    }
-                }
-            });
-            if let Some(h) = m.hint() {
+            ui.horizontal(|ui| self.mark_tools(ui));
+            if let Some(h) = self.vessels.marks.hint() {
                 look::hint(ui, h);
             }
         }
+        let m = &mut self.vessels.marks;
         let (mut remove, mut go, mut find) = (None, None, None);
         for (k, r) in readings.iter().enumerate() {
             // (One just made is read in the next frame.)

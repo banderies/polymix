@@ -444,6 +444,7 @@ impl SegmentationWorkspace {
         s.pose.to_cols_array().map(f64::to_bits).hash(&mut h);
         (s.measure.key(), s.image_params.search, s.image_params.max_turn_deg.to_bits()).hash(&mut h);
         s.points.iter().for_each(|p| hash_points(p, &mut h));
+        self.pane.hash(&mut h);
         Some(h.finish() | LIVE)
     }
 
@@ -502,6 +503,7 @@ impl SegmentationWorkspace {
                 "show": s.show,
                 "fade": s.look.fade,
             })),
+            "vessel_view": self.pane.json(),
         });
         Some(SavedWork { about, labels: scans.iter().map(|s| s.seg.label_blocks()).collect(), version, content: self.content(), unsaved: self.has_unsaved_work() })
     }
@@ -622,6 +624,8 @@ impl SegmentationWorkspace {
         let Some(mut first) = scans.next() else { return };
         self.exchange(&mut first);
         self.scans.other = scans.next().map(Box::new);
+        self.show_vessel(false);
+        self.pane = crate::vessel_pane::Pane::of(&work.about["vessel_view"]);
         let t = &work.about["two_scans"];
         if self.scans.other.is_some() {
             let s = &mut self.scans;
