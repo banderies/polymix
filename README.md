@@ -110,11 +110,19 @@ planes (**⌥ + drag** in a view turns the other two; *Straighten* puts them bac
 (plain, perpendicular, vertical, ratio), angles (three points, two lines, Cobb's), regions of
 interest (circle, ellipse, freehand, point, sphere, 3D freehand: area or volume, mean ± SD, min,
 max), and arrows, texts and circles. Drag to draw one (or click its points), drag its ends to change
-it, click it and press Backspace to delete it, right-click it for the rest.
+it, click it and press Backspace to delete it, right-click it for the rest. The graph of a distance
+(right-click it, or the graph button in the list of measurements) shows the values along it, one
+graph per image shown; the width at a level of your choice is measured when you tick it.
 
 The views name the images they show in their top left corner. **Space** (or *Info* in the toolbar)
 hides everything over the images (names, positions, crosshair, measurements, slider) and brings it
 back.
+
+**P** saves a picture of the view under the pointer, or of all the views when it is over none;
+**Shift+P** copies it. The camera in the toolbar has the choices (which view, *As shown* or *Image
+alone*, *Save as…*), and each view in Volumes has a camera of its own. Pictures leave out buttons
+and handles and go into *Polymix pictures* in the folder of the image, never over another file.
+With *Hide identifiers* on, names stay covered in them.
 
 *MPR* in the Volumes tab (the toolbar, the bar under each view, or **M**) works as in
 Visage: each view has a coloured frame and shows the other two planes as lines in their colours.
@@ -134,7 +142,10 @@ dragged, a histogram in the bottom left of the view shows the image's values wit
 over them. In the Volumes tab a **double-click** makes a view fill the view area, and
 another brings the four views back (**Fit** resets zoom and pan, **Auto** the window); in the
 Browser tab's thumbnail a double-click resets. In the 3D view, left drag rotates (left + right
-drag sets the window there too).
+drag sets the window there too), and a click brings the slices to what is seen there, unless a
+tool uses the click. *Planes* outlines the slices in it, and *Crop ▾* shows only what is in a box
+(typed, or by the dots on its sides), in the slab of a slice view, or on one side of a slice; the
+image itself stays whole.
 
 Each workspace is independent: if one runs into an internal error it stops on its own (its
 tab shows what happened, with a Restart button and a log in the data folder) and the
