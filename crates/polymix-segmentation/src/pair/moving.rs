@@ -24,8 +24,9 @@ impl SegmentationWorkspace {
                     self.scans.pair.moving = Some((n, k, p));
                     // (The placement's fields leave the undo step open meanwhile.)
                     self.scans.drag = Some((k, DVec3::ZERO));
-                    if shift && !self.scans.pair.links.angle {
-                        self.say("To turn a scan, link the plane angle first (Linked ▾): each shows its own slices now", true);
+                    if shift && !self.scans.pair.cut_alike() {
+                        let first = if self.scans.pair.linking() { "the plane angle first (Linked ▾)" } else { "the views first (L)" };
+                        self.say(format!("To turn a scan, link {first}: each is cut by planes of its own now"), true);
                     }
                 }
                 Some((m, j, from)) if (m, j) == (n, k) && from != p => {
@@ -51,7 +52,7 @@ impl SegmentationWorkspace {
         let k = crate::PLANES.iter().position(|p| *p == map.plane)?;
         let normal = map.oblique.map_or_else(|| grid_frames(vol)[k], |o| o.frame)[2];
         let centre = g.world(self.state.as_ref()?.shown());
-        crate::scans::turn_step(centre, normal, a, b).filter(|_| self.scans.pair.links.angle)
+        crate::scans::turn_step(centre, normal, a, b).filter(|_| self.scans.pair.cut_alike())
     }
 
     /// Place the scans as when the image of scan `n` moves by `step` (its world) under its
@@ -62,20 +63,21 @@ impl SegmentationWorkspace {
         }
         let pose = DMat4::from_translation(self.scans.pair.offset) * self.scans.pose;
         self.scans.adjust(if n == 1 { pose * step } else { step.inverse() * pose });
-        self.stay(1 - n);
+        self.stay(1 - n, step);
     }
 
     /// Scan `1 - still`'s views as the placement now has them, seen from scan `still`'s, which do
-    /// not change (not even to slices of its own, as [`Self::link`] would have them).
-    fn stay(&mut self, still: usize) {
+    /// not change (not even to slices of its own, as [`Self::link`] would have them). Not linked,
+    /// it stays cut as it is, and only moves: by `step` (its world).
+    fn stay(&mut self, still: usize, step: DMat4) {
         let pose = self.scans.pose;
         let pair = &mut self.scans.pair;
         (pair.offset, pair.strayed) = (DVec3::ZERO, false);
-        let (to, angle, rects) = (pair.to_other(still, pose), pair.links.angle, pair.rects[1 - still]);
+        let (to, angle, rects) = (pair.to_other(still, pose), pair.cut_alike(), pair.rects[1 - still]);
         let Some([a, b]) = self.sides() else { return };
         let (l, o) = if still == 0 { (a, b) } else { (b, a) };
         let cut = super::quick::cuts(&o);
-        let seen = [0, 1, 2].map(|k| rects[k].is_positive().then(|| o.views[k].sight(o.vol, o.state, rects[k])));
+        let seen = [0, 1, 2].map(|k| rects[k].is_positive().then(|| (o.views[k].sight(o.vol, o.state, rects[k]), o.views[k].map_now(o.vol, o.state, rects[k]))));
         if angle {
             let frames = l.state.frames.unwrap_or_else(|| grid_frames(l.vol)).map(|f| crate::scans::carried(f, &to));
             let own = l.state.frames.is_none() && same_grid(l.vol, o.vol, to) && same_planes(&frames, &grid_frames(o.vol), 1e-3);
@@ -84,9 +86,13 @@ impl SegmentationWorkspace {
         }
         o.state.cursor = carry(l.vol, l.state.shown(), o.vol, to);
         for (k, s) in seen.into_iter().enumerate() {
-            if let Some(s) = s {
-                o.views[k].look_at(o.vol, o.state, rects[k], s);
+            let Some((mut s, map)) = s else { continue };
+            if !angle {
+                // (On its own slices the crosshair is drawn in the middle of a voxel: the image goes
+                // with the pointer, not from voxel to voxel.)
+                s.cross = map.project(carry(o.vol, o.state.shown(), o.vol, step)).0 - rects[k].center();
             }
+            o.views[k].look_at(o.vol, o.state, rects[k], s);
         }
         let moved = super::quick::moved(&cut, &super::quick::cuts(&o));
         self.scans.pair.quick.led(1 - still, moved);
@@ -99,14 +105,27 @@ impl SegmentationWorkspace {
     /// undo, and the scan in use shows its own slices again.
     pub(super) fn end_move(&mut self, ctx: &egui::Context) {
         let held = ctx.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
-        if self.scans.pair.moving.is_none() || (held && self.moving()) {
-            return;
+        if self.scans.pair.moving.is_some() && !(held && self.moving()) {
+            self.drop_move();
+            ctx.request_repaint();
         }
-        self.scans.pair.moving = None;
-        self.scans.drag = None;
-        self.scans.adjusting = false;
-        self.scans.pair.stood = None;
-        ctx.request_repaint();
+    }
+
+    /// Before the views are drawn: a drag does not outlast a frame without them (one scan over the
+    /// other meanwhile, or another tab), where the button may have been let go unseen.
+    pub(super) fn end_move_unseen(&mut self, ctx: &egui::Context) {
+        let now = ctx.cumulative_frame_nr();
+        if now > std::mem::replace(&mut self.scans.pair.drawn_in, now) + 1 {
+            self.drop_move();
+        }
+    }
+
+    pub(super) fn drop_move(&mut self) {
+        if self.scans.pair.moving.take().is_some() {
+            self.scans.drag = None;
+            self.scans.adjusting = false;
+            self.scans.pair.stood = None;
+        }
     }
 }
 
@@ -276,17 +295,107 @@ mod tests {
 
     #[test]
     fn turning_needs_the_angle_linked() {
-        let mut rig = Rig::paired(PairLayout::Plane);
-        rig.ws.scans.pair.set_link("angle", false);
-        rig.ws.scans.move_tool = true;
-        rig.idle(2);
-        let (p, pose) = (beside_middle(&rig, 1, 0), rig.ws.scans.pose);
-        hold(&mut rig, true, p, vec2(-10.0, 20.0));
-        let_go(&mut rig, p + vec2(-10.0, 20.0));
-        assert!(rig.ws.scans.pose == pose && rig.ws.message.as_ref().unwrap().0.contains("link the plane angle"));
-        // Shifted, each on its own slices still.
-        hold(&mut rig, false, p, vec2(-10.0, 20.0));
-        let_go(&mut rig, p + vec2(-10.0, 20.0));
-        assert!(rig.ws.scans.pose != pose && rig.state(0).frames.is_none() && rig.state(1).frames.is_none());
+        for (what, say) in [("angle", "link the plane angle"), ("", "link the views")] {
+            let mut rig = Rig::paired(PairLayout::Plane);
+            if !rig.ws.scans.pair.set_link(what, false) {
+                rig.ws.scans.pair.linked = false;
+            }
+            rig.ws.scans.move_tool = true;
+            rig.idle(2);
+            let (p, pose, frames) = (beside_middle(&rig, 1, 0), rig.ws.scans.pose, rig.state(1).frames);
+            hold(&mut rig, true, p, vec2(-10.0, 20.0));
+            let_go(&mut rig, p + vec2(-10.0, 20.0));
+            assert!(rig.ws.scans.pose == pose && rig.ws.message.as_ref().unwrap().0.contains(say), "{:?}", rig.ws.message);
+            // Shifted, each cut as it was still.
+            hold(&mut rig, false, p, vec2(-10.0, 20.0));
+            let_go(&mut rig, p + vec2(-10.0, 20.0));
+            assert!(rig.ws.scans.pose != pose && rig.state(0).frames.is_none() && rig.state(1).frames == frames);
+        }
+    }
+
+    /// Not linked, each scan is cut by planes of its own: its own slices, or as it was turned.
+    #[test]
+    fn not_linked_the_image_dragged_is_cut_as_it_was() {
+        for (n, mpr) in [(0, false), (1, false), (0, true), (1, true)] {
+            let what = format!("scan {} dragged, mpr {mpr}", n + 1);
+            let mut rig = Rig::new(Look::Current);
+            let turn = DMat4::from_axis_angle(DVec3::new(0.1, 0.2, 1.0).normalize(), 0.6);
+            let pose = rig.ws.scans.pose * turn;
+            rig.ws.scans.set_pose(pose);
+            rig.ws.scans.pair.linked = false;
+            rig.ws.set_side_by_side(true).unwrap();
+            rig.ws.scans.pair.show(PairLayout::Columns, 0);
+            rig.idle(2);
+            if mpr {
+                for (n, angle) in [(0, 0.3), (1, -0.4)] {
+                    let vol = rig.ws.sides().unwrap()[n].vol.clone();
+                    let s = rig.state(n);
+                    (s.mpr, s.frames) = (true, Some(polymix_imaging::mpr::turned(grid_frames(&vol), 0, angle)));
+                }
+            }
+            rig.ws.scans.move_tool = true;
+            rig.idle(2);
+            let cut = [0, 1].map(|n| (rig.state(n).frames, rig.state(n).mpr, rig.state(n).resliced));
+            assert!(cut[0].0.is_some() == mpr && cut[1].0.is_some() == mpr);
+            let from = beside_middle(&rig, n, 0);
+            let still = rig.stood()[1 - n];
+            for by in [vec2(4.0, 0.0), vec2(31.0, -17.0)] {
+                let (w, pose) = (under(&mut rig, n, 0, from).0, rig.ws.scans.pose);
+                hold(&mut rig, false, from, by);
+                for let_go_too in [false, true] {
+                    if let_go_too {
+                        let_go(&mut rig, from + by);
+                    }
+                    assert!([0, 1].map(|n| (rig.state(n).frames, rig.state(n).mpr, rig.state(n).resliced)) == cut, "{what}");
+                    let at = drawn_at(&mut rig, n, 0, w);
+                    assert!(at.distance(from + by) < 0.1, "{what}: {at} for {}", from + by);
+                    assert!(rig.stood()[1 - n] == still && rig.ws.scans.pose != pose, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Let go where the views do not see it, a drag is over when they are back.
+    #[test]
+    fn a_drag_interrupted_does_not_go_on_by_itself() {
+        for (tab, still_down) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut rig = Rig::paired(PairLayout::Plane);
+            rig.ws.scans.move_tool = true;
+            rig.idle(2);
+            let (p, undo) = (beside_middle(&rig, 1, 0), rig.ws.scans.undo.len());
+            hold(&mut rig, false, p, vec2(20.0, 10.0));
+            let pose = rig.ws.scans.pose;
+            let away = |rig: &mut Rig, e: Event| {
+                if tab {
+                    // Another tab is shown.
+                    rig.time += 0.1;
+                    let _ = rig.ctx.run_ui(egui::RawInput { time: Some(rig.time), events: vec![e], ..Default::default() }, |_| {});
+                } else {
+                    rig.frame(vec![e]);
+                }
+            };
+            if !tab {
+                rig.key(Key::B);
+                assert!(!rig.ws.side_by_side() && rig.ws.scans.drag.is_none() && !rig.ws.scans.adjusting);
+            }
+            if !still_down {
+                away(&mut rig, press(p, false));
+            }
+            away(&mut rig, Event::PointerMoved(p - vec2(150.0, 90.0)));
+            if !tab {
+                rig.key(Key::B);
+            }
+            rig.idle(2);
+            rig.point(p - vec2(170.0, 90.0));
+            rig.idle(1);
+            assert!(rig.ws.side_by_side() && rig.ws.scans.pose == pose && rig.ws.scans.pair.moving.is_none(), "tab {tab}, down {still_down}");
+            if still_down {
+                let_go(&mut rig, p);
+            }
+            // The next is a drag as ever, and a step of its own.
+            hold(&mut rig, false, p, vec2(9.0, 5.0));
+            let_go(&mut rig, p + vec2(9.0, 5.0));
+            assert!(rig.ws.scans.pose != pose && rig.ws.scans.undo.len() == undo + 2);
+        }
     }
 }

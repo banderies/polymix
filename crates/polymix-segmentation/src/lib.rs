@@ -1975,13 +1975,24 @@ impl SegmentationWorkspace {
                 self.wants_choices = true;
             }
         }
-        menu.response.on_hover_text("Show another image over this one (fusion), or compare them (wipe, toggle): e.g. vesselness over the angiogram, or before / after N4");
+        let button = menu.response.on_hover_text("Show another image over this one (fusion), or compare them (wipe, toggle): e.g. vesselness over the angiogram, or before / after N4").rect;
+        // (In place of the button's arrow: the toolbar may be full, and would wrap for the moment
+        // the sign is there.)
         if self.overlay_loading() {
-            polymix_workspace::spinner(ui);
+            let at = egui::Rect::from_center_size(button.right_center() - egui::vec2(10.0, 0.0), egui::Vec2::splat(15.0));
+            ui.painter().rect_filled(at, 2.0, ui.visuals().widgets.inactive.weak_bg_fill);
+            let mut over = ui.new_child(egui::UiBuilder::new().max_rect(at));
+            over.spacing_mut().interact_size.y = at.height();
+            polymix_workspace::spinner(&mut over);
         }
         if let (Some(k), Some(vol)) = (pick, self.volume.clone()) {
             self.start_overlay(vol, k, ui.ctx());
         }
+    }
+
+    /// How high the texts at the bottom of the slice view of `plane` stand (points).
+    fn foot(&self, plane: Plane) -> f32 {
+        self.views.iter().find(|v| v.plane == plane).map_or(0.0, |v| v.foot())
     }
 
     /// Load overlay choice `k` (in the background) to show over `vol`.

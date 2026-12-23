@@ -319,7 +319,7 @@ impl Viewer {
             names.extend(state.fusion.as_ref().map(|f| (format!("+ {}", f.name), shows)));
             let mut fade = state.fusion.as_mut().filter(|f| f.compare == polymix_imaging::Compare::Blend).map(|f| &mut f.opacity);
             for m in &maps {
-                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut() });
+                layers::view_corner(ui, m.plane.label(), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut(), foot: self.views.iter().find(|v| v.plane == m.plane).map_or(0.0, |v| v.foot()) });
             }
         }
         pick

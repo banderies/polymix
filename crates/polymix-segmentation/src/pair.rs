@@ -19,7 +19,7 @@ mod pointer;
 mod quick;
 #[cfg(test)]
 mod narrow_tests;
-pub(crate) use acts::with_args;
+pub(crate) use acts::{sent_alone, with_args};
 
 /// What the scans are called over their views.
 pub(crate) const NAMES: [&str; 2] = ["Scan 1", "Scan 2"];
@@ -31,7 +31,7 @@ const NOT_IN_USE: Color32 = Color32::from_rgb(52, 53, 57);
 /// Between views, and between the scans.
 const GAP: f32 = 2.0;
 /// The width of each scan's name in the toolbar, whatever it is called.
-const NAME_WIDTH: f32 = 150.0;
+const NAME_WIDTH: f32 = 130.0;
 
 /// Which views of the two scans are shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -209,6 +209,8 @@ pub(crate) struct Pair {
     quick: quick::Quick,
     /// The Move tool's drag.
     moving: Option<moving::Moving>,
+    /// The frame the views were drawn in last.
+    drawn_in: u64,
     /// The scans these are.
     of: Option<[Weak<LoadedVolume>; 2]>,
     /// The press that made this scan the one in use is not the tool's, until the button is up.
@@ -243,6 +245,7 @@ impl Default for Pair {
             along: 0.0,
             quick: quick::Quick::default(),
             moving: None,
+            drawn_in: 0,
             of: None,
             swallow: false,
             drawn: false,
@@ -268,6 +271,11 @@ impl Pair {
 
     fn linking(&self) -> bool {
         self.linked && self.held.is_none()
+    }
+
+    /// Both are cut by the same planes.
+    fn cut_alike(&self) -> bool {
+        self.linking() && self.links.angle
     }
 
     /// Scan `n`'s world → the other's, as the views are kept: by the placement, and as far apart
@@ -342,6 +350,7 @@ impl SegmentationWorkspace {
         if !self.scans.pair.drawn || self.side_by_side() {
             return;
         }
+        self.drop_move();
         let pair = &mut self.scans.pair;
         (pair.drawn, pair.hover, pair.over, pair.widgets, pair.held, pair.swallow) = (false, None, None, Default::default(), None, false);
         let other = self.scans.other.as_mut().and_then(|o| Some((o.volume.as_ref()?, o.state.as_mut()?)));
@@ -359,6 +368,7 @@ impl SegmentationWorkspace {
         // A strip above each view, and its bar under it.
         self.scans.pair.rects = cells.slices.map(|s| s.map(|c| if c.is_positive() { Rect::from_min_max(c.min + vec2(0.0, STRIP), c.max - vec2(0.0, mpr::BAR)) } else { Rect::NOTHING }));
         self.scans.pair.drawn = true;
+        self.end_move_unseen(ui.ctx());
         (self.scans.pair.hover, self.scans.pair.over) = (None, None);
         self.press_other(ui.ctx());
         // (Only now: the press may have changed the scan in use, whose 3D view this is.)
@@ -539,6 +549,7 @@ impl SegmentationWorkspace {
         let n = self.in_use();
         let Some(source) = &self.source else { return };
         let mut names = vec![(format!("{} · {}", n + 1, source.label), if live { 1.0 } else { 0.35 })];
+        let feet: Vec<_> = maps.iter().map(|m| self.foot(m.plane)).collect();
         let mut fade = None;
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             let blended = f.compare == polymix_imaging::Compare::Blend;
@@ -546,8 +557,8 @@ impl SegmentationWorkspace {
             fade = blended.then_some(&mut f.opacity);
         }
         let mut changed = false;
-        for m in maps {
-            changed |= layers::view_corner(ui, &format!("{n} {}", m.plane.label()), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut() });
+        for (m, foot) in maps.iter().zip(feet) {
+            changed |= layers::view_corner(ui, &format!("{n} {}", m.plane.label()), m.rect, layers::Corner { names: &names, fade: fade.as_deref_mut(), foot });
         }
         if changed {
             ui.ctx().request_repaint();
@@ -570,7 +581,7 @@ impl SegmentationWorkspace {
         let fade = self.scans.look.fade;
         let names = [(format!("1 · {a}"), 1.0 - fade), (format!("2 · {b}"), fade)];
         let below = Rect::from_min_max(rect.min + vec2(0.0, 10.0), rect.max);
-        if layers::view_corner(ui, "3d", below, layers::Corner { names: &names, fade: Some(&mut self.scans.look.fade) }) {
+        if layers::view_corner(ui, "3d", below, layers::Corner { names: &names, fade: Some(&mut self.scans.look.fade), foot: 0.0 }) {
             ui.ctx().request_repaint();
         }
     }

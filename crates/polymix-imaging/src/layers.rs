@@ -540,13 +540,20 @@ pub struct Corner<'a> {
     pub names: &'a [(String, f32)],
     /// How much of the second image shows, while one is blended over the first.
     pub fade: Option<&'a mut f32>,
+    /// How high the texts at the view's bottom stand ([`crate::SliceView::foot`]): the slider goes
+    /// above them.
+    pub foot: f32,
 }
 
-/// Length of the opacity slider at most, and how far above the view's bottom it stands.
+/// Length of the opacity slider at most, how far above the view's bottom it stands at least, and
+/// above the texts there.
 const FADE_LENGTH: f32 = 110.0;
 const FADE_ABOVE: f32 = 26.0;
+const FADE_CLEAR: f32 = 4.0;
 /// How much room it takes above the texts at the bottom of a view.
 pub(crate) const FADE_ROOM: f32 = FADE_ABOVE + 2.0;
+/// How far from the view's left edge it and its value go at most.
+pub(crate) const FADE_REACH: f32 = 6.0 + FADE_LENGTH + 38.0;
 
 /// Write `text` at `at` with a dark shadow, to be read over any image. Where it stands.
 pub(crate) fn shadowed(painter: &egui::Painter, at: egui::Pos2, text: std::sync::Arc<egui::Galley>, colour: Color32) -> egui::Rect {
@@ -579,7 +586,7 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
     // Above the slice's position, clear of the names and of the patient's direction halfway
     // down the left edge; its value stands to the right.
     let length = FADE_LENGTH.min(view.width() - 60.0);
-    let rect = Rect::from_min_size(pos2(view.left() + 6.0, view.bottom() - FADE_ABOVE - 22.0), vec2(length, 22.0));
+    let rect = Rect::from_min_size(pos2(view.left() + 6.0, view.bottom() - FADE_ABOVE.max(corner.foot + FADE_CLEAR) - 22.0), vec2(length, 22.0));
     if length < 36.0 || rect.top() < (y + 4.0).max(view.center().y + 10.0) {
         return false;
     }
@@ -637,7 +644,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0))), events, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
                 let r = view.ui(ui, &vol, state, None, &crate::SliceOptions::default());
-                view_corner(ui, "t", r.map.rect, Corner { names: &names, fade: Some(fade) });
+                view_corner(ui, "t", r.map.rect, Corner { names: &names, fade: Some(fade), foot: 0.0 });
                 map = Some(r.map);
             });
             map.unwrap()
@@ -657,6 +664,45 @@ mod tests {
             assert_eq!((state.cursor, fade != before), (cursor, button == egui::PointerButton::Primary), "{button:?}");
             assert!(fade >= before, "right shows more");
             assert!(state.frames.is_none());
+        }
+    }
+
+    /// In a narrow view the position takes several lines: the slider stands above them all, and
+    /// where it always did while there is one.
+    #[test]
+    fn the_corner_slider_is_clear_of_the_texts_under_it() {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let g = Geometry::from_axes([60, 60, 60, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = LoadedVolume::from_values("t", [60; 3], vec![1.0; 216_000], g);
+        for (width, height, lines) in [(180.0, 155.0, 2), (110.0, 200.0, 3), (700.0, 320.0, 1)] {
+            let (ctx, mut state, mut view) = (egui::Context::default(), crate::ViewState::new(&vol), crate::SliceView::new(crate::PLANES[0]));
+            state.mpr = true;
+            state.slab.mode = SlabMode::Max;
+            state.fusion = Some(Fusion::new("o", vec![1.0; 216_000], ColourMap::Hot));
+            state.frames = Some(crate::mpr::turned(crate::grid_frames(&vol), 0, 0.3));
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))), ..Default::default() };
+            let mut fade = 0.5;
+            let mut bottom = 0.0;
+            let out = ctx.run_ui(input, |ui| {
+                let r = view.ui(ui, &vol, &mut state, None, &crate::SliceOptions { crosshair: false, ..Default::default() });
+                view_corner(ui, "t", r.map.rect, Corner { names: &[], fade: Some(&mut fade), foot: view.foot() });
+                bottom = r.map.rect.bottom();
+            });
+            let mut drawn = Vec::new();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
+            // (The patient's direction under the image, here back to front.)
+            let direction = drawn.iter().filter(|t| t.0 == "P").map(|t| t.1).max_by(|a, b| a.top().total_cmp(&b.top())).expect("the direction");
+            let slider = drawn.iter().find(|t| t.0 == "50 %").expect("the slider's value").1.center().y + 11.0;
+            let position: Vec<_> = drawn.iter().filter(|t| t.0.contains("R ") && t.0.contains("MIP")).collect();
+            assert!(!position.is_empty() && position.iter().all(|t| t.0.lines().count() == lines && t.1.top() > slider), "{width}: {slider} {position:?}");
+            assert_eq!((bottom - slider - FADE_ABOVE).abs() < 0.6, lines == 1, "{width}: {slider}");
+            assert!(direction.bottom() < slider - 20.0 || direction.left() > 6.0 + FADE_LENGTH, "{width}: {slider} {direction}");
         }
     }
 

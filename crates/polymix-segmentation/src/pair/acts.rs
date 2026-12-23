@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 /// The arguments of the agent's `two_scans`, with those about side by side.
 pub(crate) fn with_args(mut args: Value) -> Value {
     let more = json!({
-        "side_by_side": arg::boolean("true: each scan in views of its own, scan 1 at the left (or above); false: one over the other. show, compare and wipe apply only while it is off; fade then is the 3D view's"),
+        "side_by_side": arg::boolean("true: each scan in views of its own, scan 1 at the left (or above); false: one over the other. show, compare and wipe apply only while it is off; fade then is the 3D view's. None of the side by side arguments goes with open or close"),
         "side_layout": arg::choice(&["plane", "plane_3d", "columns", "rows"], "Side by side: one plane of each, that over the 3D view, or all three planes in a column or a row for each scan"),
         "side_plane": arg::choice(&["axial", "sagittal", "coronal"], "Side by side: the plane where one is shown"),
         "linked": arg::boolean("Side by side: the scans' views move together (default); false: each alone. How far apart that leaves them (two_scans.side_by_side.apart_mm) is kept once linked again"),
@@ -53,6 +53,13 @@ impl Pair {
             _ => self.show(self.grid, self.plane),
         }
     }
+}
+
+/// Of `two_scans`: another scan is opened or closed by itself, with nothing about side by side.
+pub(crate) fn sent_alone(a: &Args) -> Result<(), String> {
+    let about_pair = with_args(json!({}));
+    let given: Vec<_> = about_pair.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).filter(|k| a.0.get(*k).is_some_and(|v| !v.is_null())).collect();
+    if given.is_empty() { Ok(()) } else { Err(format!("Send {} by itself afterwards (once the scan is open: app_wait), not with open or close", given.join(", "))) }
 }
 
 impl SegmentationWorkspace {
@@ -229,6 +236,25 @@ mod tests {
         rig.idle(1);
         assert!(!rig.ws.side_by_side() && state(&mut rig)["on"] == false);
         assert!(two_scans(&mut rig, json!({"side_layout": "spiral"})).is_err());
+    }
+
+    #[test]
+    fn side_by_side_and_a_switch_in_one_call_are_both_done() {
+        let mut rig = Rig::new(crate::look::Look::Current);
+        let said = two_scans(&mut rig, json!({"side_by_side": true, "side_layout": "columns", "switch_to": 2})).unwrap().to_string();
+        assert!(["side by side", "columns", "Scan 2 is in use"].iter().all(|t| said.contains(t)), "{said}");
+        assert!(rig.ws.side_by_side() && rig.ws.in_use() == 1 && rig.ws.scans.pair.layout == PairLayout::Columns);
+        let said = two_scans(&mut rig, json!({"switch_to": 2, "linked": false, "fade": 0.25})).unwrap().to_string();
+        assert!(said.contains("not linked") && said.contains("already") && !rig.ws.scans.pair.linked && rig.ws.scans.look.fade == 0.25, "{said}");
+        // Refused, nothing is done.
+        assert!(two_scans(&mut rig, json!({"switch_to": 3, "linked": true})).is_err() && !rig.ws.scans.pair.linked);
+        for with in ["open", "close"] {
+            let mut args = json!({"side_layout": "rows", "linked": true});
+            args[with] = if with == "open" { json!("cbct") } else { json!(true) };
+            let e = two_scans(&mut rig, args).unwrap_err();
+            assert!(e.contains("side_layout") && e.contains("linked") && e.contains("afterwards"), "{e}");
+        }
+        assert!(rig.ws.both_open() && !rig.ws.scans.pair.linked && rig.ws.scans.pair.layout == PairLayout::Columns);
     }
 
     #[test]

@@ -896,7 +896,7 @@ impl SegmentationWorkspace {
         }
         let mut changed = false;
         for m in maps {
-            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: blended.then_some(&mut fade) });
+            changed |= polymix_imaging::layers::view_corner(ui, m.plane.label(), m.rect, polymix_imaging::layers::Corner { names: &names, fade: blended.then_some(&mut fade), foot: self.foot(m.plane) });
         }
         if !changed {
             return;
@@ -1376,10 +1376,13 @@ impl SegmentationWorkspace {
 }
 
 impl SegmentationWorkspace {
-    /// The agent's `two_scans` action: open, switch or close first (alone), then the settings
-    /// given, then Register, Measure fit, Save or Load.
+    /// The agent's `two_scans` action: open or close (alone), or side by side, then the scan to
+    /// switch to, then the settings given, then Register, Measure fit, Save or Load.
     pub(crate) fn scans_act(&mut self, a: &polymix_workspace::agent::Args, ctx: &egui::Context) -> Result<String, String> {
         use serde_json::Value;
+        if a.0.get("open").is_some_and(|v| !v.is_null()) || a.opt_bool("close") == Some(true) {
+            crate::pair::sent_alone(a)?;
+        }
         if let Some(c) = a.0.get("open").filter(|v| !v.is_null()) {
             if self.scans.choices.is_empty() {
                 self.scans.wants_choices = true;
@@ -1408,17 +1411,21 @@ impl SegmentationWorkspace {
         if self.scans.other.is_none() {
             return Err(if self.scans.loading.is_some() { "Scan 2 is loading: app_wait".into() } else { "There is no second scan: open one first (open)".into() });
         }
-        if let Some(n) = a.opt_usize("switch_to") {
-            let now = if self.scans.editing_second { 2 } else { 1 };
+        let to = a.opt_usize("switch_to");
+        if let Some(n) = to {
             if n != 1 && n != 2 {
                 return Err("switch_to must be 1 or 2".into());
             }
-            if n != now {
-                return self.switch_scan();
+            if (n == 2) != self.scans.editing_second {
+                self.ready_to_place()?;
             }
-            return Ok(format!("Scan {n} is in the views already"));
         }
+        // (Side by side first: a switch moves nothing then.)
         let mut done = self.pair_act(a)?;
+        if let Some(n) = to {
+            let there = (n == 2) == self.scans.editing_second;
+            done.push(if there { format!("Scan {n} is in the views already") } else { self.switch_scan()? });
+        }
         if let Some(b) = a.opt_bool("show") {
             self.scans.show = b;
             if b {

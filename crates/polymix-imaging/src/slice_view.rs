@@ -1023,6 +1023,8 @@ pub struct SliceView {
     grab: Option<Grab>,
     /// Where the title was written last (from the view's corner): the lines' handles leave it free.
     titled: Rect,
+    /// How high the texts at the bottom stood last ([`Self::foot`]).
+    foot: f32,
 }
 
 impl SliceView {
@@ -1051,6 +1053,7 @@ impl SliceView {
             turning: false,
             grab: None,
             titled: Rect::NOTHING,
+            foot: 0.0,
         }
     }
 
@@ -1177,6 +1180,12 @@ impl SliceView {
         } else if was != now {
             self.nav.shift += at(&was, state.cursor) - at(&now, state.cursor);
         }
+    }
+
+    /// How high above the view's bottom its texts there stood when it was drawn last (points; in a
+    /// narrow view they take several lines): what is put over them goes above that.
+    pub fn foot(&self) -> f32 {
+        self.foot
     }
 
     /// The other planes' lines in the view, their handles clear of its title.
@@ -1312,7 +1321,7 @@ impl SliceView {
         let key = (volume_id(vol), vol.range.0.to_bits(), vol.range.1.to_bits());
         // (And above the opacity slider, while two images are blended.)
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
-        let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
+        let bottom = rect.bottom() - (self.foot + 3.0).max(24.0) - if blended { crate::layers::FADE_ROOM } else { 0.0 };
         histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
         SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, along_undone, tool_drag, double_clicked: ev.double_clicked, map }
     }
@@ -1571,6 +1580,7 @@ impl SliceView {
             painter.circle_stroke(p, (r * map.points_per_mm(vol.geometry.spacing)).max(1.5), Stroke::new(1.5, Color32::from_rgb(255, 230, 120)));
         }
         let axes = grid.axes;
+        self.foot = 0.0;
         if !opts.info {
             return;
         }
@@ -1674,8 +1684,13 @@ impl SliceView {
         let corner = rect.left_bottom() + Vec2::new(pad + 2.0, -pad - position.size().y);
         let at = crate::layers::shadowed(&painter, corner, position, text);
         // (In a narrow view the direction stands above it, and the window is left out.)
-        let y = if at.right() + 8.0 > rect.center().x { at.top() } else { rect.bottom() - pad };
+        let raised = at.right() + 8.0 > rect.center().x;
+        let y = if raised { at.top() } else { rect.bottom() - pad };
+        // (And above the opacity slider that goes there while two images are blended.)
+        let blended = state.fusion.as_ref().is_some_and(|f| f.compare == Compare::Blend);
+        let y = if raised && blended && rect.center().x - 6.0 < rect.left() + crate::layers::FADE_REACH { y - crate::layers::FADE_ROOM } else { y };
         painter.text(Pos2::new(rect.center().x, y), Align2::CENTER_BOTTOM, bottom, font.clone(), letters);
+        self.foot = rect.bottom() - at.top();
         let (c, w) = state.window;
         let window = painter.layout_no_wrap(format!("W {w:.0}  L {c:.0}"), font, text);
         let corner = rect.right_bottom() - Vec2::splat(pad) - Vec2::new(2.0, 0.0) - window.size();

@@ -58,6 +58,35 @@ fn nothing_is_cut_off_in_a_narrow_window_and_the_views_stay() {
     }
 }
 
+/// The toolbar is full, or nearly, in some windows: the sign that an overlay is being read has its
+/// place in it already.
+#[test]
+fn an_overlay_being_read_does_not_move_the_views() {
+    for look in [Look::Current, Look::Sections, Look::Stages, Look::Workbench] {
+        for paired in [None, Some(PairLayout::Plane)] {
+            for width in (1080..1600).step_by(20) {
+                let mut rig = narrow(look, paired);
+                rig.size.x = width as f32;
+                rig.idle(3);
+                let there = views(&rig);
+                let job = crate::Job::spawn("t", rig.ctx.clone(), |_| Err(anyhow::anyhow!("not looked at")));
+                rig.ws.fusion_job = Some(crate::OverlayLoad { job, cancel: Default::default() });
+                rig.idle(3);
+                assert!(rig.ws.overlay_loading() && views(&rig) == there, "{look:?} {paired:?} {width}");
+            }
+        }
+    }
+}
+
+/// In a window of the usual width the side by side toolbar is one row.
+#[test]
+fn the_toolbar_is_one_row_at_1440_points() {
+    let mut rig = narrow(Look::Current, Some(PairLayout::Plane));
+    rig.size = vec2(1440.0, 900.0);
+    rig.idle(3);
+    assert!((rig.text("MPR").y - rig.text("Smooth").y).abs() < 2.0);
+}
+
 #[test]
 fn what_has_no_room_under_a_view_is_in_a_menu() {
     let mut rig = narrow(Look::Workbench, Some(PairLayout::Columns));
