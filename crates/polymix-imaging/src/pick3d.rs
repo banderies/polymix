@@ -16,6 +16,9 @@ const SEEN: f64 = 0.05;
 /// The share of a pixel that a structure in front of brighter or thicker ones must give for a
 /// click to go to it: a bright vessel two voxels thick gives about twice that.
 const SHARE: f64 = 0.1;
+/// The part of the light of a body in front that something brighter behind it must give for a
+/// click to go through to that.
+const PART: f64 = 1.0 / 3.0;
 
 /// What a click hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,28 +223,42 @@ impl Through {
     /// haze along the ray (an image's noise too: there is a lot of it before a vessel, bright in
     /// places): brighter than halfway between it and the brightest. Of them it is the first that
     /// gives a fair share of the pixel, or else the one that gives most; when they give next to
-    /// nothing, what is less bright is looked at.
+    /// nothing, what is less bright is looked at. But a body in front of it, with nothing drawn
+    /// between them, that gives far more light than it is what is seen there.
     fn best(&self) -> Option<f64> {
-        if self.seen < SEEN {
-            return None;
+        if self.seen < SEEN { None } else { best_of(&self.samples) }
+    }
+}
+
+/// Samples of a ray, as [`Through::samples`].
+type Samples = [(f64, f64, f64)];
+
+/// [`Through::best`] of a part of the ray.
+fn best_of(samples: &Samples) -> Option<f64> {
+    let gives = |s: &Samples| s.iter().map(|s| s.2).sum::<f64>();
+    let light = |s: &Samples| s.iter().map(|s| s.1 * s.2).sum::<f64>();
+    let mut below = f64::INFINITY;
+    loop {
+        let peak = samples.iter().map(|s| s.1).filter(|g| *g < below).fold(0.0, f64::max);
+        if peak <= 0.0 {
+            // No structure: the place that gives most.
+            return samples.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|s| s.0);
         }
-        let mut below = f64::INFINITY;
-        loop {
-            let peak = self.samples.iter().map(|s| s.1).filter(|g| *g < below).fold(0.0, f64::max);
-            if peak <= 0.0 {
-                // No structure: the place that gives most.
-                return self.samples.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|s| s.0);
-            }
-            let haze: Vec<f64> = self.samples.iter().map(|s| s.1).filter(|g| *g > 0.0 && *g < 0.5 * peak).collect();
-            let level = 0.5 * (peak + haze.iter().sum::<f64>() / haze.len().max(1) as f64);
-            let gives = |s: &&[(f64, f64, f64)]| s.iter().map(|s| s.2).sum::<f64>();
-            let structures: Vec<_> = self.samples.split(|s| s.1 < level).filter(|s| !s.is_empty()).collect();
-            let most = structures.iter().max_by(|a, b| gives(a).total_cmp(&gives(b)))?;
-            if gives(most) >= SEEN {
-                return structures.iter().find(|s| gives(s) >= SHARE).unwrap_or(most).first().map(|s| s.0);
-            }
+        let haze: Vec<f64> = samples.iter().map(|s| s.1).filter(|g| *g > 0.0 && *g < 0.5 * peak).collect();
+        let level = 0.5 * (peak + haze.iter().sum::<f64>() / haze.len().max(1) as f64);
+        let structures: Vec<&Samples> = samples.split(|s| s.1 < level).filter(|s| !s.is_empty()).collect();
+        let most = *structures.iter().max_by(|a, b| gives(a).total_cmp(&gives(b)))?;
+        if gives(most) < SEEN {
             below = level;
+            continue;
         }
+        let found = *structures.iter().find(|s| gives(s) >= SHARE).unwrap_or(&most);
+        let start = samples.iter().position(|s| s.0 == found[0].0)?;
+        // What lies apart in front of the body it is in.
+        let body = samples[..start].iter().rposition(|s| s.1 <= 0.0).unwrap_or(0);
+        let front = samples[..body].split(|s| s.1 <= 0.0).max_by(|a, b| light(a).total_cmp(&light(b))).filter(|f| light(found) < PART * light(f));
+        let Some(end) = front.and_then(|f| samples.iter().position(|s| s.0 == f[f.len() - 1].0)) else { return Some(found[0].0) };
+        return best_of(&samples[..=end]);
     }
 }
 
@@ -336,6 +353,29 @@ mod tests {
         let s = scene([32, 160, 32], |p| if slab(p.y, 20.0, 150.0) { 45.0 } else if slab(p.y, 4.0, 6.0) { 100.0 } else { 0.0 });
         let hit = pick(&s, None, RECT.center()).unwrap();
         assert!((hit.voxel.y - 150.5).abs() < 1.5, "{hit:?}");
+    }
+
+    /// Two bodies one behind the other with nothing between them, a bright vessel in the rear one:
+    /// a stripe in the picture, and most of what is seen is the front one. Where the vessel is
+    /// most of what is seen, through a thin one in front, it is what is clicked.
+    #[test]
+    fn volume_stays_at_a_body_apart_from_the_brighter_vessel_behind_it() {
+        let behind = |front: f64, grain: f64| {
+            let s = scene([32, 160, 32], |p| {
+                let h = (p.x * 12.9898 + p.y * 78.233 + p.z * 37.719).sin() * 43758.5453;
+                let grain = grain * (h.rem_euclid(1.0) - 0.5);
+                if slab(p.y, 24.0, 30.0) { 100.0 } else if slab(p.y, 10.0, 60.0) || slab(p.y, 140.0 - front, 140.0) { 45.0 + grain } else { 0.0 }
+            });
+            pick(&s, None, RECT.center()).unwrap().voxel.y
+        };
+        for grain in [0.0, 12.0] {
+            for thick in [60.0, 50.0] {
+                let y = behind(thick, grain);
+                assert!((y - 140.5).abs() < 1.5, "{thick} thick, grain {grain}: {y}");
+            }
+            let y = behind(2.0, grain);
+            assert!((y - 30.5).abs() < 1.5, "a thin one, grain {grain}: {y}");
+        }
     }
 
     #[test]
