@@ -58,9 +58,7 @@ impl SegmentationWorkspace {
     /// Place the scans as when the image of scan `n` moves by `step` (its world) under its
     /// crosshair, from how they are shown: a difference kept between them goes into the placement.
     fn move_image(&mut self, n: usize, step: DMat4) {
-        if self.vessels.following.is_some() {
-            self.stop_following("Stopped following the vessel: its scan is being moved");
-        }
+        self.on_vessel(|ws| ws.stop_following("Stopped following the vessel: its scan is being moved"));
         let pose = DMat4::from_translation(self.scans.pair.offset) * self.scans.pose;
         self.scans.adjust(if n == 1 { pose * step } else { step.inverse() * pose });
         self.stay(1 - n, step);

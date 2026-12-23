@@ -74,6 +74,10 @@ pub(crate) fn tests_state(ws: &mut SegmentationWorkspace) -> Value {
 
 fn state(ws: &mut SegmentationWorkspace) -> Value {
     ws.sync_path();
+    let vessel_view = ws.on_vessel(|ws| {
+        ws.sync_path();
+        vessel_view_json(ws)
+    });
     let volume = ws.volume.as_ref().map(|v| {
         let g = &v.geometry;
         json!({
@@ -176,7 +180,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
             "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
         })),
-        "vessel_view": vessel_view_json(ws),
+        "vessel_view": vessel_view,
         "comparison": ws.compare.result.as_ref().map(|r| json!({
             "reference": r.reference,
             "test": r.test_kind,
@@ -203,6 +207,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
 fn vessel_view_json(ws: &SegmentationWorkspace) -> Value {
     let mut v = ws.pane_json();
     let p = ws.vessels.path.as_ref();
+    v["of_scan"] = json!(ws.scans.other.is_some().then_some(ws.scans.editing_second as usize + 1));
     v["to_the_tip_of_branch"] = json!(p.map(|p| p.key.2 + 1));
     v["from"] = json!(p.map(|p| crate::vessel_path::start_key(p.key.1)));
     v["at_mm"] = json!(p.filter(|_| !ws.vessels.away).map(|_| round(ws.vessels.s, 2)));
@@ -684,7 +689,7 @@ pub fn actions() -> Vec<Action> {
         ),
         Action::new(
             "vessel_view",
-            "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. show opens or closes the vessel view, a pane under the slices with the vessel straightened along that path (start at the left) and its diameters: turn_deg turns it about itself, across_mm is how much it shows across the vessel, scans shows two scans blended or one above the other (both), curved adds the course of the vessel stretched out flat. Says where on the path the views are, and the diameter there",
+            "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. show opens or closes the vessel view, a pane under the slices with the vessel straightened along that path (start at the left) and its diameters: turn_deg turns it about itself, across_mm is how much it shows across the vessel, scans shows two scans blended or one above the other (both), curved adds the course of the vessel stretched out flat. Side by side, while the scan in use has no centerline, it is the other scan's (segmentation_state vessel_view.of_scan). Says where on the path the views are, and the diameter there",
             json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: junction with `branch`, otherwise as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm"), "follow": arg::boolean("Whether the planes follow the vessel: one view its cross-section, two along it"), "show": arg::boolean("Open or close the vessel view"), "turn_deg": arg::number("How the vessel is turned about itself, degrees (0: the head up at the path's start, or the front)"), "across_mm": arg::number("Shown across the vessel, mm (2–200)"), "scans": arg::choice(&["blended", "both"], "Two scans in the vessel view: blended, or scan 1 above scan 2"), "curved": arg::boolean("Show the course of the vessel stretched out flat beside it")}),
         ),
         Action::new(
@@ -1149,6 +1154,7 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             ws.go_along(mm);
             at_on_path(ws)
         }
+        "vessel_view" | "step_along" if !ws.leads_vessel() => ws.on_vessel(|ws| act_now(ws, action, a, ctx)),
         "vessel_view" => {
             let shows = ws.pane_act(a)? || a.has("turn_deg");
             // (Opened, closed and set without a centerline too.)

@@ -884,11 +884,19 @@ impl SegmentationWorkspace {
                 let (n, left_out) = (r.tree.branches.len(), r.tree.left_out);
                 let narrow = r.narrowest.iter().enumerate().filter_map(|(k, x)| x.map(|(_, p)| (k, p))).max_by(|a, b| a.1.total_cmp(&b.1));
                 self.vessels.placing = false;
+                // (The other scan's vessel was followed until this one had its own.)
+                let (led, followed, align) = (self.leads_vessel(), self.vessels_shown().following.is_some(), self.vessels_shown().align);
                 self.vessels.take(*r);
                 self.sync_path();
+                let mut ended = "";
+                if !led {
+                    self.vessels.align = align;
+                    ended = self.follow_into(followed, false, true).unwrap_or("");
+                }
                 let note = narrow.map_or(String::new(), |(k, p)| format!("; narrowest {p:.0}% (branch {})", k + 1));
                 let out = if left_out > 0.02 { format!("; {:.0} % of the segment is in separate pieces that were not traced (raise Pieces to trace them)", 100.0 * left_out) } else { String::new() };
-                (format!("Centerline: {n} line(s){note}{out}"), false)
+                let ended = if ended.is_empty() { String::new() } else { format!("; {ended}") };
+                (format!("Centerline: {n} line(s){note}{out}{ended}"), false)
             }
             Ok(Outcome::CompareFile(file)) => (self.take_compare_file(*file), false),
             Ok(Outcome::Compared { result, file }) => {
@@ -1441,7 +1449,7 @@ impl SegmentationWorkspace {
         }
         // The slice of the view under the pointer, towards the patient's S / A / R for ↑ →.
         if k.slices != 0 && (self.over_cross_section() || self.pane.hovered) {
-            self.step_along(k.slices as f64);
+            self.on_vessel(|ws| ws.step_along(k.slices as f64));
         } else if self.side_by_side() && k.slices != 0 {
             self.pair_slices(k.slices);
         } else if let (true, Some((plane, _)), Some(vol), Some(state)) = (k.slices != 0, self.hover, &self.volume, &mut self.state) {
@@ -1485,7 +1493,7 @@ impl SegmentationWorkspace {
             self.vessels.placing = false;
         } else if escape && self.measure.cancel_pending() {
             // (A measurement being made, its menu or its text.)
-        } else if escape && self.sketch.is_none() && self.vessels.marks.cancel() {
+        } else if escape && self.sketch.is_none() && self.on_vessel(|ws| ws.vessels.marks.cancel()) {
             // (Points placed along a vessel, or the tool that places them.)
         } else if escape && self.measure.tool.is_some() {
             self.measure.choose(None);
@@ -1682,9 +1690,9 @@ impl SegmentationWorkspace {
                 self.extract_centerline(ctx);
             }
             // seg.along:<mm>; seg.step_along:<mm>; seg.follow:on / off
-            "seg.along" => self.go_along(nums(arg).first().copied().unwrap_or(0.0)),
-            "seg.step_along" => self.go_along(self.vessels.s + nums(arg).first().copied().unwrap_or(0.0)),
-            "seg.follow" => self.set_following(arg != "off"),
+            "seg.along" => self.on_vessel(|ws| ws.go_along(nums(arg).first().copied().unwrap_or(0.0))),
+            "seg.step_along" => self.on_vessel(|ws| ws.go_along(ws.vessels.s + nums(arg).first().copied().unwrap_or(0.0))),
+            "seg.follow" => self.on_vessel(|ws| ws.set_following(arg != "off")),
             // seg.compare:<n> — the centerline's segment with the other scan's segment n (from 1)
             "seg.compare" => {
                 let segments = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).map(|s| s.segments.iter().map(|s| s.label).collect::<Vec<_>>());
@@ -2141,7 +2149,7 @@ impl SegmentationWorkspace {
                 } else if tool {
                     "Left: the effect · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Wheel: slices · Esc: put the effect away"
                 } else if self.pane.hovered {
-                    self.vessels.marks.hint().unwrap_or("Vessel — left drag: go along · Wheel or ↑ ↓: along · ⌥ + drag or ⇧ + wheel: turn · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Double-click: fill the view area")
+                    self.vessels_shown().marks.hint().unwrap_or("Vessel — left drag: go along · Wheel or ↑ ↓: along · ⌥ + drag or ⇧ + wheel: turn · Right drag: pan · Middle drag: zoom · Left + right drag: window / level · Double-click: fill the view area")
                 } else if self.over_cross_section() {
                     "Across the vessel — wheel, left drag or ↑ ↓: along the vessel (up: towards its end) · dots: turn the other two planes · R: straighten · M: back to 2D"
                 } else if self.in_mpr() {
@@ -2163,7 +2171,7 @@ impl SegmentationWorkspace {
         let (views, pane) = self.pane_split(full);
         if let Some(pane) = pane {
             ui.scope_builder(egui::UiBuilder::new().max_rect(views).id_salt("segmentation.views"), |ui| self.views_in(ui, render_state));
-            self.pane_ui(ui, pane, full);
+            self.on_vessel(|ws| ws.pane_ui(ui, pane, full));
         } else {
             self.views_in(ui, render_state);
         }
@@ -2205,7 +2213,7 @@ impl SegmentationWorkspace {
         self.follow_vessel(None, ui.input(|i| i.pointer.any_down()));
         let mut show = self.slice_views(ui, &vol, [self.rects[0], self.rects[2], self.rects[3]], true, None);
         self.slice_input(ui, &vol, &mut show);
-        self.follow_input(&show.responses, ui.ctx());
+        self.follow_input(vessel_follow::Went::of(&show.responses), ui.ctx());
         self.slice_overlays(ui, &vol, &show.maps, true);
         let toggle = if self.view_3d(ui, render_state, &vol, self.rects[1]) { Some(1) } else { show.toggle };
         if let Some(at) = toggle {
@@ -2269,7 +2277,7 @@ impl SegmentationWorkspace {
             held: on_point || self.measure.on_one() || swallow,
             beside: side.map(|n| pair::NAMES[n]),
             slices_of: side.and_then(|n| self.other_slices(n)),
-            turning: live && self.vessels.following.is_some(),
+            turning: self.leads_vessel() && self.vessels.following.is_some(),
             ..Default::default()
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
@@ -2282,7 +2290,8 @@ impl SegmentationWorkspace {
             let version = if previous.0 == Some(key) { previous.1 } else { previous.1 + 1 };
             (key, LabelOverlay { labels, colours: &colours, opacity: self.opacity, version })
         });
-        let along_beside = self.across_beside().filter(|_| !live);
+        let leads = self.leads_vessel();
+        let along_beside = self.across_beside().filter(|_| !leads);
         let state = self.state.as_mut().expect("checked above");
         let mut responses = Vec::new();
         let mut toggle = None;
@@ -2296,7 +2305,7 @@ impl SegmentationWorkspace {
             }
             let mut opts = opts;
             opts.along = along_beside == Some(k);
-            if let Some(f) = self.vessels.following.as_mut().filter(|_| live) {
+            if let Some(f) = self.vessels.following.as_mut().filter(|_| leads) {
                 opts.centre = std::mem::take(&mut f.recentre[k]).then_some(state.cursor);
                 opts.along = f.across == k;
                 opts.note = self.vessels.path.as_ref().filter(|_| opts.along).map(|p| [self.vessels.s, p.path.length()]);

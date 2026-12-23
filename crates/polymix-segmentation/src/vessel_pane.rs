@@ -643,7 +643,7 @@ impl SegmentationWorkspace {
         };
         let colours = if here { self.view_colours() } else { seg.map(|s| s.colours()).unwrap_or_default() };
         let style = seg.map_or(0, |s| s.style_version);
-        let shown = if here { crate::shown_labels(self.part.as_ref(), self.grow.as_ref(), self.preview.as_ref(), seg) } else { seg.map(|s| (OverlayKey::Labels(s.version, style), &s.labels[..])) };
+        let shown = if here && !self.scans.lent { crate::shown_labels(self.part.as_ref(), self.grow.as_ref(), self.preview.as_ref(), seg) } else { seg.map(|s| (OverlayKey::Labels(s.version, style), &s.labels[..])) };
         let labels = shown.filter(|_| seg.is_some_and(|s| !s.segments.is_empty())).map(|(key, labels)| LabelOverlay { labels, colours: &colours, opacity: self.opacity, version: version((key, seg.map(|s| s.id))) });
         let to_voxel = vol.geometry.matrix().inverse();
         let img = StripImage {
@@ -982,7 +982,7 @@ impl SegmentationWorkspace {
         let number = arg.trim().parse::<f64>().ok();
         match (cmd, number) {
             ("seg.vessel", _) => self.show_vessel(arg != "off"),
-            ("seg.vessel_turn", Some(deg)) => self.turn_vessel(deg),
+            ("seg.vessel_turn", Some(deg)) => self.on_vessel(|ws| ws.turn_vessel(deg)),
             ("seg.vessel_across", Some(mm)) => self.pane.set_across(mm),
             ("seg.vessel_curved", _) => self.pane.curved = arg != "off",
             ("seg.vessel_scans", _) => self.pane.both = arg == "both",
@@ -996,7 +996,7 @@ impl SegmentationWorkspace {
         if !self.vessel_shown() {
             return String::new();
         }
-        let v = &self.vessels;
+        let v = self.vessels_shown();
         let length = v.path.as_ref().map_or(0.0, |p| p.path.length());
         let at = if v.away { "away".to_string() } else { format!("{:.1}", v.s) };
         let rects: String = self.pane.rects.iter().map(|(n, r)| format!(" {}={:.0},{:.0},{:.0},{:.0}", if n == "pane" { "rect" } else { n }, r.min.x, r.min.y, r.width(), r.height())).collect();

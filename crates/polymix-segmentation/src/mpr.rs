@@ -55,7 +55,7 @@ impl SegmentationWorkspace {
             self.crosshair = true;
         } else {
             s.to_2d();
-            self.stop_following("Back to 2D: the vessel is no longer followed");
+            self.planes_let_go("Back to 2D: the vessel is no longer followed");
             self.crosshair = self.crosshair_2d.take().unwrap_or(self.crosshair);
             if turned {
                 self.planes_moved();
@@ -69,7 +69,7 @@ impl SegmentationWorkspace {
             s.resliced = false;
             s.frames.take()
         }).is_some() {
-            self.stop_following("The planes are straight again: the vessel is no longer followed");
+            self.planes_let_go("The planes are straight again: the vessel is no longer followed");
             self.planes_moved();
         }
     }

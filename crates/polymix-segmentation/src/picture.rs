@@ -96,6 +96,7 @@ impl SegmentationWorkspace {
         let n = match view {
             Some(v) if v < IN_3D && self.side_by_side() => v / 3,
             None if self.side_by_side() => 0,
+            Some(VESSEL) => self.vessel_scan(),
             _ => used,
         };
         if n == used { self.source.as_ref() } else { self.scans.other.as_ref()?.source.as_ref() }
@@ -1039,10 +1040,13 @@ mod tests {
         act(&mut r).unwrap();
         r.take();
         assert_eq!(r.ws.picture_state()["file"], "___ T1 vessel.png");
-        // Of scan 2's centerline: that scan's.
+        // Scan 2 in use, which has none: still scan 1's, under its name.
         r.ws.switch_scan().unwrap();
         r.idle(2);
-        assert!(act(&mut r).unwrap_err().contains("vessel view"), "it has none");
+        act(&mut r).unwrap();
+        r.take();
+        assert!(r.files(1).is_empty() && r.files(0).len() == 2, "{:?}", r.files(0));
+        // Of scan 2's centerline: that scan's.
         let mut r = r.vessel();
         act(&mut r).unwrap();
         r.take();

@@ -185,6 +185,9 @@ pub(crate) struct Scans {
     pub other: Option<Box<Scan>>,
     /// Scan 2 is the one in the views.
     pub editing_second: bool,
+    /// That is so only for now: the scan not in use is lent to the workspace
+    /// ([`SegmentationWorkspace::on_side`]).
+    pub lent: bool,
     /// Scan 2 being read.
     pub loading: Option<(Loading, Source)>,
     /// Scan 2's world → scan 1's (RAS mm).
@@ -241,6 +244,7 @@ impl Default for Scans {
         Self {
             other: None,
             editing_second: false,
+            lent: false,
             loading: None,
             pose: DMat4::IDENTITY,
             undo: Vec::new(),
@@ -605,7 +609,9 @@ impl SegmentationWorkspace {
             return f(self);
         }
         self.flip();
+        self.scans.lent ^= true;
         let r = f(self);
+        self.scans.lent ^= true;
         self.flip();
         r
     }

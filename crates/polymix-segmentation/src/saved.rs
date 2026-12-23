@@ -406,7 +406,7 @@ impl SegmentationWorkspace {
             masking: &self.masking,
             settings: self.settings.as_ref(),
             vessels: &self.vessels,
-            follow: self.vessels.align,
+            follow: self.vessels_shown().align,
             measure: &self.measure,
             view3d: &self.view3d,
         })
@@ -418,7 +418,7 @@ impl SegmentationWorkspace {
         let other = self.scans.other.as_deref().and_then(|o| {
             let seg = o.seg.as_ref()?;
             let grid = o.volume.as_ref().map(|v| &v.geometry).or(seg.grid.as_ref())?;
-            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, follow: self.vessels.align, measure: &o.measure, view3d: &o.view3d })
+            Some(ScanRef { source: o.source.as_ref()?, grid, seg, state: o.state.as_ref(), masking: &o.masking, settings: o.settings.as_ref(), vessels: &o.vessels, follow: self.vessels_shown().align, measure: &o.measure, view3d: &o.view3d })
         });
         let both = if self.scans.editing_second { [other, here] } else { [here, other] };
         both.into_iter().flatten().collect()

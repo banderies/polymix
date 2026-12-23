@@ -89,7 +89,64 @@ fn near(p: &PathState, s: f64, off: f64) -> bool {
     off <= (2.0 * p.path.at(s).radius).max(3.0)
 }
 
+/// What the mouse did in one scan's slice views that moves the vessel followed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Went {
+    /// Voxels along the vessel: the wheel and the left drag over its cross-section.
+    along: f32,
+    /// The view a button is down in.
+    touched: Option<usize>,
+    /// The drag was the first button of another one after all.
+    undone: bool,
+}
+
+impl Went {
+    pub fn of(responses: &[(mm_volume::slice::Plane, SliceResponse)]) -> Self {
+        let on = |r: &SliceResponse| r.response.is_pointer_button_down_on() || r.response.clicked() || r.response.drag_stopped();
+        Self {
+            along: responses.iter().map(|(_, r)| r.along).sum(),
+            touched: responses.iter().rev().find(|(_, r)| on(r)).and_then(|(plane, _)| crate::PLANES.iter().position(|p| p == plane)),
+            undone: responses.iter().any(|(_, r)| r.along_undone),
+        }
+    }
+}
+
+/// Side by side, the vessel followed and shown in the vessel view is the scan in use's; while that
+/// scan has no centerline, it goes on being the other scan's. That scan is lent to the workspace
+/// for what is done along it.
 impl SegmentationWorkspace {
+    /// The scan (0 or 1) whose vessel is followed and shown.
+    pub(crate) fn vessel_scan(&self) -> usize {
+        let held = self.scans.editing_second as usize;
+        let Some(o) = self.scans.other.as_deref().filter(|_| self.side_by_side()) else { return held };
+        let traced = |n: usize| if n == held { self.vessels.result.is_some() } else { o.vessels.result.is_some() };
+        let used = if self.scans.lent { 1 - held } else { held };
+        if traced(used) || !traced(1 - used) { used } else { 1 - used }
+    }
+
+    /// It is the scan the workspace holds.
+    pub(crate) fn leads_vessel(&self) -> bool {
+        self.vessel_scan() == self.scans.editing_second as usize
+    }
+
+    /// Do `f` with that scan in the workspace.
+    pub(crate) fn on_vessel<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.on_side(self.vessel_scan(), f)
+    }
+
+    /// Its vessels.
+    pub(crate) fn vessels_shown(&self) -> &crate::vessels::Vessels {
+        match &self.scans.other {
+            Some(o) if !self.leads_vessel() => &o.vessels,
+            _ => &self.vessels,
+        }
+    }
+
+    /// The view of the scan held that shows the cross-section of the vessel followed.
+    pub(crate) fn cross_section(&self) -> Option<usize> {
+        if self.leads_vessel() { self.across() } else { self.across_beside() }
+    }
+
     /// Go to `mm` along the path shown. While the vessel is followed ([`crate::vessels::Vessels::align`])
     /// the planes go along; otherwise the crosshair alone does.
     pub(crate) fn go_along(&mut self, mm: f64) {
@@ -124,9 +181,13 @@ impl SegmentationWorkspace {
         if !self.in_mpr() {
             self.set_mpr(true);
         }
-        if turned && (self.stroke.is_some() || self.sketch.as_ref().is_some_and(|s| s.dragging)) {
-            self.planes_moved();
-        }
+        // (What is being drawn is on the scan in use.)
+        let used = self.scans.editing_second != self.scans.lent;
+        self.on_side(used as usize, |ws| {
+            if turned && (ws.stroke.is_some() || ws.sketch.as_ref().is_some_and(|s| s.dragging)) {
+                ws.planes_moved();
+            }
+        });
     }
 
     /// Turn the two views along the vessel followed by `angle` (radians) about it.
@@ -153,7 +214,15 @@ impl SegmentationWorkspace {
 
     /// The pointer is over the cross-section of the vessel followed.
     pub(crate) fn over_cross_section(&self) -> bool {
-        self.across().zip(self.hover).is_some_and(|(k, (plane, _))| crate::PLANES[k] == plane)
+        self.cross_section().zip(self.hover).is_some_and(|(k, (plane, _))| crate::PLANES[k] == plane)
+    }
+
+    /// The planes of the scan held were set some other way: that ends following, also of the other
+    /// scan's vessel while these go along with it.
+    pub(crate) fn planes_let_go(&mut self, why: &str) {
+        if self.leads_vessel() || self.across_beside().is_some() {
+            self.on_vessel(|ws| ws.stop_following(why));
+        }
     }
 
     /// End following, the planes staying as they are, and say why.
@@ -239,30 +308,23 @@ impl SegmentationWorkspace {
     }
 
     /// The slice views' mouse while a vessel is followed: the wheel and left drag over the
-    /// cross-section go along it.
-    pub(crate) fn follow_input(&mut self, responses: &[(mm_volume::slice::Plane, SliceResponse)], ctx: &egui::Context) {
-        let Some(across) = self.across() else {
+    /// cross-section go along it. (Either scan's views, side by side.)
+    pub(crate) fn follow_input(&mut self, went: Went, ctx: &egui::Context) {
+        if self.across().is_none() {
             let was = (self.vessels.s, self.vessels.away);
             self.sync_path();
             if was != (self.vessels.s, self.vessels.away) {
                 ctx.request_repaint();
             }
             return;
-        };
-        let view = |plane| crate::PLANES.iter().position(|p| *p == plane);
-        let (along, touched) = responses.iter().fold((0.0, None), |(along, touched), (plane, r)| {
-            let k = view(*plane);
-            let on = r.response.is_pointer_button_down_on() || r.response.clicked() || r.response.drag_stopped();
-            (if k == Some(across) { r.along } else { along }, if on { k } else { touched })
-        });
+        }
         let (was, held) = ((self.vessels.s, self.state.as_ref().and_then(|s| s.frames)), ctx.input(|i| i.pointer.any_down()));
-        self.follow_vessel(touched, held);
-        let undone = responses.iter().any(|(_, r)| r.along_undone);
-        if let Some(r) = self.vessels.following.as_ref().and_then(|f| f.rest).filter(|_| undone) {
+        self.follow_vessel(went.touched, held);
+        if let Some(r) = self.vessels.following.as_ref().and_then(|f| f.rest).filter(|_| went.undone) {
             self.go_along(r.s);
         }
-        if along != 0.0 && self.vessels.following.is_some() {
-            self.step_along(along as f64);
+        if went.along != 0.0 && self.vessels.following.is_some() {
+            self.step_along(went.along as f64);
         }
         if was != (self.vessels.s, self.state.as_ref().and_then(|s| s.frames)) {
             ctx.request_repaint();
