@@ -548,6 +548,16 @@ const FADE_ABOVE: f32 = 26.0;
 /// How much room it takes above the texts at the bottom of a view.
 pub(crate) const FADE_ROOM: f32 = FADE_ABOVE + 2.0;
 
+/// Write `text` at `at` with a dark shadow, to be read over any image. Where it stands.
+pub(crate) fn shadowed(painter: &egui::Painter, at: egui::Pos2, text: std::sync::Arc<egui::Galley>, colour: Color32) -> egui::Rect {
+    for d in [egui::vec2(1.0, 1.0), egui::vec2(-0.5, 0.5)] {
+        painter.galley_with_override_text_color(at + d, text.clone(), Color32::from_black_alpha(200));
+    }
+    let rect = egui::Rect::from_min_size(at, text.size());
+    painter.galley(at, text, colour);
+    rect
+}
+
 /// Draw `corner` over the slice view that fills `view` (after it: the slider takes the pointer
 /// before the view does). Sliding right shows more of the second image; the wheel slides it, and
 /// a double-click sets half and half. Returns whether the fade changed.
@@ -563,10 +573,7 @@ pub fn view_corner(ui: &mut egui::Ui, id: &str, view: egui::Rect, corner: Corner
         let galley = painter.layout_job(job);
         let at = pos2(view.left() + 8.0, y);
         y += galley.size().y + 1.0;
-        for d in [vec2(1.0, 1.0), vec2(-0.5, 0.5)] {
-            painter.galley_with_override_text_color(at + d, galley.clone(), Color32::from_black_alpha(200));
-        }
-        painter.galley(at, galley, colour);
+        shadowed(&painter, at, galley, colour);
     }
     let Some(value) = corner.fade else { return false };
     // Above the slice's position, clear of the names and of the patient's direction halfway

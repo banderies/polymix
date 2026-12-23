@@ -74,17 +74,34 @@ pub(crate) struct Scout {
     pub ends: [Pos2; 2],
     /// Half the slab's thickness on the screen (0: a thin slice).
     pub half: f32,
+    /// How much farther from each end its handles are than usual ([`Self::keep_clear`]).
+    pub clear: [f32; 2],
 }
 
 impl Scout {
+    /// Have the handles at an end stand past `text`, where one of them would cross it.
+    pub fn keep_clear(&mut self, text: Rect) {
+        let text = text.expand(3.0);
+        for (k, sign) in [(0, 1.0), (1, -1.0)] {
+            let (end, way) = (self.ends[k], self.dir * sign);
+            // (The dot, the arrow and the triangles, each as large as it is drawn.)
+            let handles = [(TURN_AT, 0.0, 5.0), (ARROW_AT, -10.0, 9.0), (SLAB_AT, self.half + TIP + TRIANGLE.y * 0.5, TRIANGLE.x), (SLAB_AT, -self.half - TIP - TRIANGLE.y * 0.5, TRIANGLE.x)];
+            let crosses = |more: f32| handles.iter().any(|&(at, off, size)| text.expand(size).contains(end + way * (at + more) + self.look * off));
+            self.clear[k] = (0..100).map(|n| n as f32 * 4.0).find(|&more| !crosses(more)).unwrap_or(0.0);
+        }
+    }
+
     /// The points `at` points from each end, where the handles have room (`at` shrinks when the
     /// crossing is near that end).
     fn at(&self, at: f32) -> impl Iterator<Item = Pos2> + '_ {
         let inside = (self.centre - self.ends[0]).dot(self.dir) > 0.0 && (self.ends[1] - self.centre).dot(self.dir) > 0.0;
-        self.ends.into_iter().zip([1.0, -1.0]).filter_map(move |(end, sign)| {
+        self.ends.into_iter().zip([1.0, -1.0]).zip(self.clear).filter_map(move |((end, sign), clear)| {
             let room = if inside { end.distance(self.centre) } else { self.ends[0].distance(self.ends[1]) * 0.5 };
-            let scale = ((room - NEAR_CENTRE - NEAR_HANDLE) / TURN_AT).min(1.0);
-            (scale > 0.45).then(|| end + self.dir * (sign * at * scale))
+            let scale = |clear: f32| ((room - clear - NEAR_CENTRE - NEAR_HANDLE) / TURN_AT).min(1.0);
+            // (Where there is no room past what they are to keep clear of, they cross it.)
+            let clear = if scale(clear) > 0.45 { clear } else { 0.0 };
+            let scale = scale(clear);
+            (scale > 0.45).then(|| end + self.dir * (sign * (clear + at * scale)))
         })
     }
 
@@ -118,7 +135,7 @@ pub(crate) fn scouts(map: &ViewMap, vol: &LoadedVolume, state: &ViewState) -> Ve
             }
             let (dir, look) = (dir.normalized(), look.normalized());
             let ends = clip(map.rect, centre, dir)?;
-            Some(Scout { other: k, centre, dir, look, ends, half: (slab_mm(map, vol, state, k) * 0.5) as f32 * ppm })
+            Some(Scout { other: k, centre, dir, look, ends, half: (slab_mm(map, vol, state, k) * 0.5) as f32 * ppm, clear: [0.0; 2] })
         })
         .collect()
 }
@@ -506,6 +523,50 @@ mod tests {
 
         fn world(&self) -> DVec3 {
             self.vol.geometry.world(self.state.cursor)
+        }
+    }
+
+    /// A line that comes in over the view's title: its dots and triangles stand past it, where they
+    /// are drawn and where they are taken hold of alike.
+    #[test]
+    fn handles_stand_clear_of_the_title() {
+        let title = Rect::from_min_max(pos2(8.0, 6.0), pos2(150.0, 22.0));
+        let line = |centre: Pos2, dir: Vec2, half: f32| {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 300.0));
+            Scout { other: 1, centre, dir, look: dir.rot90(), ends: clip(rect, centre, dir).unwrap(), half, clear: [0.0; 2] }
+        };
+        let handles = |s: &Scout| s.at(TURN_AT).chain(s.at(ARROW_AT)).chain(s.triangles().map(|t| s.triangle_middle(t))).collect::<Vec<_>>();
+        for (centre, dir, half) in [(pos2(250.0, 15.0), Vec2::X, 0.0), (pos2(250.0, 20.0), Vec2::new(1.0, 0.04).normalized(), 0.0), (pos2(200.0, 100.0), Vec2::new(1.0, 0.55).normalized(), 0.0), (pos2(250.0, 45.0), Vec2::X, 26.0)] {
+            let mut s = line(centre, dir, half);
+            let was = handles(&s);
+            assert!(was.iter().any(|p| title.expand(8.0).contains(*p)), "one is over it");
+            s.keep_clear(title);
+            let now = handles(&s);
+            assert_eq!(now.len(), was.len());
+            assert!(!now.iter().any(|p| title.contains(*p)), "{centre} {dir}: {now:?}");
+            assert_eq!(s.clear[1], 0.0, "the other end's stay");
+        }
+        // One that comes nowhere near it is as it was; nor is there a way past it in a small view.
+        let mut s = line(pos2(250.0, 150.0), Vec2::X, 0.0);
+        s.keep_clear(title);
+        assert_eq!(s.clear, [0.0; 2]);
+        let mut s = line(pos2(180.0, 15.0), Vec2::X, 0.0);
+        let was = handles(&s);
+        s.keep_clear(title);
+        assert_eq!(handles(&s), was);
+        // In a view itself: the dot is where it is drawn.
+        let mut r = Rig::new(vols().remove(0));
+        r.state.cursor.y = 38.0;
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let map = r.map(0);
+        let s = *r.views[0].scouts(&map, &r.vol, &r.state).iter().find(|s| s.other == 2).unwrap();
+        assert!(s.clear.iter().any(|c| *c > 20.0), "{:?}", s.clear);
+        for dot in s.at(TURN_AT) {
+            r.state.frames = None;
+            r.frame(vec![]);
+            r.drag(dot, dot + Vec2::new(0.0, 12.0));
+            assert!(r.state.frames.is_some(), "turned by it");
         }
     }
 

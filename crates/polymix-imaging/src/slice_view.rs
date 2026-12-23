@@ -1014,6 +1014,8 @@ pub struct SliceView {
     turning: bool,
     /// The MPR line or handle being dragged.
     grab: Option<Grab>,
+    /// Where the title was written last (from the view's corner): the lines' handles leave it free.
+    titled: Rect,
 }
 
 impl SliceView {
@@ -1040,6 +1042,7 @@ impl SliceView {
             before_mpr: None,
             turning: false,
             grab: None,
+            titled: Rect::NOTHING,
         }
     }
 
@@ -1168,12 +1171,22 @@ impl SliceView {
         }
     }
 
+    /// The other planes' lines in the view, their handles clear of its title.
+    pub(crate) fn scouts(&self, map: &ViewMap, vol: &LoadedVolume, state: &ViewState) -> Vec<mpr::Scout> {
+        let mut scouts = mpr::scouts(map, vol, state);
+        if self.titled.is_positive() {
+            let title = self.titled.translate(map.rect.min.to_vec2());
+            scouts.iter_mut().for_each(|s| s.keep_clear(title));
+        }
+        scouts
+    }
+
     /// A press on an MPR line or handle, and its drag: whether it has the pointer (the view's
     /// other controls and the tools do not get it then).
     fn drag_planes(&mut self, ui: &egui::Ui, response: &egui::Response, vol: &LoadedVolume, map: &ViewMap, state: &mut ViewState, busy: bool) -> bool {
         let (pressed, down, others, press, pos, modifiers) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down() || i.pointer.middle_down(), i.pointer.press_origin(), i.pointer.latest_pos(), i.modifiers));
         if let (true, Some(p), false) = (pressed && response.is_pointer_button_down_on() && !others, press, modifiers.any()) {
-            let scouts = mpr::scouts(map, vol, state);
+            let scouts = self.scouts(map, vol, state);
             self.grab = mpr::hit(&scouts, p, busy).map(|part| Grab::new(part, p, *map, &scouts, vol, state));
         }
         let Some(grab) = &mut self.grab else { return false };
@@ -1268,7 +1281,7 @@ impl SliceView {
         if !missed {
             self.update_texture(ui.ctx(), vol, &grid, &map, state, overlay, opts.smooth);
         }
-        let scouts = if lines { mpr::scouts(&map, vol, state) } else { Vec::new() };
+        let scouts = if lines { self.scouts(&map, vol, state) } else { Vec::new() };
         let hot = match (&self.grab, ev.hover) {
             (Some(g), _) => Some(g.part),
             (None, Some(p)) if !primary && !secondary && !opts.held => mpr::hit(&scouts, p, busy),
@@ -1521,7 +1534,7 @@ impl SliceView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint(&self, ui: &egui::Ui, map: &ViewMap, vol: &LoadedVolume, grid: &Grid, state: &ViewState, opts: &SliceOptions, pointer: Option<Pos2>) {
+    fn paint(&mut self, ui: &egui::Ui, map: &ViewMap, vol: &LoadedVolume, grid: &Grid, state: &ViewState, opts: &SliceOptions, pointer: Option<Pos2>) {
         let (rect, img) = (map.rect, map.image);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
@@ -1593,7 +1606,9 @@ impl SliceView {
         };
         let title = opts.note.map_or(title, |[at, length]| format!("{} MPR · across the vessel · {at:.1} of {length:.1} mm", self.plane.label()));
         let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
-        let titled = painter.text(rect.left_top() + Vec2::new(pad + 2.0, pad), Align2::LEFT_TOP, title, FontId::proportional(13.0), colour);
+        let title = painter.layout_no_wrap(title, FontId::proportional(13.0), colour);
+        let titled = crate::layers::shadowed(&painter, rect.left_top() + Vec2::new(pad + 2.0, pad), title, colour);
+        self.titled = titled.translate(-rect.min.to_vec2());
         // Patient directions at the edges.
         let [left, right, top, bottom] = match &map.oblique {
             Some(g) => [direction_letter(-g.frame[0]), direction_letter(g.frame[0]), direction_letter(-g.frame[1]), direction_letter(g.frame[1])],
