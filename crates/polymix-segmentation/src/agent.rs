@@ -193,7 +193,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Browser workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
         "running": ws.running.as_ref().map(|r| r.what.clone()),
         "message": ws.message.as_ref().map(|(text, error)| json!({"text": polymix_workspace::guard::scrub_paths(text), "error": error})),
-        "maximized_view": ws.maximized.filter(|_| !ws.side_by_side()).map(|k| match k {
+        "maximized_view": ws.maximized.filter(|m| *m == crate::vessel_pane::FULL || !ws.side_by_side()).map(|k| match k {
             1 => "3d".to_string(),
             crate::vessel_pane::FULL => "vessel".to_string(),
             k => format!("{:?}", PLANES[[0, 0, 1, 2][k.min(3)]]).to_lowercase(),

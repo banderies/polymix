@@ -563,7 +563,9 @@ impl SegmentationWorkspace {
                 self.vessel_button(ui);
             }
             polymix_imaging::layers::info_button(ui, &mut self.info);
-            self.picture_menu(ui);
+            if !paired {
+                self.picture_menu(ui);
+            }
             ui.checkbox(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");
             ui.separator();

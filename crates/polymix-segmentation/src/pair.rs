@@ -298,6 +298,14 @@ impl Pair {
 }
 
 impl SegmentationWorkspace {
+    /// Show the views of `layout`: they come back when the vessel view filled the area.
+    pub(crate) fn show_pair(&mut self, layout: PairLayout, plane: usize) {
+        self.scans.pair.show(layout, plane);
+        if self.side_by_side() {
+            self.maximized.take_if(|m| *m == crate::vessel_pane::FULL);
+        }
+    }
+
     /// The two scans are shown side by side (asked for, and both are there).
     pub(crate) fn side_by_side(&self) -> bool {
         self.scans.pair.on && self.both_open()
@@ -984,21 +992,21 @@ impl SegmentationWorkspace {
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
-        let pair = &mut self.scans.pair;
-        let mut layout = pair.layout;
+        let pair = &self.scans.pair;
+        let (mut layout, mut chosen) = (pair.layout, false);
         egui::ComboBox::from_id_salt("segmentation.pair_layout").selected_text(layout.label()).width(90.0).show_ui(ui, |ui| {
             for l in PairLayout::ALL {
-                ui.selectable_value(&mut layout, l, l.label()).on_hover_text(l.about());
+                chosen |= ui.selectable_value(&mut layout, l, l.label()).on_hover_text(l.about()).clicked();
             }
         });
         let mut plane = pair.plane;
         if layout.one_plane() {
             for (k, name) in ["A", "S", "C"].into_iter().enumerate() {
-                ui.selectable_value(&mut plane, k, name).on_hover_text(PLANES[k].label());
+                chosen |= ui.selectable_value(&mut plane, k, name).on_hover_text(PLANES[k].label()).clicked();
             }
         }
-        if (layout, plane) != (pair.layout, pair.plane) {
-            pair.show(layout, plane);
+        if chosen {
+            self.show_pair(layout, plane);
         }
     }
 
@@ -1062,7 +1070,7 @@ impl SegmentationWorkspace {
                 let (layout, plane) = arg.split_once(',').unwrap_or((arg, ""));
                 let plane = kept::PLANE_KEYS.iter().position(|p| *p == plane).unwrap_or(self.scans.pair.plane);
                 if let Some(l) = PairLayout::of_key(layout) {
-                    self.scans.pair.show(l, plane);
+                    self.show_pair(l, plane);
                 }
             }
             // seg.link:on|off, or seg.link:position|zoom|angle|window,on|off

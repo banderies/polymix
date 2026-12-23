@@ -82,11 +82,13 @@ impl SegmentationWorkspace {
             done.push(if on { "the scans are side by side" } else { "the scans are shown one over the other" }.to_string());
         }
         let later = if self.side_by_side() { "" } else { " (once side_by_side is on)" };
-        let pair = &mut self.scans.pair;
         if layout.is_some() || plane.is_some() {
-            pair.show(layout.unwrap_or(pair.layout), plane.unwrap_or(pair.plane));
+            let pair = &self.scans.pair;
+            self.show_pair(layout.unwrap_or(pair.layout), plane.unwrap_or(pair.plane));
+            let pair = &self.scans.pair;
             done.push(format!("side by side as {}, {}{later}", pair.layout.key(), PLANE_KEYS[pair.plane]));
         }
+        let pair = &mut self.scans.pair;
         if let Some(on) = a.opt_bool("linked") {
             pair.linked = on;
             done.push(format!("the views {}linked{later}", if on { "" } else { "not " }));
