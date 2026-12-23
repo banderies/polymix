@@ -15,6 +15,18 @@ const TO_2D: &str = "Back to the stock 2D views (M): planes along the scan's sli
 const TO_MPR: &str = "MPR (M): drag the coloured lines to move the planes, their dots to turn them, the triangles for a slab";
 const STRAIGHTEN: &str = "Reset slice orientations (R): the planes straight again, still in MPR";
 
+/// How the image is shown, in a toolbar that wraps. The slab's thickness keeps its room while
+/// there is none, and as it grows: a slab opened by its triangles must not wrap the toolbar and
+/// move the views meanwhile.
+pub(crate) fn display_in_a_row(ui: &mut egui::Ui, state: &mut polymix_imaging::ViewState, vol: &mm_volume::load::LoadedVolume) {
+    let width = std::mem::replace(&mut ui.spacing_mut().interact_size.x, 66.0);
+    layers::display_controls(ui, "segmentation", state, vol);
+    if state.slab.mode == SlabMode::Off {
+        ui.add_enabled(false, egui::DragValue::new(&mut state.slab.mm.clone()).suffix(" mm")).on_disabled_hover_text("Slab thickness: choose how the slab is combined first");
+    }
+    ui.spacing_mut().interact_size.x = width;
+}
+
 /// A choice in a viewer bar.
 enum Pick {
     To2d,
@@ -82,10 +94,8 @@ impl SegmentationWorkspace {
             self.set_mpr(true);
         }
         let turned = self.state.as_ref().is_some_and(|s| s.frames.is_some());
-        // (The redesigns' toolbars wrap: there it keeps its room, so that MPR does not move the
-        // views.)
-        let there = on || crate::look::Look::of(ui) != crate::look::Look::Current;
-        if there && ui.add_enabled(turned, egui::Button::new("⟲")).on_hover_text(STRAIGHTEN).clicked() {
+        // (The toolbar wraps: it keeps its room, so that MPR does not move the views.)
+        if ui.add_enabled(turned, egui::Button::new("⟲")).on_hover_text(STRAIGHTEN).clicked() {
             self.straighten();
         }
     }
@@ -109,6 +119,22 @@ impl SegmentationWorkspace {
             ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().interact_size.y = BAR - 4.0;
+            let (c, w) = state.window;
+            let window_text = format!("C:{c:.0} W:{w:.0} ▾");
+            let mode = match (mpr, slab.mode) {
+                (false, SlabMode::Off) => "2D".to_string(),
+                (false, m) => format!("2D {}", m.label()),
+                (true, SlabMode::Off) => "Thin MPR".to_string(),
+                (true, m) => m.label().to_string(),
+            };
+            let mm = if slab.mode == SlabMode::Off { slice_mm } else { slab.mm };
+            let [mode, mm, percent] = [format!("{mode} ▾"), format!("{mm:.1} mm ▾"), format!("{:.0}% ▾", zoom * 100.0)];
+            // (What has no room in a narrow view is in a menu at the end, and not cut off.)
+            let need = |ui: &egui::Ui, texts: &[&str]| texts.iter().map(|t| ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(12.0), Color32::WHITE).size().x + 13.0).sum::<f32>();
+            let ways_back: &[&str] = if mpr { &["2D", "⟲"] } else { &[] };
+            let back = need(ui, ways_back);
+            let all_fit = back + need(ui, &[&window_text, &mode, &mm, &percent]) <= inner.width();
+            let window_fits = all_fit || back + need(ui, &[&window_text, "… ▾"]) <= inner.width();
             // The way back first, so it is there however narrow the view.
             if mpr {
                 if ui.button(text("2D".into()).strong()).on_hover_text(TO_2D).clicked() {
@@ -118,56 +144,67 @@ impl SegmentationWorkspace {
                     pick = Some(Pick::Straighten);
                 }
             }
-            let (c, w) = state.window;
-            ui.menu_button(text(format!("C:{c:.0} W:{w:.0} ▾")), |ui| layers::window_menu(ui, state, &vol)).response.on_hover_text("Window: centre and width");
-            let mode = match (mpr, slab.mode) {
-                (false, SlabMode::Off) => "2D".to_string(),
-                (false, m) => format!("2D {}", m.label()),
-                (true, SlabMode::Off) => "Thin MPR".to_string(),
-                (true, m) => m.label().to_string(),
+            let mut window_button = |ui: &mut egui::Ui| {
+                ui.menu_button(text(window_text.clone()), |ui| layers::window_menu(ui, state, &vol)).response.on_hover_text("Window: centre and width");
             };
-            ui.menu_button(text(format!("{mode} ▾")), |ui| {
-                if ui.selectable_label(!mpr && slab.mode == SlabMode::Off, "2D").on_hover_text(TO_2D).clicked() {
-                    pick = Some(Pick::To2d);
-                }
-                ui.separator();
-                for (m, label) in [(SlabMode::Off, "Thin MPR"), (SlabMode::Max, "Maximum intensity (MIP)"), (SlabMode::Min, "Minimum intensity (MinIP)"), (SlabMode::Mean, "Average intensity (AvIP)")] {
-                    if ui.selectable_label(mpr && slab.mode == m, label).clicked() {
-                        pick = Some(Pick::Mpr(m));
+            if window_fits {
+                window_button(ui);
+            }
+            let rest = |ui: &mut egui::Ui| {
+                ui.menu_button(text(mode), |ui| {
+                    if ui.selectable_label(!mpr && slab.mode == SlabMode::Off, "2D").on_hover_text(TO_2D).clicked() {
+                        pick = Some(Pick::To2d);
                     }
-                }
-                ui.separator();
-                if ui.add_enabled(turned, egui::Button::new("Reset slice orientations")).on_hover_text(STRAIGHTEN).clicked() {
-                    pick = Some(Pick::Straighten);
-                }
-            })
-            .response
-            .on_hover_text("What the slice views show");
-            let mm = if slab.mode == SlabMode::Off { slice_mm } else { slab.mm };
-            ui.menu_button(text(format!("{mm:.1} mm ▾")), |ui| {
-                if ui.selectable_label(slab.mode == SlabMode::Off, format!("Thin ({slice_mm:.1} mm)")).clicked() {
-                    pick = Some(Pick::Thickness(0.0));
-                }
-                for t in THICKNESSES {
-                    if ui.selectable_label(slab.mode != SlabMode::Off && slab.mm == t, format!("{t:.0} mm")).clicked() {
-                        pick = Some(Pick::Thickness(t));
+                    ui.separator();
+                    for (m, label) in [(SlabMode::Off, "Thin MPR"), (SlabMode::Max, "Maximum intensity (MIP)"), (SlabMode::Min, "Minimum intensity (MinIP)"), (SlabMode::Mean, "Average intensity (AvIP)")] {
+                        if ui.selectable_label(mpr && slab.mode == m, label).clicked() {
+                            pick = Some(Pick::Mpr(m));
+                        }
                     }
-                }
-            })
-            .response
-            .on_hover_text("Slab thickness, for the three views");
-            ui.menu_button(text(format!("{:.0}% ▾", zoom * 100.0)), |ui| {
-                if ui.button("Fit").clicked() {
-                    pick = Some(Pick::Fit);
-                }
-                for z in [1.0, 1.5, 2.0, 3.0, 4.0, 8.0f32] {
-                    if ui.button(format!("{:.0}%", z * 100.0)).clicked() {
-                        pick = Some(Pick::Zoom(z));
+                    ui.separator();
+                    if ui.add_enabled(turned, egui::Button::new("Reset slice orientations")).on_hover_text(STRAIGHTEN).clicked() {
+                        pick = Some(Pick::Straighten);
                     }
-                }
-            })
-            .response
-            .on_hover_text(if of_both.is_some() { "Zoom of this view (100%: both scans fit)" } else { "Zoom of this view (100%: the whole slice fits)" });
+                })
+                .response
+                .on_hover_text("What the slice views show");
+                ui.menu_button(text(mm), |ui| {
+                    if ui.selectable_label(slab.mode == SlabMode::Off, format!("Thin ({slice_mm:.1} mm)")).clicked() {
+                        pick = Some(Pick::Thickness(0.0));
+                    }
+                    for t in THICKNESSES {
+                        if ui.selectable_label(slab.mode != SlabMode::Off && slab.mm == t, format!("{t:.0} mm")).clicked() {
+                            pick = Some(Pick::Thickness(t));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Slab thickness, for the three views");
+                ui.menu_button(text(percent), |ui| {
+                    if ui.button("Fit").clicked() {
+                        pick = Some(Pick::Fit);
+                    }
+                    for z in [1.0, 1.5, 2.0, 3.0, 4.0, 8.0f32] {
+                        if ui.button(format!("{:.0}%", z * 100.0)).clicked() {
+                            pick = Some(Pick::Zoom(z));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(if of_both.is_some() { "Zoom of this view (100%: both scans fit)" } else { "Zoom of this view (100%: the whole slice fits)" });
+            };
+            if all_fit {
+                rest(ui);
+            } else {
+                ui.menu_button(text("… ▾".into()), |ui| {
+                    if !window_fits {
+                        window_button(ui);
+                    }
+                    rest(ui);
+                })
+                .response
+                .on_hover_text("What has no room here: what the views show, the slab's thickness, the zoom");
+            }
         });
         match pick {
             Some(Pick::To2d) => self.set_mpr(false),

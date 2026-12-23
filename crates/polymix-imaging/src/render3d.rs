@@ -940,7 +940,7 @@ impl VolumeView3d {
                 }
             }
             Mode3d::Volume => {
-                room_for_slider(&mut child, 164.0);
+                room_for_slider(&mut child, "opacity");
                 child.add(egui::Slider::new(&mut self.opacity, 0.1..=5.0).logarithmic(true).text("opacity"));
             }
             Mode3d::Mip => {}
@@ -949,19 +949,24 @@ impl VolumeView3d {
         if has_labels {
             child.checkbox(&mut self.show_labels, "Segments");
             if self.show_labels {
-                room_for_slider(&mut child, 184.0);
+                room_for_slider(&mut child, "smoothing");
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
     }
 }
 
-/// A new row where a slider, `wide` with its number and its word, does not fit on this one.
-/// (Sliders do not wrap by themselves.)
-fn room_for_slider(ui: &mut egui::Ui, wide: f32) {
+/// A new row where a slider with its number and its `word` does not fit on this one. (Sliders do
+/// not wrap by themselves.) In a view narrower than that the slider is shorter.
+fn room_for_slider(ui: &mut egui::Ui, word: &str) {
+    let long = egui::Spacing::default().slider_width;
+    let text = ui.painter().layout_no_wrap(word.into(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x;
+    let wide = long + ui.spacing().interact_size.x + text + 2.0 * ui.spacing().item_spacing.x + 4.0;
     if ui.available_size_before_wrap().x < wide {
         ui.end_row();
     }
+    let short = (wide - ui.available_size_before_wrap().x).max(0.0);
+    ui.spacing_mut().slider_width = (long - short).max(30.0);
 }
 
 /// Every `stride`-th voxel of `vol` (clamped at the far edges), mapped by `f` from its index.

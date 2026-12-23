@@ -1606,6 +1606,7 @@ impl SliceView {
         };
         let title = opts.note.map_or(title, |[at, length]| format!("{} MPR · across the vessel · {at:.1} of {length:.1} mm", self.plane.label()));
         let colour = if state.mpr { mpr::mpr_colour(self.plane) } else { plane_colour(self.plane) };
+        let title = shortened(&title, &|t| painter.layout_no_wrap(t.into(), FontId::proportional(13.0), colour).size().x + 2.0 * pad + 4.0 <= rect.width());
         let title = painter.layout_no_wrap(title, FontId::proportional(13.0), colour);
         let titled = crate::layers::shadowed(&painter, rect.left_top() + Vec2::new(pad + 2.0, pad), title, colour);
         self.titled = titled.translate(-rect.min.to_vec2());
@@ -1620,7 +1621,6 @@ impl SliceView {
         // (Below a title that comes this far.)
         let y = if titled.right() + 10.0 > rect.center().x { titled.bottom() } else { rect.top() + pad };
         painter.text(Pos2::new(rect.center().x, y), Align2::CENTER_TOP, top, font.clone(), letters);
-        painter.text(Pos2::new(rect.center().x, rect.bottom() - pad), Align2::CENTER_BOTTOM, bottom, font.clone(), letters);
         // Slice position (as Slicer shows it) and number, and the window.
         let position = match &map.oblique {
             Some(g) => {
@@ -1647,15 +1647,52 @@ impl SliceView {
                 format!("{letter} {mm:.1} mm   {} / {n}{slab}", slice + 1)
             }
         };
-        painter.text(rect.left_bottom() + Vec2::new(pad + 2.0, -pad), Align2::LEFT_BOTTOM, position, font.clone(), text);
+        let position = in_lines(&position, &|t| painter.layout_no_wrap(t.into(), font.clone(), text).size().x + 2.0 * pad + 4.0 <= rect.width());
+        let at = painter.text(rect.left_bottom() + Vec2::new(pad + 2.0, -pad), Align2::LEFT_BOTTOM, position, font.clone(), text);
+        // (In a narrow view the direction stands above it, and the window is left out.)
+        let y = if at.right() + 8.0 > rect.center().x { at.top() } else { rect.bottom() - pad };
+        painter.text(Pos2::new(rect.center().x, y), Align2::CENTER_BOTTOM, bottom, font.clone(), letters);
         let (c, w) = state.window;
-        painter.text(rect.right_bottom() + Vec2::new(-pad - 2.0, -pad), Align2::RIGHT_BOTTOM, format!("W {w:.0}  L {c:.0}"), font, text);
+        let window = painter.layout_no_wrap(format!("W {w:.0}  L {c:.0}"), font, text);
+        let corner = rect.right_bottom() - Vec2::splat(pad) - Vec2::new(2.0, 0.0) - window.size();
+        if corner.x > at.right() + 8.0 {
+            painter.galley(corner, window, text);
+        }
+    }
+}
+
+/// A title (parts between dots) with as much of it as fits: its first part stays, and of the
+/// others the last is the last to go.
+fn shortened(title: &str, fits: &dyn Fn(&str) -> bool) -> String {
+    let mut parts: Vec<_> = title.split(" · ").collect();
+    while parts.len() > 1 && !fits(&parts.join(" · ")) {
+        parts.remove(1);
+    }
+    parts.join(" · ")
+}
+
+/// `text` in as many lines as it takes to fit, broken at its wider gaps.
+fn in_lines(text: &str, fits: &dyn Fn(&str) -> bool) -> String {
+    match text.rsplit_once("  ").filter(|_| !fits(text)) {
+        Some((a, b)) => format!("{}\n{}", in_lines(a.trim_end(), fits), b.trim_start()),
+        None => text.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_position_is_broken_at_its_gaps() {
+        let to = |n: usize| in_lines("R -3.0  A -0.7  S -1.3 mm   Max 5 mm", &|t| t.len() <= n);
+        assert_eq!(to(99), "R -3.0  A -0.7  S -1.3 mm   Max 5 mm");
+        assert_eq!(to(26), "R -3.0  A -0.7  S -1.3 mm\nMax 5 mm");
+        assert_eq!(to(15), "R -3.0  A -0.7\nS -1.3 mm\nMax 5 mm");
+        assert_eq!(to(2), "R -3.0\nA -0.7\nS -1.3 mm\nMax 5 mm");
+        let title = |n: usize| shortened("Axial MPR · across the vessel · 20.0 of 68.8 mm", &|t| t.chars().count() <= n);
+        assert_eq!([title(99), title(30), title(12)], ["Axial MPR · across the vessel · 20.0 of 68.8 mm", "Axial MPR · 20.0 of 68.8 mm", "Axial MPR"]);
+    }
     use crate::oblique::{rotated, standard_frame};
     use mm_volume::geometry::Geometry;
 

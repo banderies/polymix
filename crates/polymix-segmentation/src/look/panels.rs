@@ -533,14 +533,7 @@ impl SegmentationWorkspace {
             self.mpr_switch(ui);
             let (Some(v), Some(state)) = (&self.volume, &mut self.state) else { return };
             ui.separator();
-            // (The slab's thickness keeps its room while there is none, and as it grows: a slab
-            // opened by its triangles must not wrap the toolbar and move the views meanwhile.)
-            let width = std::mem::replace(&mut ui.spacing_mut().interact_size.x, 66.0);
-            polymix_imaging::layers::display_controls(ui, "segmentation", state, v);
-            if state.slab.mode == polymix_imaging::SlabMode::Off {
-                ui.add_enabled(false, egui::DragValue::new(&mut state.slab.mm.clone()).suffix(" mm")).on_disabled_hover_text("Slab thickness: choose how the slab is combined first");
-            }
-            ui.spacing_mut().interact_size.x = width;
+            crate::mpr::display_in_a_row(ui, state, v);
             self.overlay_menu(ui, was_open);
             ui.weak("Segments").on_hover_text("How solid the segments' colours are in the slice views (0: hidden)");
             ui.spacing_mut().slider_width = 70.0;

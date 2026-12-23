@@ -1861,7 +1861,7 @@ impl SegmentationWorkspace {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         // The Overlay menu asks for its list as it opens (not every frame it is open).
         let was_open = std::mem::take(&mut self.overlay_menu_open);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let paired = self.side_by_side();
             if paired {
                 self.pair_heading(ui);
@@ -1904,7 +1904,7 @@ impl SegmentationWorkspace {
             if ui.small_button("Auto").on_hover_text("1st–99th percentile of the volume").clicked() {
                 state.window = v.auto_window;
             }
-            polymix_imaging::layers::display_controls(ui, "segmentation", state, v);
+            mpr::display_in_a_row(ui, state, v);
             self.overlay_menu(ui, was_open);
             ui.separator();
             if ui.button("Fit").on_hover_text("Fit every view to the image (zoom and pan back to the start)").clicked() {

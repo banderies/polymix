@@ -631,8 +631,13 @@ impl PolymixApp {
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             // window:minimize / window:restore — e.g. to test what happens while it is not drawn;
-            // window:fullscreen / window:windowed — full screen (macOS: its own space).
+            // window:fullscreen / window:windowed — full screen (macOS: its own space);
+            // window:1100x760 — that size (points).
             "window" => ctx.send_viewport_cmd(match arg {
+                a if a.split_once('x').is_some_and(|(w, h)| w.parse::<f32>().is_ok() && h.parse::<f32>().is_ok()) => {
+                    let (w, h) = a.split_once('x').unwrap_or_default();
+                    egui::ViewportCommand::InnerSize(egui::vec2(w.parse().unwrap_or(1440.0), h.parse().unwrap_or(900.0)))
+                }
                 "fullscreen" | "windowed" => egui::ViewportCommand::Fullscreen(arg == "fullscreen"),
                 _ => egui::ViewportCommand::Minimized(arg == "minimize"),
             }),

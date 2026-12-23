@@ -16,6 +16,8 @@ mod acts;
 mod kept;
 mod moving;
 mod pointer;
+#[cfg(test)]
+mod narrow_tests;
 pub(crate) use acts::with_args;
 
 /// What the scans are called over their views.
@@ -1143,6 +1145,21 @@ pub(crate) mod tests {
         pub size: egui::Vec2,
         pub texts: Vec<(String, Pos2)>,
         pub lines: Vec<(Color32, [Pos2; 2])>,
+        /// The texts of the last frame of which a part is cut off at the side, and where.
+        pub cut: Vec<(String, Rect)>,
+    }
+
+    fn cut(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+        match s {
+            egui::Shape::Text(t) => {
+                let r = t.visual_bounding_rect();
+                if r.is_positive() && r.intersects(clip) && (r.left() < clip.left() - 1.0 || r.right() > clip.right() + 1.0) {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| cut(s, clip, out)),
+            _ => {}
+        }
     }
 
     fn texts(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
@@ -1169,7 +1186,7 @@ pub(crate) mod tests {
             ws.scans.set_pose(truth);
             ws.look.look = look;
             ws.message = None;
-            let mut rig = Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new() };
+            let mut rig = Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new(), cut: Vec::new() };
             rig.idle(3);
             rig
         }
@@ -1178,7 +1195,7 @@ pub(crate) mod tests {
         pub(in crate::pair) fn blank() -> Self {
             let ctx = egui::Context::default();
             let ws = SegmentationWorkspace::new(&ctx, None);
-            Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new() }
+            Self { ws, ctx, time: 0.0, size: vec2(1440.0, 900.0), texts: Vec::new(), lines: Vec::new(), cut: Vec::new() }
         }
 
         /// Side by side in `layout`, from the first frame.
@@ -1211,6 +1228,8 @@ pub(crate) mod tests {
             });
             self.texts.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut self.texts));
+            self.cut.clear();
+            out.shapes.iter().for_each(|s| cut(&s.shape, s.clip_rect, &mut self.cut));
             self.lines.clear();
             out.shapes.iter().for_each(|s| crate::bench::lines(&s.shape, &mut self.lines));
         }
