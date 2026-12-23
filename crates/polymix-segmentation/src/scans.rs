@@ -211,6 +211,8 @@ pub(crate) struct Scans {
     /// back from it) are placed on scan 1 as the scans are placed: the Mesh tab's space is
     /// scan 1's.
     pub meshes_on_first: bool,
+    /// The scans shown side by side.
+    pub pair: crate::pair::Pair,
 }
 
 impl Default for Scans {
@@ -243,6 +245,7 @@ impl Default for Scans {
             menu_open: false,
             close_armed: false,
             meshes_on_first: true,
+            pair: Default::default(),
         }
     }
 }
@@ -641,7 +644,7 @@ impl SegmentationWorkspace {
                 // (Left in MPR when it was last in the views.)
                 s.to_2d();
             }
-            (s.mpr, s.frames) = (mpr, frames);
+            (s.mpr, s.frames, s.resliced) = (mpr, frames.filter(|_| mpr), false);
             if mpr {
                 s.slab = slab;
             }
@@ -697,6 +700,7 @@ impl SegmentationWorkspace {
         self.scans.points = Default::default();
         self.scans.move_tool = false;
         self.scans.close_armed = false;
+        self.scans.pair.on = false;
         Ok("Closed scan 2".into())
     }
 
@@ -716,7 +720,7 @@ impl SegmentationWorkspace {
 
     /// Stop showing the other scan over this one (it is shown again by the next frame's
     /// [`Self::place_other`] while `show` holds).
-    fn drop_ours(&mut self) {
+    pub(crate) fn drop_ours(&mut self) {
         let ours = self.state.as_ref().and_then(|s| s.fusion.as_ref()).is_some_and(|f| self.scans.is_ours(f));
         if ours {
             self.state.as_mut().expect("checked").fusion = None;
@@ -775,6 +779,12 @@ impl SegmentationWorkspace {
     /// Show the other scan over the one in the views, where the placement puts it (each frame,
     /// before the toolbar and the views); not while the Overlay menu's image is shown.
     pub(crate) fn place_other(&mut self) {
+        self.leave_pair();
+        // Side by side, each scan is in views of its own.
+        if self.side_by_side() {
+            self.drop_ours();
+            return;
+        }
         let sc = &self.scans;
         let (Some(other), Some(vol), Some(state)) = (sc.other.as_ref(), &self.volume, self.state.as_mut()) else { return };
         let (Some(ov), Some(os)) = (&other.volume, &other.state) else { return };
@@ -808,6 +818,9 @@ impl SegmentationWorkspace {
     /// scan; the Overlay menu's image only stands in for it (choosing one hides it:
     /// [`Self::poll_overlays`]).
     pub(crate) fn read_back(&mut self) {
+        if self.side_by_side() {
+            return;
+        }
         let Some(other) = self.scans.other.as_mut() else { return };
         if other.volume.is_none() || !self.scans.show {
             return;

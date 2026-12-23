@@ -18,4 +18,4 @@ pub use layers::{ColourMap, Compare, Fusion, Layout, Slab, SlabMode};
 pub use measure::{MeasureTool, Measurements};
 pub use nav::{drag_window, DragPhase, Nav, NavEvents, ToolDrag};
 pub use render3d::{Mode3d, Over, VolumeView3d};
-pub use slice_view::{plane_colour, LabelOverlay, SliceOptions, SliceResponse, Sight, SliceView, ViewMap, ViewState, PLANES, grid_frames, step_beside, step_slices, way_in};
+pub use slice_view::{plane_colour, LabelOverlay, SliceOptions, SliceResponse, OtherGrid, Sight, SliceView, ViewMap, ViewState, PLANES, grid_frames, step_beside, step_slices};

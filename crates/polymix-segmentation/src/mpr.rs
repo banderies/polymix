@@ -52,7 +52,10 @@ impl SegmentationWorkspace {
 
     /// The planes straight again (along the voxel grid), still in MPR.
     pub(crate) fn straighten(&mut self) {
-        if self.state.as_mut().and_then(|s| s.frames.take()).is_some() {
+        if self.state.as_mut().and_then(|s| {
+            s.resliced = false;
+            s.frames.take()
+        }).is_some() {
             self.planes_moved();
         }
     }
@@ -87,6 +90,8 @@ impl SegmentationWorkspace {
 
     /// The viewer controls under slice view `k` (index into `views`), in `rect`.
     pub(crate) fn viewer_bar(&mut self, ui: &mut egui::Ui, k: usize, rect: Rect) {
+        // (Side by side there is one under each scan's: their menus stay their own.)
+        let side = self.side_by_side().then_some(self.scans.editing_second);
         let (Some(vol), Some(state)) = (self.volume.clone(), &mut self.state) else { return };
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(52, 53, 57));
         let mut pick = None;
@@ -95,7 +100,8 @@ impl SegmentationWorkspace {
         let (mpr, turned, slab) = (state.mpr, state.frames.is_some(), state.slab);
         let text = |s: String| RichText::new(s).size(12.0).color(Color32::from_gray(225));
         let inner = rect.shrink2(egui::vec2(4.0, 1.0));
-        ui.scope_builder(egui::UiBuilder::new().id_salt(("segmentation.viewer_bar", k)).max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        let place = side.map_or_else(|| egui::UiBuilder::new().id_salt(("segmentation.viewer_bar", k)), |n| egui::UiBuilder::new().scope_id(egui::Id::unique(("segmentation.viewer_bar", n, k))));
+        ui.scope_builder(place.max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
             ui.spacing_mut().item_spacing.x = 2.0;

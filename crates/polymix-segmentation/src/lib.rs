@@ -20,6 +20,7 @@ mod panel;
 mod lines;
 mod look;
 mod mpr;
+mod pair;
 mod planar;
 mod points;
 mod saved;
@@ -1278,7 +1279,8 @@ impl SegmentationWorkspace {
     /// in progress, then the effect; ← → ↑ ↓ the slice under the pointer; i intensity
     /// masking on / off (the threshold range); 1–0 the first ten effects, ⇧1–⇧0 the next;
     /// ` the effect used before; Space what is written and drawn over the slice views; − / + the brush; q / w the previous / next segment; in
-    /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight.
+    /// Draw, Enter fills and x takes back a point; m MPR and back to 2D, r the planes straight;
+    /// b two scans side by side, or one over the other.
     fn keys(&mut self, ctx: &egui::Context) {
         self.follow_effect();
         use egui::{Key, Modifiers};
@@ -1288,6 +1290,7 @@ impl SegmentationWorkspace {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
             self.info = !self.info;
         }
+        self.pair_keys(ctx);
         if self.running.is_some() {
             return;
         }
@@ -1654,6 +1657,7 @@ impl SegmentationWorkspace {
             // seg.maximize:axial|3d|sagittal|coronal — one view fills the view area (anything
             // else: back to four).
             "seg.maximize" => self.maximized = ["axial", "3d", "sagittal", "coronal"].iter().position(|n| *n == arg),
+            _ if self.pair_step(cmd, arg) => {}
             _ => {
                 // Effect settings.
                 let Some(st) = &mut self.settings else { return };
@@ -1762,6 +1766,7 @@ impl SegmentationWorkspace {
                 o.dims[0], o.dims[1], o.dims[2],
                 self.scans.look.fade, p[0], p[1], p[2], p[3], p[4], p[5], p[6]
             );
+            message += &self.pair_log();
         }
         if self.pending.is_some() {
             message += " pending=another-grid";
@@ -1801,11 +1806,16 @@ impl SegmentationWorkspace {
                 ui.weak("No volume");
                 return;
             };
-            ui.label(egui::RichText::new(&src.label).strong());
-            if src.missing {
+            let paired = self.side_by_side();
+            if paired {
+                self.pair_heading(ui);
+            } else {
+                ui.label(egui::RichText::new(&src.label).strong());
+            }
+            if src.missing && !paired {
                 ui.colored_label(WARN, "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid: they can be meshed, saved and registered. To bring the image back, add its folder in the Browser tab and select it (scan 2: Replace scan 2)");
             }
-            if let Some(v) = &self.volume {
+            if let Some(v) = self.volume.as_ref().filter(|_| !paired) {
                 let g = &v.geometry;
                 let mut info = format!("{} × {} × {} · {:.2} × {:.2} × {:.2} mm · {}", v.dims[0], v.dims[1], v.dims[2], g.spacing[0], g.spacing[1], g.spacing[2], g.orientation());
                 if src.volumes > 1 {
@@ -1837,13 +1847,16 @@ impl SegmentationWorkspace {
                 }
                 self.view3d.reset_camera();
             }
-            egui::ComboBox::from_id_salt("segmentation.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
-                for l in polymix_imaging::Layout::ALL {
-                    if ui.selectable_value(&mut self.layout, l, l.label()).clicked() {
-                        self.maximized = None;
+            if !paired {
+                egui::ComboBox::from_id_salt("segmentation.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
+                    for l in polymix_imaging::Layout::ALL {
+                        if ui.selectable_value(&mut self.layout, l, l.label()).clicked() {
+                            self.maximized = None;
+                        }
                     }
-                }
-            });
+                });
+            }
+            self.pair_controls(ui);
             polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.toggle_value(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.separator();
@@ -1854,6 +1867,7 @@ impl SegmentationWorkspace {
     }
 
     fn fusion_bar(&mut self, ui: &mut egui::Ui) {
+        self.no_overlay_row(ui);
         if let Some(f) = self.state.as_mut().and_then(|s| s.fusion.as_mut()) {
             if !polymix_imaging::layers::fusion_controls(ui, "segmentation", f) {
                 self.close_overlay();
@@ -1943,7 +1957,7 @@ impl SegmentationWorkspace {
     /// them from their own names: *Hide identifiers* changed, whatever is selected in Browser.
     pub fn name_images(&mut self, shown: &dyn Fn(&str) -> String) {
         let other = self.scans.other.as_deref_mut();
-        let (other, state) = other.map_or((None, None), |o| (o.source.as_mut(), o.state.as_mut()));
+        let (other, state, parked) = other.map_or((None, None, None), |o| (o.source.as_mut(), o.state.as_mut(), Some(&mut o.overlay_choices)));
         let reading = self.scans.loading.as_mut().map(|(_, s)| s).into_iter().chain(self.pending.as_mut().map(|(s, _)| s));
         for s in self.source.as_mut().into_iter().chain(other).chain(reading) {
             s.label = shown(s.image.as_ref().map_or(&s.name, |v| &v.name));
@@ -1951,7 +1965,7 @@ impl SegmentationWorkspace {
         for f in self.state.as_mut().into_iter().chain(state).filter_map(|s| s.fusion.as_mut()).filter(|f| !f.source.is_empty()) {
             f.name = shown(&f.source);
         }
-        for (v, label) in &mut self.overlay_choices {
+        for (v, label) in self.overlay_choices.iter_mut().chain(parked.into_iter().flatten()) {
             *label = shown(&v.name);
         }
     }
@@ -2004,6 +2018,9 @@ impl SegmentationWorkspace {
     }
 
     fn views_ui(&mut self, ui: &mut egui::Ui, render_state: Option<&egui_wgpu::RenderState>) {
+        if self.side_by_side() {
+            return self.pair_ui(ui, render_state);
+        }
         let full = ui.available_rect_before_wrap();
         // Axial, 3D, sagittal and coronal as the layout places them; or one of them filling
         // the area.
@@ -2027,7 +2044,7 @@ impl SegmentationWorkspace {
         }
         // Planes turned any other way (⌥ + drag, along a vessel) are MPR's.
         if let Some(s) = &mut self.state {
-            s.mpr |= s.frames.is_some();
+            s.mpr |= s.frames.is_some() && !s.resliced;
         }
         let mut show = self.slice_views(ui, &vol, [self.rects[0], self.rects[2], self.rects[3]], true, None);
         self.slice_input(ui, &vol, &mut show);
@@ -2086,6 +2103,8 @@ impl SegmentationWorkspace {
             tool_secondary_drag: matches!(effect, Some(Effect::ThresholdGrow | Effect::SelectPart)),
             info: self.info,
             held: on_point || self.measure.on_one(),
+            beside: side.map(|n| pair::NAMES[n]),
+            ..Default::default()
         };
         // Slice views: the labels (or the threshold preview) under a version of their own.
         if live {
@@ -2133,6 +2152,9 @@ impl SegmentationWorkspace {
     fn slice_input(&mut self, ui: &egui::Ui, vol: &LoadedVolume, SliceShow { responses, maps, .. }: &mut SliceShow) {
         let ctx = ui.ctx();
         self.hover = responses.iter().find_map(|(p, r)| r.hover_voxel.map(|v| (*p, v)));
+        if let Some(k) = self.hover.and_then(|(plane, _)| PLANES.iter().position(|p| *p == plane)) {
+            self.scans.pair.pointed = k;
+        }
         self.press_again &= ui.input(|i| i.pointer.primary_down());
         if self.press_again {
             responses.iter_mut().for_each(|(_, r)| r.left_drag_voxel = None);
@@ -2160,7 +2182,11 @@ impl SegmentationWorkspace {
         self.measure.paint(ui, vol, maps, pointer);
         if self.info {
             self.paint_match_points(ui, maps);
-            self.view_corners(ui, maps);
+            if self.side_by_side() {
+                self.side_corners(ui, maps, live);
+            } else {
+                self.view_corners(ui, maps);
+            }
             // (The point selected is one of the scan in use.)
             let points = (!live).then(|| std::mem::take(&mut self.points));
             self.paint_vessels(ui, maps, None);
@@ -2176,12 +2202,13 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let colours = self.view_colours();
         let mut toggle = false;
+        let side_by_side = self.side_by_side().then(|| self.pair_fade());
         // The finished segments (not every brush dab).
         let state = self.state.as_mut().expect("checked above");
         let labels3d = self.seg.as_ref().filter(|s| !s.segments.is_empty()).map(|s| LabelOverlay { labels: &s.labels, colours: &colours, opacity: 1.0, version: s.version_3d });
         // The other scan, faded over this one as in the slices, each with its own segments.
         let to_other = self.scans.to_other_world();
-        let fade = state.fusion.as_ref().filter(|f| self.scans.is_ours(f)).map_or(0.0, scans::fade_3d);
+        let fade = side_by_side.unwrap_or_else(|| state.fusion.as_ref().filter(|f| self.scans.is_ours(f)).map_or(0.0, scans::fade_3d));
         let other_colours = self.scans.other.as_ref().and_then(|o| o.seg.as_ref()).filter(|s| fade > 0.0 && !s.segments.is_empty()).map(|s| s.colours());
         let over = self.scans.other.as_mut().and_then(|o| {
             let labels = o.seg.as_ref().zip(other_colours.as_ref()).map(|(s, colours)| LabelOverlay { labels: &s.labels, colours, opacity: 1.0, version: s.version_3d });

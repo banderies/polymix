@@ -508,15 +508,20 @@ impl SegmentationWorkspace {
                     about += &format!(" · first of {} volumes", src.volumes);
                 }
             }
-            title(ui, &src.label).on_hover_text(&about);
-            if let Some(v) = &self.volume {
+            let paired = self.side_by_side();
+            if paired {
+                self.pair_heading(ui);
+            } else {
+                title(ui, &src.label).on_hover_text(&about);
+            }
+            if let Some(v) = self.volume.as_ref().filter(|_| !paired) {
                 let [x, y, z] = [0, 1, 2].map(|k| format!("{:.2}", v.geometry.spacing[k]));
                 hint(ui, if x == y && y == z { format!("{x} mm") } else { format!("{x} × {y} × {z} mm") }).on_hover_text(&about);
             }
-            if src.missing {
+            if src.missing && !paired {
                 ui.colored_label(warn(ui), "⚠ image not found").on_hover_text("The project's segments are here, on an empty image of the same grid. To bring the image back, add its folder in the Browser tab and select it (scan 2: Replace scan 2)");
             }
-            if let Some(o) = self.volume.as_ref().map(|v| v.geometry.obliquity_deg()).filter(|o| *o > 1.0) {
+            if let Some(o) = self.volume.as_ref().map(|v| v.geometry.obliquity_deg()).filter(|o| *o > 1.0 && !paired) {
                 ui.colored_label(warn(ui), format!("⚠ oblique {o:.0}°")).on_hover_text("The views follow the voxel grid: each shows the patient plane nearest to it");
             }
             self.loading_bar(ui);
@@ -546,13 +551,16 @@ impl SegmentationWorkspace {
                 }
                 self.view3d.reset_camera();
             }
-            egui::ComboBox::from_id_salt("segmentation.look.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
-                for l in polymix_imaging::Layout::ALL {
-                    if ui.selectable_value(&mut self.layout, l, l.label()).clicked() {
-                        self.maximized = None;
+            if !paired {
+                egui::ComboBox::from_id_salt("segmentation.look.layout").selected_text(self.layout.label()).width(110.0).show_ui(ui, |ui| {
+                    for l in polymix_imaging::Layout::ALL {
+                        if ui.selectable_value(&mut self.layout, l, l.label()).clicked() {
+                            self.maximized = None;
+                        }
                     }
-                }
-            });
+                });
+            }
+            self.pair_controls(ui);
             polymix_imaging::layers::info_button(ui, &mut self.info);
             ui.checkbox(&mut self.crosshair, "Crosshair").on_hover_text("Show where the other two planes cut each view");
             ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Interpolate between voxels (off: each voxel is a sharp square)");

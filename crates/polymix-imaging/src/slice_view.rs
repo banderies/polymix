@@ -118,8 +118,9 @@ pub struct SliceOptions {
     /// ("Scan 2"). Its crosshair may then lie outside it, where the other image goes on; a plane
     /// that misses it is black and says how far off it is.
     pub beside: Option<&'static str>,
-    /// Slices scrolled are only told ([`SliceResponse::slices`]): the image beside it moves both.
-    pub slices_told: bool,
+    /// The image beside it shows its own slices, and this one the same planes: it scrolls by
+    /// that one's slices.
+    pub slices_of: Option<OtherGrid>,
 }
 
 /// How a view is looked at, whatever the image in it: screen points per millimetre, and where
@@ -132,7 +133,7 @@ pub struct Sight {
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, beside: None, slices_told: false }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, beside: None, slices_of: None }
     }
 }
 
@@ -153,8 +154,6 @@ pub struct SliceResponse {
     pub tool_drag: Option<(crate::ToolDrag, Option<DVec3>)>,
     /// Double-clicked (the layout around the view decides what that does).
     pub double_clicked: bool,
-    /// Slices scrolled and not taken here ([`SliceOptions::slices_told`]).
-    pub slices: i64,
     /// Where voxels of the slice shown were drawn this frame (to draw over the view).
     pub map: ViewMap,
 }
@@ -457,21 +456,47 @@ pub fn step_slices(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i
     }
 }
 
-/// [`step_slices`] for an image shown beside another ([`SliceOptions::beside`]): the crosshair
-/// may lie outside this one, and moves across the planes only.
-pub fn step_beside(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i64) {
-    let index = crate::PLANES.iter().position(|p| *p == plane).unwrap_or(0);
-    let Some(f) = state.frames else { return step_slices(vol, state, plane, n) };
-    let g = ObliqueGrid::new(vol, f[index], state.cursor);
-    let w = slide(vol, g.to_world.transform_point3(state.cursor), f[index][2], g.px * n as f64);
-    state.cursor = g.to_voxel.transform_point3(w);
+/// The grid of the image one is shown beside: which of its voxels lie where this one's do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OtherGrid {
+    /// This image's voxels → that one's.
+    to: glam::DMat4,
+    /// For the views of [`crate::PLANES`]: the axis its slices are along, and which way a step
+    /// goes on it.
+    slices: [(usize, i64); 3],
 }
 
-/// The way (mm, along `normal`) from the plane through `at` (RAS) across it to the volume's
-/// outermost voxels; 0 when the plane passes between them.
-pub fn way_in(vol: &LoadedVolume, at: DVec3, normal: DVec3) -> f64 {
-    let (lo, hi) = reach(vol, at, normal, 0.0);
-    lo.max(0.0) + hi.min(0.0)
+impl OtherGrid {
+    /// `other`'s, for `vol`: `to_other` takes `vol`'s world to that one's.
+    pub fn new(vol: &LoadedVolume, other: &LoadedVolume, to_other: glam::DMat4) -> Self {
+        let slices = crate::PLANES.map(|plane| {
+            let g = Grid::new(other, plane);
+            (g.axes.slice, g.step)
+        });
+        Self { to: other.geometry.matrix().inverse() * to_other * vol.geometry.matrix(), slices }
+    }
+}
+
+/// [`step_slices`] for an image shown beside another ([`SliceOptions::beside`]): the crosshair
+/// may lie outside this one, and moves across the planes only. With `other`, by the slices of
+/// that grid, as far as this image goes (and not only that one).
+pub fn step_beside(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i64, other: Option<&OtherGrid>) {
+    let index = crate::PLANES.iter().position(|p| *p == plane).unwrap_or(0);
+    let Some(f) = state.frames else { return step_slices(vol, state, plane, n) };
+    let Some(o) = other else {
+        let g = ObliqueGrid::new(vol, f[index], state.cursor);
+        let w = slide(vol, g.to_world.transform_point3(state.cursor), f[index][2], g.px * n as f64);
+        state.cursor = g.to_voxel.transform_point3(w);
+        return;
+    };
+    let (a, step) = o.slices[index];
+    let to_own = o.to.inverse();
+    let ends = corners(vol, 0.0).map(|c| (o.to * vol.geometry.matrix().inverse()).transform_point3(c)[a]);
+    let (lo, hi) = ends.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    let mut at = o.to.transform_point3(state.cursor);
+    let k = at[a].round().max((lo - 1e-6).ceil()).min((hi + 1e-6).floor()) + (n * step) as f64;
+    at[a] = k.max((lo - 1e-6).ceil()).min((hi + 1e-6).floor());
+    state.cursor = to_own.transform_point3(at);
 }
 
 /// Voxel index nearest coordinate `x` on an axis of `n` voxels.
@@ -1157,8 +1182,7 @@ impl SliceView {
         let slices = if tool_drag { 0 } else { ev.slices as i64 };
         match (slices, opts.beside) {
             (0, _) => {}
-            _ if opts.slices_told => {}
-            (n, Some(_)) => step_beside(vol, state, self.plane, n),
+            (n, Some(_)) => step_beside(vol, state, self.plane, n, opts.slices_of.as_ref()),
             (n, None) => step_slices(vol, state, self.plane, n),
         }
         if let Some(d) = ev.window {
@@ -1203,7 +1227,7 @@ impl SliceView {
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
         let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
         histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
-        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, slices: if opts.slices_told { slices } else { 0 }, map }
+        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, map }
     }
 
     /// Re-make the texture when what it shows has changed: only the part a dirty box covers
@@ -2247,15 +2271,15 @@ mod tests {
             let middle = DVec3::from(vol.dims.map(|n| (n as f64 - 1.0) * 0.5));
             let from = world(middle) + frames[k][0] * 90.0 - frames[k][1] * 70.0;
             let mut state = ViewState { frames: Some(frames), cursor: vol.geometry.matrix().inverse().transform_point3(from), ..ViewState::new(&vol) };
-            step_beside(&vol, &mut state, plane, 3);
+            step_beside(&vol, &mut state, plane, 3, None);
             let by = world(state.cursor) - from;
             assert!((by - n * by.dot(n)).length() < 1e-9 && (by.dot(n) - 3.0 * 0.4).abs() < 1e-9, "{plane:?}: across the plane only, {by}");
             // To its last slice and no farther; from beyond it, back to the last one at once.
-            step_beside(&vol, &mut state, plane, 10_000);
+            step_beside(&vol, &mut state, plane, 10_000, None);
             let last = world(state.cursor);
-            assert!(way_in(&vol, last, n).abs() < 1e-6 && way_in(&vol, last + n, n) + 1.0 < 1e-6, "{plane:?}");
+            assert!(reach(&vol, last, n, 0.0).1.abs() < 1e-6, "{plane:?}");
             state.cursor = vol.geometry.matrix().inverse().transform_point3(last + n * 25.0);
-            step_beside(&vol, &mut state, plane, 1);
+            step_beside(&vol, &mut state, plane, 1, None);
             assert!(world(state.cursor).distance(last) < 1e-6);
             // A click on the plane stays on it, although the crosshair was beside the volume.
             let to = middle + DVec3::new(3.0, -2.0, 0.5);
@@ -2284,46 +2308,73 @@ mod tests {
         let vol = &two_grids()[0];
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0));
-        // A few frames of a new view, one of them with `events`: how far the plane is from the
-        // volume, the slices told, and what was drawn last.
-        let frame = |state: &mut ViewState, opts: SliceOptions, events: Vec<egui::Event>| {
-            let (mut view, mut gap, mut told, mut last) = (SliceView::new(Plane::Axial), 0.0, 0, Default::default());
-            for e in [vec![], vec![], events, vec![]] {
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: e, ..Default::default() }, |ui| {
-                    let r = view.ui(ui, vol, state, None, &opts);
-                    gap = r.map.gap;
-                    told += r.slices;
+        // A few frames of a new view: how far the plane is from the
+        // volume, and what was drawn last.
+        let frame = |state: &mut ViewState, opts: SliceOptions| {
+            let (mut view, mut gap, mut last) = (SliceView::new(Plane::Axial), 0.0, Default::default());
+            for _ in 0..3 {
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                    gap = view.ui(ui, vol, state, None, &opts).map.gap;
                 });
                 last = drawn(&out);
             }
-            (gap, told, last)
+            (gap, last)
         };
         let beside = SliceOptions { beside: Some("Scan 2"), ..Default::default() };
         let at = |z: f64| ViewState { cursor: DVec3::new(20.0, 20.0, z), ..ViewState::new(vol) };
         // (Slices of 2 mm: 6.5 past the last one's far side.)
-        let (gap, _, (texts, pictures)) = frame(&mut at(46.0), beside, vec![]);
+        let (gap, (texts, pictures)) = frame(&mut at(46.0), beside);
         assert!((gap - 13.0).abs() < 1e-9 && pictures == 0 && texts.iter().any(|t| t == "Scan 2 ends 13 mm from here"), "{gap} {texts:?} {pictures}");
-        let hidden = frame(&mut at(46.0), SliceOptions { info: false, ..beside }, vec![]);
-        assert!(hidden.2 == (vec![], 0), "{:?}", hidden.2);
-        let (gap, _, (texts, pictures)) = frame(&mut at(39.4), beside, vec![]);
+        let hidden = frame(&mut at(46.0), SliceOptions { info: false, ..beside });
+        assert!(hidden.1 == (vec![], 0), "{:?}", hidden.1);
+        let (gap, (texts, pictures)) = frame(&mut at(39.4), beside);
         assert!(gap == 0.0 && pictures == 1 && !texts.iter().any(|t| t.contains("ends")), "{texts:?}");
         // On its own a view never leaves its image.
-        assert_eq!(frame(&mut at(46.0), SliceOptions::default(), vec![]).2 .1, 1);
+        assert_eq!(frame(&mut at(46.0), SliceOptions::default()).1 .1, 1);
         // On a turned plane, as far as the nearest corner.
         let turned = grid_frames(vol).map(|f| rotated(f, DVec3::X, 0.2));
         let mut state = ViewState { frames: Some(turned), resliced: true, ..at(60.0) };
-        let (gap, _, (texts, pictures)) = frame(&mut state, beside, vec![]);
+        let (gap, (texts, pictures)) = frame(&mut state, beside);
         let w = vol.geometry.world(state.cursor);
         let nearest = corners(vol, 0.5).iter().map(|c| (w - *c).dot(turned[0][2])).fold(f64::INFINITY, f64::min);
         assert!((gap - nearest).abs() < 1e-6 && gap > 0.0 && pictures == 0, "{gap} {nearest}");
         assert!(texts.iter().any(|t| t == "Axial · resliced"), "{texts:?}");
-        // Slices only told are not taken.
-        let wheel = |p| vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 2.0), phase: egui::TouchPhase::Move, modifiers: Default::default(), source: egui::MouseWheelSource::Wheel }];
-        let mut state = at(20.0);
-        let (_, told, _) = frame(&mut state, SliceOptions { slices_told: true, ..beside }, wheel(rect.center()));
-        assert!(told.abs() == 2 && state.cursor.z == 20.0, "{told}");
-        let (_, told, _) = frame(&mut state, beside, wheel(rect.center()));
-        assert!(told == 0 && (state.cursor.z - 20.0).abs() == 2.0, "{}", state.cursor);
+    }
+
+    #[test]
+    fn a_resliced_image_scrolls_by_the_slices_of_the_other() {
+        let [own, vol] = two_grids();
+        let to_own = glam::DMat4::from_translation(DVec3::new(3.0, -2.0, 1.3)) * glam::DMat4::from_axis_angle(DVec3::Y, 0.2);
+        let other = OtherGrid::new(&vol, &own, to_own);
+        let (axes, back) = (grid_frames(&own), to_own.inverse());
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0));
+        for (k, plane) in PLANES.into_iter().enumerate() {
+            let a = other.slices[k].0;
+            let mut state = ViewState { frames: Some(axes.map(|f| f.map(|v| back.transform_vector3(v)))), resliced: true, ..ViewState::new(&vol) };
+            let there = |s: &ViewState| other.to.transform_point3(s.cursor);
+            let from = there(&state);
+            let mut view = SliceView::new(plane);
+            for notch in 0..4 {
+                let was = there(&state);
+                for events in [vec![], vec![egui::Event::PointerMoved(rect.center()), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), phase: egui::TouchPhase::Move, modifiers: Default::default(), source: egui::MouseWheelSource::Wheel }], vec![]] {
+                    let opts = SliceOptions { beside: Some("Scan 2"), slices_of: Some(other), ..Default::default() };
+                    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                        view.ui(ui, &vol, &mut state, None, &opts);
+                    });
+                }
+                let now = there(&state);
+                assert!((now[a] - now[a].round()).abs() < 1e-9, "{plane:?}: on a slice of the other, {now}");
+                assert!(((now[a] - if notch == 0 { was[a].round() } else { was[a] }).abs() - 1.0).abs() < 1e-9, "{plane:?}: one of them a notch");
+            }
+            // As far as this image goes, and in the plane nowhere.
+            step_beside(&vol, &mut state, plane, 10_000, Some(&other));
+            let (f, end) = (state.frames.unwrap()[k][2], vol.geometry.world(state.cursor));
+            let left = reach(&vol, end, f, 0.0).1;
+            assert!((-1e-6..own.geometry.spacing[a] + 1e-6).contains(&left), "{plane:?}: {left}");
+            let moved = there(&state) - from;
+            assert!((0..3).filter(|b| *b != a).all(|b| moved[b].abs() < 1e-9), "{moved}");
+        }
     }
 
     /// How long a thick slab on a turned plane takes to scroll, in one view (run by hand:

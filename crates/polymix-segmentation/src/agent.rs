@@ -137,7 +137,8 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "colour_map": ws.state.as_ref().map(|s| s.colour_map.key()),
             "layout": ws.layout.key(),
             "oblique_planes": ws.state.as_ref().and_then(|s| s.frames).map(|f| f.iter().map(|fr| json!({"right": vec3(fr[0].to_array(), 3), "down": vec3(fr[1].to_array(), 3), "normal": vec3(fr[2].to_array(), 3)})).collect::<Vec<_>>()),
-            "mpr": ws.state.as_ref().map(|s| s.mpr || s.frames.is_some()),
+            "mpr": ws.state.as_ref().map(|s| s.mpr || (s.frames.is_some() && !s.resliced)),
+            "resliced_to_the_other_scan": ws.state.as_ref().is_some_and(|s| s.resliced),
             "slab": ws.state.as_ref().map(|s| json!({"mode": s.slab.mode.key(), "mm": s.slab.mm})),
         },
         "overlay": ws.state.as_ref().and_then(|s| s.fusion.as_ref()).map(|f| json!({
@@ -1533,7 +1534,7 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
                 *frame = polymix_imaging::oblique::rotated(*frame, axis, deg.to_radians());
             }
         }
-        state.frames = Some(f);
+        (state.frames, state.resliced) = (Some(f), false);
         ws.set_mpr(true);
         ws.planes_moved();
     }
