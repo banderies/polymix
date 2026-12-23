@@ -391,7 +391,7 @@ impl SegmentationWorkspace {
     fn pane_controls(&mut self, ui: &mut egui::Ui) {
         self.path_menu(ui);
         let mut turn = self.pane.turn_deg;
-        if ui.add(egui::DragValue::new(&mut turn).speed(1.0).fixed_decimals(0).prefix("Turn ").suffix("°")).on_hover_text("Turn the vessel about itself (⌥ + drag up or down over the picture, or ⇧ + wheel). The letters say which side is up").changed() {
+        if ui.add(egui::DragValue::new(&mut turn).speed(1.0).custom_formatter(|v, _| whole_turn(v)).prefix("Turn ").suffix("°")).on_hover_text("Turn the vessel about itself (⌥ + drag up or down over the picture, or ⇧ + wheel). The letters say which side is up").changed() {
             self.turn_vessel(turn);
         }
         ui.add(egui::DragValue::new(&mut self.pane.across_mm).speed(0.1).range(ACROSS).max_decimals(1).suffix(" mm across")).on_hover_text("How much is shown across the vessel");
@@ -886,7 +886,7 @@ impl SegmentationWorkspace {
         let length = v.path.as_ref().map_or(0.0, |p| p.path.length());
         let at = if v.away { "away".to_string() } else { format!("{:.1}", v.s) };
         let rects: String = self.pane.rects.iter().map(|(n, r)| format!(" {}={:.0},{:.0},{:.0},{:.0}", if n == "pane" { "rect" } else { n }, r.min.x, r.min.y, r.width(), r.height())).collect();
-        format!(" vessel=on at={at}/{length:.1} turn={:.0} across={:.1} scans={} curved={}{rects}", self.pane.turn_deg, self.pane.across_mm, if self.pane.both { "both" } else { "blended" }, if self.pane.curved { "on" } else { "off" })
+        format!(" vessel=on at={at}/{length:.1} turn={} across={:.1} scans={} curved={}{rects}", whole_turn(self.pane.turn_deg), self.pane.across_mm, if self.pane.both { "both" } else { "blended" }, if self.pane.curved { "on" } else { "off" })
     }
 
     /// What `vessel_view` asks of the pane; whether it asks anything.
@@ -925,6 +925,11 @@ impl SegmentationWorkspace {
             "off_centerline_mm": off.map(|x| (x * 100.0).round() / 100.0),
         })
     }
+}
+
+/// A turn in whole degrees, 0 to 359 (a full turn is none).
+fn whole_turn(deg: f64) -> String {
+    format!("{}", (deg.round() as i64).rem_euclid(360))
 }
 
 /// Row `k` of `n` as high ones in `r`.
@@ -1546,6 +1551,11 @@ mod tests {
         let at = rig.texts.iter().find(|t| t.0 == "Extract centerline" && rig.rect("pane").contains(t.1)).expect("a button").1;
         rig.click(at);
         assert!(rig.ws.running.is_some() || rig.ws.vessels.result.is_some());
+    }
+
+    #[test]
+    fn a_full_turn_reads_as_none() {
+        assert_eq!([0.0, 359.99, 359.4, -0.2, 40.0].map(whole_turn), ["0", "0", "359", "0", "40"]);
     }
 
     #[test]
