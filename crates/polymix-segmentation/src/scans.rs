@@ -265,7 +265,7 @@ impl Scans {
     }
 
     /// Change the placement as part of a gesture: the first change of it makes the undo step.
-    fn adjust(&mut self, pose: DMat4) {
+    pub(crate) fn adjust(&mut self, pose: DMat4) {
         if !pose.is_finite() || DMat3::from_mat4(pose).determinant().abs() < 1e-9 {
             return;
         }
@@ -1128,7 +1128,7 @@ impl SegmentationWorkspace {
                 }
             });
             ui.horizontal(|ui| {
-                ui.toggle_value(&mut self.scans.move_tool, "Move").on_hover_text(format!("Drag in a slice view to move scan {other_n} over this one; ⇧ + drag turns it about the crosshair. Esc: put the tool away"));
+                ui.toggle_value(&mut self.scans.move_tool, "Move").on_hover_text(if self.scans.pair.on { "Drag either scan's image under its crosshair, and the other stays: the same anatomy at both crosshairs is the placement. ⇧ + drag turns it about its crosshair. Esc: put the tool away".to_string() } else { format!("Drag in a slice view to move scan {other_n} over this one; ⇧ + drag turns it about the crosshair. Esc: put the tool away") });
                 if ui.add_enabled(!self.scans.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("The placement before").clicked() {
                     self.scans.undo_pose();
                 }
@@ -1520,7 +1520,7 @@ impl SegmentationWorkspace {
 
 /// The turn about `centre`, around `normal`, that takes the pointer from `from` to `at` (world
 /// mm); none within a millimetre of the centre, where the angle means little.
-fn turn_step(centre: DVec3, normal: DVec3, from: DVec3, at: DVec3) -> Option<DMat4> {
+pub(crate) fn turn_step(centre: DVec3, normal: DVec3, from: DVec3, at: DVec3) -> Option<DMat4> {
     let (a, b) = (from - centre, at - centre);
     let (a, b) = (a - normal * a.dot(normal), b - normal * b.dot(normal));
     if a.length() < 1.0 || b.length() < 1.0 {

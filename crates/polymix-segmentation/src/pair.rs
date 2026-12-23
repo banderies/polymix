@@ -14,6 +14,7 @@ use std::sync::{Arc, Weak};
 
 mod acts;
 mod kept;
+mod moving;
 pub(crate) use acts::with_args;
 
 /// What the scans are called over their views.
@@ -200,6 +201,8 @@ pub(crate) struct Pair {
     /// The wheel over the scan not in use, where that is to go along the vessel followed in the
     /// one in use (voxels).
     along: f32,
+    /// The Move tool's drag.
+    moving: Option<moving::Moving>,
     /// The scans these are.
     of: Option<[Weak<LoadedVolume>; 2]>,
     /// The press that made this scan the one in use is not the tool's, until the button is up.
@@ -232,6 +235,7 @@ impl Default for Pair {
             strayed: false,
             exact: None,
             along: 0.0,
+            moving: None,
             of: None,
             swallow: false,
             drawn: false,
@@ -386,6 +390,7 @@ impl SegmentationWorkspace {
             }
             moved |= self.link();
         }
+        self.end_move(ui.ctx());
         if moved {
             ui.ctx().request_repaint();
         }
@@ -436,8 +441,11 @@ impl SegmentationWorkspace {
             self.swallow_press(ui.ctx(), &mut show);
             self.slice_input(ui, &vol, &mut show);
             self.follow_input(&show.responses, ui.ctx());
-        } else if !self.points_beside(&show.responses) {
+        } else if !self.moving() && !self.points_beside(&show.responses) {
             self.measure.input(&vol, &show.responses);
+        }
+        if self.moving() {
+            self.pair_move(ui.ctx(), &vol, n, &show.responses);
         }
         self.slice_overlays(ui, &vol, &show.maps, live);
         // (Indices into `rects`: the 3D view is second there.)

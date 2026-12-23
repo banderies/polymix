@@ -2062,7 +2062,9 @@ impl SegmentationWorkspace {
             let mouse = self.effect.and_then(|e| e.mouse()).filter(|_| tool || matches!(self.effect, Some(Effect::Islands)));
             let moving = self.scans.move_tool && self.scans.other.is_some();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(if moving && !over_3d {
+                ui.weak(if moving && !over_3d && self.side_by_side() {
+                    "Move: left drag moves the image under its crosshair, the other stays · ⇧ + left drag turns it · Right drag: pan · Wheel: slices · Esc: put Move away"
+                } else if moving && !over_3d {
                     "Move: left drag moves the other scan · ⇧ + left drag turns it about the crosshair · Right drag: pan · Wheel: slices · Esc: put Move away"
                 } else if let Some(m) = self.points.mouse_hint() {
                     m
@@ -2157,7 +2159,7 @@ impl SegmentationWorkspace {
         }
         let colours = self.view_colours();
         let has_segments = self.seg.as_ref().is_some_and(|s| !s.segments.is_empty());
-        let moving = live && self.moving();
+        let moving = (live || side.is_some()) && self.moving();
         let placing = live && self.vessels.placing;
         let effect = self.effect.filter(|_| live && self.running.is_none() && self.measure.tool.is_none() && !placing && !moving);
         // What is about to be drawn or placed has to be seen.
@@ -2251,7 +2253,9 @@ impl SegmentationWorkspace {
             self.sketch = None;
         }
         self.points_input(vol, responses);
-        if self.moving() {
+        if self.moving() && self.side_by_side() {
+            // (Either scan's image is dragged: see `pair_move`.)
+        } else if self.moving() {
             let shift = ui.input(|i| i.modifiers.shift);
             self.move_input(vol, responses, shift);
         } else {
