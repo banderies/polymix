@@ -199,7 +199,8 @@ impl SegmentationWorkspace {
             extract = crate::look::primary(ui, idle, "Extract centerline").clicked();
             let Some(r) = &v.result else {
                 // (What was measured is there to be read, or removed, without one.)
-                return self.marks_ui(ui);
+                self.marks_ui(ui);
+                return self.marks_beside(ui);
             };
             if let Some(name) = of {
                 crate::look::hint(ui, format!("Of segment “{name}”"));
@@ -265,8 +266,8 @@ impl SegmentationWorkspace {
             }
         });
         // (Folded away, nothing would say that a tool of it is in use.)
-        if !open && self.vessels.marks.tool.is_some() && !self.vessel_shown() {
-            self.vessels.marks.choose(None);
+        if !open && self.vessels_shown().marks.tool.is_some() && !self.vessel_shown() {
+            self.on_vessel(|ws| ws.vessels.marks.choose(None));
         }
         if along != was {
             self.show_vessel(along);
@@ -292,10 +293,27 @@ impl SegmentationWorkspace {
         }
     }
 
+    /// The other scan's vessel is the one shown and measured on: what is measured along it.
+    fn marks_beside(&mut self, ui: &mut egui::Ui) {
+        if self.leads_vessel() {
+            return;
+        }
+        let [this, that] = [self.scans.editing_second as usize, self.vessel_scan()].map(|n| n + 1);
+        ui.separator();
+        ui.label(RichText::new(format!("Along scan {that}'s vessel")).strong());
+        crate::look::hint(ui, format!("It is the one followed and shown while scan {this} has no centerline"));
+        ui.push_id("segmentation.vessels.beside", |ui| {
+            self.on_vessel(|ws| {
+                ws.sync_path();
+                ws.marks_ui(ui);
+            });
+        });
+    }
+
     /// Follow the vessel from where the crosshair is in it, or no more (the planes stay as they
     /// are). With the crosshair elsewhere, from the next place gone to.
     pub(crate) fn set_following(&mut self, on: bool) {
-        self.vessels.align = on;
+        self.set_align(on);
         self.sync_path();
         if on && self.vessels.away {
             self.say("The crosshair is not in the vessel along this path: press in the graph to follow it from there", false);
@@ -326,17 +344,15 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// The centerline in the slice views (the stretch within a slice of each one) and over the
-    /// 3D view, and the ends being placed.
-    pub(crate) fn paint_vessels(&self, ui: &egui::Ui, maps: &[ViewMap], view3d: Option<Rect>) {
+    /// The centerline in the slice views (the stretch within a slice of each one), and the ends
+    /// being placed.
+    pub(crate) fn paint_vessels(&self, ui: &egui::Ui, maps: &[ViewMap]) {
         let (Some(vol), Some(r)) = (&self.volume, &self.vessels.result) else {
             self.paint_ends(ui, maps);
             return;
         };
         let path = self.vessels.path.as_ref().filter(|p| p.key == (r.id, self.vessels.start, self.vessels.branch));
         let to_voxel = vol.geometry.matrix().inverse();
-        // The 3D view's camera, worked out once for every point of every branch.
-        let project_3d = view3d.map(|rect| (rect, self.view3d.projector(vol, rect)));
         let mut on_map: Vec<(Pos2, f64)> = Vec::new();
         for (k, b) in r.tree.branches.iter().enumerate() {
             let leg = path.and_then(|p| p.legs.iter().find(|l| l.branch == k));
@@ -356,23 +372,8 @@ impl SegmentationWorkspace {
                     }
                 }
             }
-            if let Some((rect, project)) = &project_3d {
-                let painter = ui.painter_at(*rect);
-                let line: Vec<Pos2> = pts.iter().filter_map(|&p| project(p)).collect();
-                painter.add(egui::Shape::line(line, Stroke::new(1.5, LINE)));
-                let line: Vec<Pos2> = pts.iter().take(to + 1).skip(from).filter_map(|&p| project(p)).collect();
-                if line.len() > 1 {
-                    painter.add(egui::Shape::line(line, Stroke::new(2.5, LINE)));
-                }
-            }
         }
         self.paint_marks(ui, maps);
-        // The place shown, over the 3D view.
-        if let (Some((rect, project)), Some(p)) = (&project_3d, path.filter(|_| !self.vessels.away)) {
-            if let Some(at) = project(to_voxel.transform_point3(p.path.at(self.vessels.s).centre)) {
-                ui.painter_at(*rect).circle_stroke(at, 6.0, Stroke::new(1.5, egui::Color32::WHITE));
-            }
-        }
         // The narrowest section of the path shown.
         if let Some((s, _)) = path.and_then(|p| p.narrowest.map(|(i, pct)| (&p.sections[i], pct))) {
             let v = to_voxel.transform_point3(DVec3::from(s.ras));
@@ -384,6 +385,32 @@ impl SegmentationWorkspace {
             }
         }
         self.paint_ends(ui, maps);
+    }
+
+    /// The centerline shown over the 3D view, and the place along it: the other scan's, where it
+    /// is placed, while that is the one shown.
+    pub(crate) fn paint_vessels_3d(&self, ui: &egui::Ui, rect: Rect) {
+        let v = self.vessels_shown();
+        let (Some(vol), Some(r)) = (&self.volume, &v.result) else { return };
+        let to_here = if self.leads_vessel() { glam::DMat4::IDENTITY } else { self.scans.to_other_world().inverse() };
+        // (The camera, worked out once for every point of every branch.)
+        let (project, to_voxel) = (self.view3d.projector(vol, rect), vol.geometry.matrix().inverse() * to_here);
+        let on = |p: DVec3| project(to_voxel.transform_point3(p));
+        let path = v.path.as_ref().filter(|p| p.key == (r.id, v.start, v.branch));
+        let painter = ui.painter_at(rect);
+        for (k, b) in r.tree.branches.iter().enumerate() {
+            let line: Vec<Pos2> = b.points.iter().filter_map(|p| on(p.ras.into())).collect();
+            painter.add(egui::Shape::line(line, Stroke::new(1.5, LINE)));
+            // (The path's stretch of it is drawn thicker.)
+            let Some(l) = path.and_then(|p| p.legs.iter().find(|l| l.branch == k)) else { continue };
+            let line: Vec<Pos2> = b.points.iter().take(l.from.max(l.to) + 1).skip(l.from.min(l.to)).filter_map(|p| on(p.ras.into())).collect();
+            if line.len() > 1 {
+                painter.add(egui::Shape::line(line, Stroke::new(2.5, LINE)));
+            }
+        }
+        if let Some(at) = path.filter(|_| !v.away).and_then(|p| on(p.path.at(v.s).centre)) {
+            painter.circle_stroke(at, 6.0, Stroke::new(1.5, egui::Color32::WHITE));
+        }
     }
 
     fn paint_ends(&self, ui: &egui::Ui, maps: &[ViewMap]) {

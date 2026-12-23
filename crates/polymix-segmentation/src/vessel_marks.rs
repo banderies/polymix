@@ -623,11 +623,15 @@ impl SegmentationWorkspace {
                 (m.rule, m.of, m.average_mm) = (i.rule, i.of, i.average_mm);
             }
             let i = &mut m.items[k];
-            // (Masked until it is typed in, as in the row above.)
+            // (Masked until it is typed in, as in the row above. Without the focus only a whole new
+            // text is set, as assistive software and agents do it.)
             let id = ui.scope_id().with(("segmentation.marks.text", k));
             let typing = ui.memory(|m| m.has_focus(id));
-            let mut text = if typing { i.note.clone() } else { mask(&i.note) };
-            if ui.add(egui::TextEdit::singleline(&mut text).id(id).hint_text("A text for it").desired_width(180.0)).changed() && typing {
+            let shown = if typing { i.note.clone() } else { mask(&i.note) };
+            let mut text = shown.clone();
+            let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).hint_text("A text for it").desired_width(180.0));
+            // (Typed as it gets the focus, a letter would be added to the masked text.)
+            if r.changed() && (typing || !r.has_focus() || shown == i.note) {
                 i.note = text;
             }
         }
@@ -1218,5 +1222,14 @@ mod tests {
         frame(&mut ws, &ctx, vec![Event::Text("!".into())]);
         let note = &ws.vessels.marks.items[0].note;
         assert!(note.contains("DOE") && note.contains('!') && !note.contains('\u{2022}'), "{note}");
+        // Typed in the very frame it is clicked, before the text itself is in the field: what is
+        // written there is not lost.
+        let elsewhere = pos2(480.0, 900.0);
+        frame(&mut ws, &ctx, vec![Event::PointerMoved(elsewhere), button(elsewhere, true), button(elsewhere, false)]);
+        let shown = frame(&mut ws, &ctx, vec![]);
+        let field = shown.iter().filter(|t| t.0.contains('\u{2022}')).last().expect("masked again").1;
+        frame(&mut ws, &ctx, vec![Event::PointerMoved(field), button(field, true), Event::Text("?".into())]);
+        frame(&mut ws, &ctx, vec![button(field, false)]);
+        assert!(ws.vessels.marks.items[0].note.contains("DOE"), "{}", ws.vessels.marks.items[0].note);
     }
 }

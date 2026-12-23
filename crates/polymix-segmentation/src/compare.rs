@@ -257,6 +257,16 @@ impl SegmentationWorkspace {
         seg.index_of(r.label).map(|k| seg.segments[k].name.clone())
     }
 
+    /// Why there is nothing to compare, and what to do. (Side by side the vessel shown can be the
+    /// other scan's: a comparison is made with that one in use.)
+    pub(crate) fn no_reference(&self) -> String {
+        if self.leads_vessel() {
+            return "extract a centerline first; its segment is the reference".into();
+        }
+        let [this, that] = [self.scans.editing_second as usize, self.vessel_scan()].map(|n| n + 1);
+        format!("scan {this} has no centerline, whose segment would be the reference: extract one, or use scan {that} to compare along its")
+    }
+
     /// Compare the last centerline's segment with the lumen chosen (in the background). With
     /// `read`, the file is read first (and kept), its segment `wanted` (label or name).
     pub(crate) fn start_compare(&mut self, ctx: &egui::Context, read: Option<(PathBuf, Source)>, wanted: Option<String>) {
@@ -264,7 +274,7 @@ impl SegmentationWorkspace {
             return;
         }
         let (Some(vol), Some(seg), Some(r)) = (self.volume.clone(), &self.seg, &self.vessels.result) else {
-            self.say("Compare: extract a centerline first; its segment is the reference", true);
+            self.say(format!("Compare: {}", self.no_reference()), true);
             return;
         };
         let label = r.label;
@@ -463,12 +473,13 @@ impl SegmentationWorkspace {
         let other_scan = self.scans.other.as_ref().filter(|o| o.volume.is_some()).map(|o| (if self.scans.editing_second { 1 } else { 2 }, o.seg.as_ref().map(|s| s.segments.iter().map(|x| (x.label, x.name.clone())).collect::<Vec<_>>()).unwrap_or_default()));
         let shown = self.vessels.branch;
         let current = self.comparison_is_current();
+        let none = self.no_reference();
         let title = if self.compare.result.is_some() { "Compare along the centerline (done)" } else { "Compare along the centerline" };
         crate::look::fold(ui, "segmentation.compare", title, false, |ui| {
             let c = &mut self.compare;
             crate::look::hint(ui, "The centerline's segment against another lumen, cut by the same planes: a saved segmentation (a repeat or a second operator on this scan; or another scan, placed by its registration's transform), a mesh file, or another segment here.");
             let Some((ref_label, ref_name)) = &reference else {
-                crate::look::hint(ui, "Extract a centerline first (above): its segment is the reference.");
+                crate::look::hint(ui, format!("To compare, {none}."));
                 return;
             };
             ui.label(format!("Reference: {ref_name}"));

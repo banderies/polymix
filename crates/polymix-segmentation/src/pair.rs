@@ -20,6 +20,8 @@ mod pointer;
 mod quick;
 #[cfg(test)]
 mod narrow_tests;
+#[cfg(test)]
+mod vessel_tests;
 pub(crate) use acts::{sent_alone, with_args};
 
 /// What the scans are called over their views.
@@ -646,6 +648,9 @@ impl SegmentationWorkspace {
         }
         let (active, pose) = (self.in_use(), self.scans.pose);
         self.check_link(pose);
+        // Where neither moved the scan in use leads, or the one whose vessel both go along.
+        let along = !self.leads_vessel() && self.across_beside().is_some();
+        let first = if along { 1 - active } else { active };
         let Some(sides) = self.sides() else { return false };
         let now = sides.map(|s| {
             // Planes turned by hand are MPR's.
@@ -671,7 +676,7 @@ impl SegmentationWorkspace {
                 (false, true) => 1 - active,
                 _ => return false,
             },
-            _ => active,
+            _ => first,
         };
         let fresh = resumed || !same_pose || pair.stood.is_none();
         let strayed = pair.strayed && resumed;

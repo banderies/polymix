@@ -134,6 +134,14 @@ impl SegmentationWorkspace {
         self.on_side(self.vessel_scan(), f)
     }
 
+    /// Whether going to a place along the vessel turns the planes: one setting for both scans.
+    pub(crate) fn set_align(&mut self, on: bool) {
+        self.vessels.align = on;
+        if let Some(o) = &mut self.scans.other {
+            o.vessels.align = on;
+        }
+    }
+
     /// Its vessels.
     pub(crate) fn vessels_shown(&self) -> &crate::vessels::Vessels {
         match &self.scans.other {
@@ -380,19 +388,49 @@ impl SegmentationWorkspace {
     /// Go to measurement `m` (`voxel`: a point of it inside the image). One made on the planes
     /// of a vessel being followed is seen only on that very plane: the place where the planes
     /// are that one again is found. Where there is none, following ends and its plane is shown.
+    /// (The vessel followed may be the other scan's: [`Self::vessel_scan`].)
     pub(crate) fn go_to_measurement(&mut self, k: Option<usize>, voxel: DVec3) {
-        let m = k.and_then(|k| self.measure.items.get(k)).cloned();
+        let made_on = |m: &Measurement| Some((crate::PLANES.iter().position(|p| *p == m.plane)?, m.frame?));
+        let on = k.and_then(|k| self.measure.items.get(k)).and_then(made_on).filter(|_| self.vessels_shown().following.is_some());
+        if let Some((view, stored)) = on.filter(|_| !self.leads_vessel()) {
+            if self.across_beside().is_some() {
+                return self.follow_beside(view, stored, voxel);
+            }
+            // (Not cut alike, this scan's planes are its own.)
+            if let (Some(vol), Some(st)) = (&self.volume, self.state.as_mut().filter(|s| s.mpr)) {
+                let now = st.frames.unwrap_or_else(|| polymix_imaging::grid_frames(vol));
+                st.frames = Some(with_plane(now, view, stored));
+                st.resliced = false;
+                self.planes_moved();
+            }
+        }
         if let Some(st) = &mut self.state {
             st.cursor = voxel;
         }
-        if let (Some(m), true) = (m, self.vessels.following.is_some()) {
-            self.follow_to(&m, voxel);
+        if let Some((view, stored)) = on.filter(|_| self.leads_vessel()) {
+            self.follow_to(view, stored, voxel);
         }
     }
 
-    fn follow_to(&mut self, m: &Measurement, voxel: DVec3) {
-        let Some(view) = crate::PLANES.iter().position(|p| *p == m.plane) else { return };
-        let (Some(vol), Some(p), Some(f), Some(stored)) = (&self.volume, &self.vessels.path, &mut self.vessels.following, m.frame) else { return };
+    /// The same for a plane and a place of the scan held, in the other scan, whose vessel both
+    /// go along: this one's crosshair and planes come with it.
+    fn follow_beside(&mut self, view: usize, stored: Frame, voxel: DVec3) {
+        let (Some(to_voxel), to) = (self.other_to_voxel(), self.to_other_as_kept()) else { return };
+        // (The plane there that is carried over to this one here, whatever the placement.)
+        let here = crate::scans::carried([DVec3::X, DVec3::Y, DVec3::Z], &to.inverse());
+        let there = stored.map(|x| DVec3::from_array(here.map(|h| h.dot(x))));
+        self.on_vessel(|ws| {
+            let at = to_voxel.transform_point3(voxel);
+            if let Some(st) = &mut ws.state {
+                st.cursor = at;
+            }
+            ws.follow_to(view, there, at);
+        });
+        self.link();
+    }
+
+    fn follow_to(&mut self, view: usize, stored: Frame, voxel: DVec3) {
+        let (Some(vol), Some(p), Some(f)) = (&self.volume, &self.vessels.path, &mut self.vessels.following) else { return };
         let c = vol.geometry.world(voxel);
         let found = if view == f.across { place_of_plane(p, c, stored[2]) } else { place_of_side(p, f, view, c, stored[2]) };
         f.recentre = [true; 3];
@@ -412,15 +450,19 @@ impl SegmentationWorkspace {
             (f.set, f.cursor) = (frames, voxel);
             return self.put(false);
         }
-        // Its plane, the other two at right angles to it as they are now.
-        let from = glam::DMat3::from_cols(f.set[view][0], f.set[view][1], f.set[view][2]);
-        let turn = glam::DMat3::from_cols(stored[0], stored[1], stored[2]) * from.transpose();
-        let mut frames = f.set.map(|x| x.map(|x| (turn * x).normalize()));
-        frames[view] = stored;
-        (f.set, f.cursor) = (frames, voxel);
+        (f.set, f.cursor) = (with_plane(f.set, view, stored), voxel);
         self.put(false);
         self.stop_following("Stopped following the vessel: this was measured on another plane");
     }
+}
+
+/// View `view` as `stored`, the other two to it as they are in `frames`.
+fn with_plane(frames: [Frame; 3], view: usize, stored: Frame) -> [Frame; 3] {
+    let from = glam::DMat3::from_cols(frames[view][0], frames[view][1], frames[view][2]);
+    let turn = glam::DMat3::from_cols(stored[0], stored[1], stored[2]) * from.transpose();
+    let mut frames = frames.map(|f| f.map(|x| (turn * x).normalize()));
+    frames[view] = stored;
+    frames
 }
 
 /// How far along a path to look for a plane from the point nearest to it: the planes across a

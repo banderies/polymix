@@ -27,7 +27,7 @@ pub fn tools() -> Vec<AgentTool> {
         ),
         AgentTool::new(
             "segmentation_centerline",
-            "The last centerline extracted (segmentation_do centerline): per branch its length, parent branch, narrowest section (narrowing % against the branch's median diameter outside it, where), and with `sections` every cross-section along it (distance, RAS mm, area, equivalent / min / max diameter, inscribed radius)",
+            "The last centerline extracted (segmentation_do centerline), side by side the other scan's while the one in use has none (of_scan): per branch its length, parent branch, narrowest section (narrowing % against the branch's median diameter outside it, where), and with `sections` every cross-section along it (distance, RAS mm, area, equivalent / min / max diameter, inscribed radius)",
             json!({"branch": {"type": "integer", "description": "Only this branch (1 = the first)"}, "sections": {"type": "boolean", "description": "Include every cross-section"}, "points": {"type": "boolean", "description": "Include the centerline's points (RAS mm, inscribed radius)"}}),
         ),
         AgentTool::new(
@@ -37,7 +37,7 @@ pub fn tools() -> Vec<AgentTool> {
         ),
         AgentTool::new(
             "segmentation_compare",
-            "The last comparison along the centerline (segmentation_do compare): what was compared with which settings, and per branch the test − reference differences over the stations used (equivalent diameter mm, area mm² and %, wall distance along every ray mm: n, mean, SD, limits of agreement = mean ± 1.96 SD), the wall distance by patient direction (R L A P S I), the offset of the cuts' centres, each lumen's narrowest (narrowing %) and smallest station, and stations where either lumen is missing. With `stations` every station: distance along, RAS mm, used in the summary, both cuts (area, equivalent / min / max diameter) and their differences",
+            "The last comparison along the centerline (segmentation_do compare), of the scan segmentation_centerline is of: what was compared with which settings, and per branch the test − reference differences over the stations used (equivalent diameter mm, area mm² and %, wall distance along every ray mm: n, mean, SD, limits of agreement = mean ± 1.96 SD), the wall distance by patient direction (R L A P S I), the offset of the cuts' centres, each lumen's narrowest (narrowing %) and smallest station, and stations where either lumen is missing. With `stations` every station: distance along, RAS mm, used in the summary, both cuts (area, equivalent / min / max diameter) and their differences",
             json!({"branch": {"type": "integer", "description": "Only this branch (1 = the first)"}, "stations": {"type": "boolean", "description": "Include every station"}}),
         ),
         AgentTool::new(
@@ -59,8 +59,8 @@ pub fn call(ws: &mut SegmentationWorkspace, tool: &str, args: &Value, _ctx: &egu
     match tool {
         "segmentation_state" => AgentReply::Now(Ok(state(ws))),
         "segmentation_statistics" => statistics(ws, args),
-        "segmentation_centerline" => AgentReply::Now(centerline(ws, args)),
-        "segmentation_compare" => AgentReply::Now(comparison(ws, args)),
+        "segmentation_centerline" => AgentReply::Now(ws.on_vessel(|ws| centerline(ws, args))),
+        "segmentation_compare" => AgentReply::Now(ws.on_vessel(|ws| comparison(ws, args))),
         "segmentation_profile" => AgentReply::Now(crate::profile::read(ws, args)),
         _ => AgentReply::error(format!("the Volumes workspace has no tool {tool}")),
     }
@@ -72,11 +72,31 @@ pub(crate) fn tests_state(ws: &mut SegmentationWorkspace) -> Value {
     state(ws)
 }
 
+/// Which scan is held, of two (null for one).
+fn scan_number(ws: &SegmentationWorkspace) -> Value {
+    json!(ws.scans.other.is_some().then_some(ws.scans.editing_second as usize + 1))
+}
+
 fn state(ws: &mut SegmentationWorkspace) -> Value {
     ws.sync_path();
-    let vessel_view = ws.on_vessel(|ws| {
+    // (Of the scan whose vessel is shown, which side by side can be the one not in use.)
+    let [vessel_view, centerline, comparison] = ws.on_vessel(|ws| {
         ws.sync_path();
-        vessel_view_json(ws)
+        let centerline = ws.vessels.result.as_ref().map(|r| json!({
+            "of_scan": scan_number(ws),
+            "branches": r.tree.branches.len(),
+            "share_of_segment_in_pieces_not_traced": round(r.tree.left_out, 3),
+            "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
+            "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
+        }));
+        let comparison = ws.compare.result.as_ref().map(|r| json!({
+            "of_scan": scan_number(ws),
+            "reference": r.reference,
+            "test": r.test_kind,
+            "segments_or_centerline_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version) || ws.vessels.result.as_ref().map(|x| x.label) != Some(r.label),
+            "next": "segmentation_compare",
+        }));
+        [vessel_view_json(ws), json!(centerline), json!(comparison)]
     });
     let volume = ws.volume.as_ref().map(|v| {
         let g = &v.geometry;
@@ -174,19 +194,9 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
         })),
         "overlay_loading": ws.overlay_loading(),
         "two_scans": ws.volume.is_some().then(|| ws.scans_state()),
-        "centerline": ws.vessels.result.as_ref().map(|r| json!({
-            "branches": r.tree.branches.len(),
-            "share_of_segment_in_pieces_not_traced": round(r.tree.left_out, 3),
-            "narrowest_percent": r.narrowest.iter().flatten().map(|n| round(n.1, 1)).reduce(f64::max),
-            "segments_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version),
-        })),
+        "centerline": centerline,
         "vessel_view": vessel_view,
-        "comparison": ws.compare.result.as_ref().map(|r| json!({
-            "reference": r.reference,
-            "test": r.test_kind,
-            "segments_or_centerline_changed_since": ws.seg.as_ref().is_some_and(|s| s.version != r.version) || ws.vessels.result.as_ref().map(|x| x.label) != Some(r.label),
-            "next": "segmentation_compare",
-        })),
+        "comparison": comparison,
         "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.frame.is_none().then_some(m.slice), "turned_plane": m.frame.is_some(), "result": m.text()})).collect::<Vec<_>>(),
         "measurement_graphed": ws.measure.profiled(),
         "overlay_choices": ws.overlay_choices.iter().map(|(_, l)| polymix_workspace::guard::scrub_paths(l)).collect::<Vec<_>>(),
@@ -207,7 +217,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
 fn vessel_view_json(ws: &SegmentationWorkspace) -> Value {
     let mut v = ws.pane_json();
     let p = ws.vessels.path.as_ref();
-    v["of_scan"] = json!(ws.scans.other.is_some().then_some(ws.scans.editing_second as usize + 1));
+    v["of_scan"] = scan_number(ws);
     v["to_the_tip_of_branch"] = json!(p.map(|p| p.key.2 + 1));
     v["from"] = json!(p.map(|p| crate::vessel_path::start_key(p.key.1)));
     v["at_mm"] = json!(p.filter(|_| !ws.vessels.away).map(|_| round(ws.vessels.s, 2)));
@@ -419,7 +429,7 @@ fn centerline(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, Str
         })
         .collect();
     let stale = ws.seg.as_ref().is_some_and(|s| s.version != r.version);
-    Ok(json!({"segment": name, "segments_changed_since": stale, "branches": branches, "path": path_json(ws), "measured_along": measured_along(ws)}))
+    Ok(json!({"of_scan": scan_number(ws), "segment": name, "segments_changed_since": stale, "branches": branches, "path": path_json(ws), "measured_along": measured_along(ws)}))
 }
 
 fn comparison(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, String> {
@@ -442,6 +452,7 @@ fn comparison(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, Str
         }
     }
     let centerline = ws.vessels.result.as_ref().map(|x| x.label);
+    v["of_scan"] = scan_number(ws);
     v["segments_or_centerline_changed_since"] = json!(ws.seg.as_ref().is_some_and(|s| s.version != r.version) || centerline != Some(r.label));
     Ok(v)
 }
@@ -1003,6 +1014,11 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
     if action == "two_scans" {
         return ws.scans_act(a, ctx);
     }
+    // Along the vessel shown: side by side it can be the scan's that is not in use.
+    if matches!(action, "go_to_section" | "vessel_view" | "step_along" | "measure_along") && !ws.leads_vessel() {
+        let n = ws.vessel_scan() + 1;
+        return ws.on_vessel(|ws| act_now(ws, action, a, ctx)).map(|done| format!("In scan {n}, whose vessel is shown: {done}"));
+    }
     let seg = ws.seg.as_mut().ok_or("No segmentation")?;
     if a.has("segment") && !matches!(action, "select_segment" | "set_segment" | "remove_segment") {
         seg.selected = Some(find(seg, a.0.get("segment").unwrap())?);
@@ -1150,11 +1166,10 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             choose_path(ws, a)?;
             let p = ws.vessels.path.as_ref().ok_or("The path is too short to follow")?;
             let mm = a.opt_f64("distance_mm").unwrap_or_else(|| p.narrowest.map_or(0.0, |(i, _)| p.sections[i].distance_mm));
-            ws.vessels.align = a.opt_bool("align").unwrap_or(true);
+            ws.set_align(a.opt_bool("align").unwrap_or(true));
             ws.go_along(mm);
             at_on_path(ws)
         }
-        "vessel_view" | "step_along" if !ws.leads_vessel() => ws.on_vessel(|ws| act_now(ws, action, a, ctx)),
         "vessel_view" => {
             let shows = ws.pane_act(a)? || a.has("turn_deg");
             // (Opened, closed and set without a centerline too.)
@@ -1439,7 +1454,7 @@ fn voxel(vol: &LoadedVolume, p: [f64; 3], in_voxels: bool) -> Result<DVec3, Stri
 fn compare(ws: &mut SegmentationWorkspace, a: &Args, ctx: &egui::Context) -> Result<String, String> {
     use crate::compare::Source;
     if ws.vessels.result.is_none() {
-        return Err("No centerline yet: centerline first (its segment is the reference)".into());
+        return Err(format!("Nothing to compare yet: {} (action centerline; two_scans switch_to)", ws.no_reference()));
     }
     let existing = |k: &str| -> Result<PathBuf, String> {
         let p = PathBuf::from(a.str(k)?);
@@ -1872,7 +1887,7 @@ fn view(ws: &mut SegmentationWorkspace, action: &str, a: &Args, vol: &LoadedVolu
             }
         }
         (state.frames, state.resliced) = (Some(f), false);
-        ws.vessels.following = None;
+        ws.planes_let_go("The planes were turned: the vessel is no longer followed");
         ws.set_mpr(true);
         ws.planes_moved();
     }

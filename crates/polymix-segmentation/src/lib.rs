@@ -1703,17 +1703,20 @@ impl SegmentationWorkspace {
             // seg.narrowing:<mm>,<reference mm>[,<reference mm>]; seg.length:<from mm>,<to mm>
             "seg.narrowing" | "seg.length" => {
                 let kind = if cmd == "seg.length" { vessel_marks::Kind::Length } else { vessel_marks::Kind::Narrowing };
-                let r = self.add_mark(kind, &nums(arg)).and_then(|()| self.mark_text(self.vessels.marks.items.len() - 1));
+                let r = self.on_vessel(|ws| ws.add_mark(kind, &nums(arg)).and_then(|()| ws.mark_text(ws.vessels.marks.items.len() - 1)));
                 self.say_result(r);
             }
             // seg.path:<branch from 1>[,junction|start|tip <n>]
             "seg.path" => {
                 let (branch, from) = arg.split_once(',').unwrap_or((arg, "junction"));
                 let r = match (branch.trim().parse::<usize>(), vessel_path::start_from_key(from)) {
-                    (Ok(b), Some(s)) if b > 0 => self.vessels.pick(b - 1, s),
+                    (Ok(b), Some(s)) if b > 0 => self.on_vessel(|ws| {
+                        ws.vessels.pick(b - 1, s)?;
+                        ws.sync_path();
+                        Ok(())
+                    }),
                     _ => Err(format!("seg.path: not a path: {arg}")),
                 };
-                self.sync_path();
                 self.say_result(r.map(|()| "The path was chosen".into()));
             }
             "seg.register_lines" => {
@@ -2376,7 +2379,7 @@ impl SegmentationWorkspace {
         if self.info_shown() {
             // (The point selected is one of the scan in use.)
             let points = (!live).then(|| std::mem::take(&mut self.points));
-            self.paint_vessels(ui, maps, None);
+            self.paint_vessels(ui, maps);
             if let Some(p) = points {
                 self.points = p;
             }
@@ -2484,7 +2487,7 @@ impl SegmentationWorkspace {
             }
             // The centerline, over it (it goes with the rest of what is drawn over the images).
             if info {
-                self.paint_vessels(ui, &[], Some(rect));
+                self.paint_vessels_3d(ui, rect);
             }
             self.picture_note_3d(ui, rect);
         }
