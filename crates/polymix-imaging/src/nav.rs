@@ -92,6 +92,9 @@ pub struct NavEvents {
     /// that moves along something smoothly. (`slices` counts the same movement.)
     pub wheel: f32,
     pub dragged: f32,
+    /// A left drag that had moved something turned into another gesture: what it moved is to be
+    /// put back (`slices` and `dragged` have it).
+    pub undone: bool,
     /// Window / level drag in points: x widens the window, y (down) lowers the level.
     pub window: Option<Vec2>,
     /// An ⌥ / Alt + left drag: the pointer before and after this frame's movement.
@@ -169,6 +172,7 @@ impl Nav {
                     // Undo the slices scrolled before the second button went down.
                     ev.slices -= self.gesture_slices;
                     self.gesture_slices = 0;
+                    ev.undone = self.gesture_dragged != 0.0;
                     ev.dragged -= std::mem::take(&mut self.gesture_dragged);
                     self.gesture = Some(Gesture::Window);
                 }

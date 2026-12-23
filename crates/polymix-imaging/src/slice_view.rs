@@ -138,6 +138,9 @@ pub struct SliceResponse {
     /// The wheel and left drag over a view with `along`, in slices (positive = on; fractions of
     /// one too).
     pub along: f32,
+    /// The left drag that moved along turned into another gesture: it goes back to where it was
+    /// pressed. (Not counted in `along`: the way may have ended before the drag did.)
+    pub along_undone: bool,
     /// A tool's ⌘ / Ctrl + right drag (`tool_secondary_drag` on), with the voxel it was
     /// pressed on (over the image only).
     pub tool_drag: Option<(crate::ToolDrag, Option<DVec3>)>,
@@ -1067,8 +1070,10 @@ impl SliceView {
         let ev = if grabbed { NavEvents { hover: response.hover_pos(), ..Default::default() } } else { self.nav.handle(ui, &response) };
 
         // Slices (a tool's left drag does not scroll).
-        let along = if opts.along { ev.wheel + if busy && primary { 0.0 } else { ev.dragged } } else { 0.0 };
-        if ev.slices != 0 && !tool_drag && !opts.along {
+        let along_undone = opts.along && ev.undone && !busy;
+        let along = if opts.along { ev.wheel + if (busy && primary) || along_undone { 0.0 } else { ev.dragged } } else { 0.0 };
+        // (Nor is it taken back when another button joins it.)
+        if ev.slices != 0 && !tool_drag && !opts.along && !(busy && ev.undone) {
             step_slices(vol, state, self.plane, ev.slices as i64);
         }
         if let Some(d) = ev.window {
@@ -1109,7 +1114,24 @@ impl SliceView {
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
         let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
         histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
-        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, tool_drag, double_clicked: ev.double_clicked, map }
+        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, along, along_undone, tool_drag, double_clicked: ev.double_clicked, map }
+    }
+
+    /// Which part of the turned plane `g` to have sampled for a view that shows `seen` of it
+    /// (`None`: all). Of a plane not held yet, what is seen; one held stays as it is while that
+    /// covers what is seen, and is sampled whole the first time it does not: panning and zooming
+    /// over a plane then only move its texture.
+    fn part_to_hold(&self, volume: VolumeId, g: &ObliqueGrid, seen: Option<[usize; 4]>, slab: Slab, smooth: bool) -> Option<[usize; 4]> {
+        let half = g.slab_steps(slab.mm * 0.5, slab.mode).max(0) as usize;
+        let held = self.values_of.and_then(|(v, at, h, m, s)| match at {
+            At::Oblique(_, part) if (v, at, h, m, s) == (volume, at_oblique(&ObliqueGrid { part, ..*g }), half, slab.mode, smooth) => Some(part),
+            _ => None,
+        });
+        match (held, seen) {
+            (None, _) => seen,
+            (Some(Some(h)), Some(s)) if h[0] <= s[0] && h[1] >= s[1] && h[2] <= s[2] && h[3] >= s[3] => Some(h),
+            (Some(_), _) => None,
+        }
     }
 
     /// Re-make the texture when what it shows has changed: only the part a dirty box covers
@@ -1125,7 +1147,7 @@ impl SliceView {
         let [w, h] = map.size;
         // (Only what the view shows of a turned plane: it covers the whole volume at any angle,
         // and going along a vessel samples all three planes anew at every step.)
-        let oblique = map.oblique.map(|g| ObliqueGrid { part: map.pixels_seen(), ..g });
+        let oblique = map.oblique.map(|g| ObliqueGrid { part: self.part_to_hold(volume, &g, map.pixels_seen(), state.slab, smooth), ..g });
         let [x0, x1, y0, y1] = oblique.and_then(|g| g.part).unwrap_or([0, w, 0, h]);
         // The image's values, the second image's and the labels: a slice (slab) of the grid,
         // or sampled on the oblique plane. `half` is the slab's slices (or samples along an
@@ -1907,6 +1929,10 @@ mod tests {
             let mut parts = 0;
             for step in 0..60 {
                 view.nav.pan = Vec2::angled(step as f32 * 0.3) * step as f32 * 9.0;
+                if step % 3 == 0 {
+                    // (Another plane: what is seen of it alone is sampled.)
+                    state.frames = Some(crate::oblique::along_vessel(DVec3::new(0.3, 0.4 + step as f64 * 0.001, 0.87).normalize()).0);
+                }
                 if step % 7 == 0 {
                     labels[step * 1000] ^= 1;
                 }
@@ -1918,7 +1944,7 @@ mod tests {
                 let want = other.frame(&mut whole, &vol, &state, Some(&overlay), true);
                 let map = view.map_now(&vol, &state, rect);
                 assert_eq!(whole.map_now(&vol, &state, rect).pixels_seen(), None);
-                parts += map.pixels_seen().is_some() as usize;
+                parts += matches!(view.values_of, Some((_, At::Oblique(_, Some(_)), ..))) as usize;
                 let [w, h] = got.size;
                 let seen = |p: usize, from: f32, long: f32, n: usize, view: egui::Rangef| view.contains(from + (p as f32 + 0.5) / n as f32 * long);
                 for y in (0..h).filter(|&y| seen(y, map.image.min.y, map.image.height(), h, rect.y_range())) {
@@ -1927,8 +1953,38 @@ mod tests {
                     }
                 }
             }
-            assert!(parts > 30, "{parts}");
+            assert!(parts > 15, "{parts}");
         }
+    }
+
+    #[test]
+    fn panning_over_a_turned_plane_samples_it_once_more_at_most() {
+        let vol = phantom([DVec3::X, DVec3::Y, DVec3::Z], [90, 80, 100], [1.0, 1.0, 1.0]);
+        let mut state = ViewState::new(&vol);
+        state.frames = Some(crate::oblique::along_vessel(DVec3::new(0.3, 0.4, 0.87)).0);
+        state.slab = Slab { mode: SlabMode::Max, mm: 10.0 };
+        state.fusion = Some(Fusion { opacity: 0.4, ..Fusion::new("second", vol.values.clone(), ColourMap::Hot) });
+        let (mut view, mut screen) = (SliceView::new(Plane::Axial), Screen::new());
+        view.nav.zoom = 6.0;
+        let mut sampled = Vec::new();
+        for step in 0..60 {
+            view.nav.pan = Vec2::new(-10.0, 7.0) * step as f32;
+            if step > 40 {
+                view.nav.zoom = 6.0 - (step - 40) as f32 * 0.25;
+            }
+            screen.frame(&mut view, &vol, &state, None, true);
+            let key = (view.values_of, view.fusion_of);
+            if sampled.last() != Some(&key) {
+                sampled.push(key);
+            }
+        }
+        assert_eq!(sampled.len(), 2, "what was seen of it first, then all of it");
+        // The next plane starts with what is seen again.
+        view.nav.zoom = 6.0;
+        view.nav.pan = Vec2::ZERO;
+        state.frames = Some(crate::oblique::along_vessel(DVec3::new(0.35, 0.4, 0.87).normalize()).0);
+        screen.frame(&mut view, &vol, &state, None, true);
+        assert!(matches!(view.values_of, Some((_, At::Oblique(_, Some(_)), ..))));
     }
 
     #[test]
