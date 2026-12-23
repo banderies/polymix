@@ -603,9 +603,8 @@ impl VolumeWorkspace {
             }
             row("Not imaging", format_count(c.skipped.file_count()));
         });
-        if !c.skipped.folders.is_empty() {
-            ui.weak(format!("Skipped {} tool folder(s) (virtual environments, version control, …)", c.skipped.folders.len()))
-                .on_hover_text(c.skipped.folders.iter().map(|f| self.privacy.path(&f.display().to_string())).collect::<Vec<_>>().join("\n"));
+        for (what, folders) in skipped_folders(&c.skipped.folders) {
+            ui.weak(what).on_hover_text(folders.iter().map(|f| self.privacy.path(&f.display().to_string())).collect::<Vec<_>>().join("\n"));
         }
         if !c.skipped.not_downloaded.is_empty() {
             ui.colored_label(WARN, format!("{} cloud file(s) not downloaded: not read", c.skipped.not_downloaded.len()));
@@ -1188,6 +1187,17 @@ impl Workspace for VolumeWorkspace {
     }
 }
 
+/// What to say of the folders a scan passed over, and which they are: tools' folders, and those
+/// with the pictures Polymix made of its own views, which are no data left out.
+fn skipped_folders(folders: &[PathBuf]) -> Vec<(String, Vec<&PathBuf>)> {
+    let own = |f: &&PathBuf| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case(polymix_workspace::pictures::FOLDER));
+    let (pictures, tools): (Vec<_>, Vec<_>) = folders.iter().partition(own);
+    [(format!("Skipped {} tool folder(s) (virtual environments, version control, …)", tools.len()), tools), ("Skipped the pictures saved by Polymix itself".to_string(), pictures)]
+        .into_iter()
+        .filter(|(_, folders)| !folders.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,6 +1209,16 @@ mod tests {
         assert_eq!(date_time("", ""), "(no date)");
         assert_eq!(relative(Path::new("/a/My MRI/7T/x.nii"), &[PathBuf::from("/a/My MRI")]), "My MRI/7T/x.nii");
         assert_eq!(bytes(23_894_278), "23.9 MB");
+    }
+
+    #[test]
+    fn its_own_pictures_are_no_tool_folder() {
+        let paths = |f: &[&str]| f.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let says = |f: &[&str]| skipped_folders(&paths(f)).into_iter().map(|(what, f)| (what, f.len())).collect::<Vec<_>>();
+        assert_eq!(says(&["/a/Polymix pictures"]), [("Skipped the pictures saved by Polymix itself".to_string(), 1)]);
+        let both = says(&["/a/.git", "/a/polymix pictures", "/a/venv"]);
+        assert!(both.len() == 2 && both[0].0.starts_with("Skipped 2 tool folder(s)") && both[1].1 == 1, "{both:?}");
+        assert!(says(&[]).is_empty());
     }
 
     /// Every text drawn in `out`.
