@@ -249,6 +249,19 @@ impl ViewMap {
         (a - 0.5, d - 0.5)
     }
 
+    /// The pixels of the image that the view shows, as columns from / to and rows from / to: out
+    /// to the next 64, so that a pan does not change them at every point (`None`: all of them).
+    fn pixels_seen(&self) -> Option<[usize; 4]> {
+        let range = |lo: f32, hi: f32, from: f32, long: f32, n: usize| {
+            let at = |p: f32| ((p - from) / long.max(1e-6)) as f64 * n as f64;
+            let (a, b) = ((at(lo) / 64.0 - 0.05).floor() * 64.0, (at(hi) / 64.0 + 0.05).ceil() * 64.0);
+            (a.clamp(0.0, n as f64) as usize, b.clamp(0.0, n as f64) as usize)
+        };
+        let (r, i) = (self.rect, self.image);
+        let (x, y) = (range(r.min.x, r.max.x, i.min.x, i.width(), self.size[0]), range(r.min.y, r.max.y, i.min.y, i.height(), self.size[1]));
+        ((x.0, x.1, y.0, y.1) != (0, self.size[0], 0, self.size[1])).then_some([x.0, x.1, y.0, y.1])
+    }
+
     /// Screen points per millimetre (across).
     pub fn points_per_mm(&self, spacing: [f64; 3]) -> f32 {
         match &self.oblique {
@@ -496,12 +509,14 @@ struct Second<'a> {
 }
 
 impl Palette<'_> {
-    /// The colours of row `y` (its pixels' `values`) into `out`.
-    fn row(&self, y: usize, values: &[f32], out: &mut [Color32]) {
+    /// The colours of columns `x` of row `y` (its pixels' `values`) into `out`.
+    fn row(&self, y: usize, x: Range<usize>, values: &[f32], out: &mut [Color32]) {
+        let (first, w) = (x.start, values.len());
+        let (values, out) = (&values[x.clone()], &mut out[x]);
         match &self.second {
             // The colour map alone: a loop the compiler can tighten.
             None => out.iter_mut().zip(values).for_each(|(c, &v)| *c = self.first(v)),
-            Some(_) => out.iter_mut().zip(values).enumerate().for_each(|(x, (c, &v))| *c = self.colour(y * values.len() + x, x, v)),
+            Some(_) => out.iter_mut().zip(values).enumerate().for_each(|(x, (c, &v))| *c = self.colour(y * w + first + x, first + x, v)),
         }
     }
 
@@ -815,11 +830,12 @@ fn volume_id(vol: &LoadedVolume) -> VolumeId {
 }
 
 /// Which image of a volume a view shows: a slice of the voxel grid, or an oblique plane (its
-/// frame and pixel size as bits, and its offset along its normal in nanometres).
+/// frame and pixel size as bits, its offset along its normal in nanometres, and the part of it
+/// sampled).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum At {
     Slice(usize),
-    Oblique([u64; 11]),
+    Oblique([u64; 11], Option<[usize; 4]>),
 }
 
 /// The origin itself is not part of the key: it is recomputed from the cursor, so a click in
@@ -830,7 +846,7 @@ fn at_oblique(g: &ObliqueGrid) -> At {
     let f = g.frame;
     let offset = (g.origin.dot(f[2]) * 1e6).round() as i64;
     let b = [f[0].x, f[0].y, f[0].z, f[1].x, f[1].y, f[1].z, f[2].x, f[2].y, f[2].z, g.px].map(f64::to_bits);
-    At::Oblique([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], offset as u64])
+    At::Oblique([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], offset as u64], g.part)
 }
 
 /// What the texture shows.
@@ -1107,14 +1123,18 @@ impl SliceView {
         let slice = map.slice;
         let mode = state.slab.mode;
         let [w, h] = map.size;
+        // (Only what the view shows of a turned plane: it covers the whole volume at any angle,
+        // and going along a vessel samples all three planes anew at every step.)
+        let oblique = map.oblique.map(|g| ObliqueGrid { part: map.pixels_seen(), ..g });
+        let [x0, x1, y0, y1] = oblique.and_then(|g| g.part).unwrap_or([0, w, 0, h]);
         // The image's values, the second image's and the labels: a slice (slab) of the grid,
         // or sampled on the oblique plane. `half` is the slab's slices (or samples along an
         // oblique plane's normal) on each side, which the values depend on.
-        let (at, half, half_mm, interpolated) = match &map.oblique {
+        let (at, half, half_mm, interpolated) = match &oblique {
             Some(g) => (at_oblique(g), g.slab_steps(state.slab.mm * 0.5, mode).max(0) as usize, state.slab.mm * 0.5, smooth),
             None => (At::Slice(slice), state.slab.half(vol.geometry.spacing[grid.axes.slice]), 0.0, false),
         };
-        let take = |values: &[f32]| match &map.oblique {
+        let take = |values: &[f32]| match &oblique {
             Some(g) => g.sample(vol, values, smooth, half_mm, mode),
             None => grid.extract_slab(values, vol.dims, slice, half, mode),
         };
@@ -1131,7 +1151,7 @@ impl SliceView {
                 None => ((f.values.as_ptr() as usize, f.values.len(), vol.dims), [0; 16], at, half, mode, interpolated),
             };
             if self.fusion_of != Some(key) {
-                self.fusion_values = match (&f.placed, &map.oblique) {
+                self.fusion_values = match (&f.placed, &oblique) {
                     (Some(p), Some(g)) => g.sample_placed(&p.volume, p.to_voxel, smooth, half_mm, mode),
                     (Some(p), None) => grid.sample_placed(vol.dims, slice, half, mode, p, smooth),
                     (None, _) => take(&f.values),
@@ -1159,11 +1179,11 @@ impl SliceView {
                         LabelsRead::Part(span)
                     }
                     None => {
-                        self.labels = match &map.oblique {
+                        self.labels = match &oblique {
                             Some(g) => g.sample_labels(vol, o.labels),
                             None => grid.extract(o.labels, vol.dims, slice),
                         };
-                        self.labels_grid = map.oblique;
+                        self.labels_grid = oblique;
                         self.labels_from = from;
                         LabelsRead::All
                     }
@@ -1216,7 +1236,7 @@ impl SliceView {
         };
         // Row by row (each pixel's colour is worked out as on its own).
         let values = &self.values;
-        let mut pixels = vec![Color32::TRANSPARENT; w * h];
+        let mut pixels = vec![if oblique.is_some() { Color32::BLACK } else { Color32::TRANSPARENT }; w * h];
         let line = |y: usize| y * w..(y + 1) * w;
         match (&outline, base_ok) {
             // The image's colours are kept: the labels over them alone.
@@ -1227,9 +1247,11 @@ impl SliceView {
             // One pass over the rows: the image's colours, kept for the next change of the
             // labels, and the labels over them.
             (Some(outline), false) => {
-                self.base.resize(w * h, Color32::TRANSPARENT);
-                for_rows2(&mut pixels, &mut self.base, w, colour_cost(fusion.is_some()) + 1, |y, row, base| {
-                    palette.row(y, &values[line(y)], base);
+                self.base.clear();
+                self.base.resize(w * h, Color32::BLACK);
+                for_rows2(&mut pixels[line(y0).start..line(y1).start], &mut self.base[line(y0).start..line(y1).start], w, colour_cost(fusion.is_some()) + 1, |r, row, base| {
+                    let y = y0 + r;
+                    palette.row(y, x0..x1, &values[line(y)], base);
                     outline.row(y, base, row);
                 });
                 self.base_of = Some(base_key);
@@ -1238,7 +1260,7 @@ impl SliceView {
             // (not kept: nothing is drawn over them).
             (None, true) => pixels.copy_from_slice(&self.base),
             (None, false) => {
-                for_rows(&mut pixels, w, colour_cost(fusion.is_some()), |y, row| palette.row(y, &values[line(y)], row));
+                for_rows(&mut pixels[line(y0).start..line(y1).start], w, colour_cost(fusion.is_some()), |r, row| palette.row(y0 + r, x0..x1, &values[line(y0 + r)], row));
                 self.base_of = None;
                 self.base = Vec::new();
             }
@@ -1499,7 +1521,7 @@ mod tests {
             let palette = Palette { level: Level::new((0.0, 2.0), false), lut: ColourMap::Grey.lut(), second: Some(Second { values: &values, level: Level::new(f.window, false), lut: f.colour_map.lut(), compare: f.compare, opacity, divider: 0, showing: false }) };
             let mut out = [Color32::TRANSPARENT; 2];
             // The first image white, the second black where it is and nothing past its edge.
-            palette.row(0, &[5.0, 5.0], &mut out);
+            palette.row(0, 0..2, &[5.0, 5.0], &mut out);
             out
         };
         assert_eq!(row(0.0), [Color32::WHITE; 2], "the first alone");
@@ -1861,6 +1883,49 @@ mod tests {
                 }
             }
             self.textures[&view.texture.as_ref().expect("a texture").id()].clone()
+        }
+    }
+
+    #[test]
+    fn what_a_turned_view_shows_is_sampled_wherever_it_is_zoomed_and_panned_to() {
+        let vol = phantom([DVec3::X, DVec3::Y, DVec3::Z], [90, 80, 100], [1.0, 1.0, 1.0]);
+        let mut state = ViewState::new(&vol);
+        state.frames = Some(crate::oblique::along_vessel(DVec3::new(0.3, 0.4, 0.87)).0);
+        state.window = vol.auto_window;
+        state.fusion = Some(Fusion { opacity: 0.4, ..Fusion::new("second", vol.values.iter().map(|v| v * 0.5).collect(), ColourMap::Hot) });
+        let mut labels: Vec<u8> = (0..vol.values.len()).map(|k| (k / 7 % 5 == 0) as u8).collect();
+        let colours = [Color32::TRANSPARENT, Color32::from_rgb(230, 80, 60)];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 260.0));
+        for plane in Plane::ALL {
+            let (mut view, mut screen) = (SliceView::new(plane), Screen::new());
+            // Zoomed out so far that it shows all of its image.
+            let (mut whole, mut other) = (SliceView::new(plane), Screen::new());
+            whole.nav.zoom = 0.3;
+            view.nav.zoom = 5.0;
+            let mut parts = 0;
+            for step in 0..60 {
+                view.nav.pan = Vec2::angled(step as f32 * 0.3) * step as f32 * 9.0;
+                if step % 7 == 0 {
+                    labels[step * 1000] ^= 1;
+                }
+                if step == 40 {
+                    view.nav.zoom = 1.5;
+                }
+                let overlay = LabelOverlay { labels: &labels, colours: &colours, opacity: 0.5, version: step as u64 / 7 };
+                let got = screen.frame(&mut view, &vol, &state, Some(&overlay), true);
+                let want = other.frame(&mut whole, &vol, &state, Some(&overlay), true);
+                let map = view.map_now(&vol, &state, rect);
+                assert_eq!(whole.map_now(&vol, &state, rect).pixels_seen(), None);
+                parts += map.pixels_seen().is_some() as usize;
+                let [w, h] = got.size;
+                let seen = |p: usize, from: f32, long: f32, n: usize, view: egui::Rangef| view.contains(from + (p as f32 + 0.5) / n as f32 * long);
+                for y in (0..h).filter(|&y| seen(y, map.image.min.y, map.image.height(), h, rect.y_range())) {
+                    for x in (0..w).filter(|&x| seen(x, map.image.min.x, map.image.width(), w, rect.x_range())) {
+                        assert_eq!(got.pixels[y * w + x], want.pixels[y * w + x], "{plane:?} step {step} at {x}, {y}");
+                    }
+                }
+            }
+            assert!(parts > 30, "{parts}");
         }
     }
 

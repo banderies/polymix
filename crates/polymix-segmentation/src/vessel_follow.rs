@@ -861,12 +861,16 @@ pub(crate) mod tests {
                 ws.go_along(5.0);
                 ws.views.iter_mut().for_each(|v| v.nav.zoom = zoom);
                 (0..3).for_each(|_| frame(&mut ws, &ctx, vec![]));
-                let start = std::time::Instant::now();
-                for _ in 0..30 {
-                    ws.step_along(1.0);
-                    frame(&mut ws, &ctx, vec![]);
-                }
-                eprintln!("zoom {zoom}, {} scan(s): {:.1} ms a step", 1 + two as usize, start.elapsed().as_secs_f64() * 1000.0 / 30.0);
+                let mut took: Vec<f64> = (0..40)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        ws.step_along(1.0);
+                        frame(&mut ws, &ctx, vec![]);
+                        start.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                took.sort_by(f64::total_cmp);
+                eprintln!("zoom {zoom}, {} scan(s): {:.1} ms a step (fastest {:.1}, slowest {:.1})", 1 + two as usize, took[20], took[0], took[39]);
             }
         }
     }
