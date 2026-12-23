@@ -43,7 +43,7 @@ const TIP: f32 = 1.0;
 /// How near the pointer has to be to a handle, a line and the crossing.
 const NEAR_HANDLE: f32 = 9.0;
 const NEAR_LINE: f32 = 4.0;
-const NEAR_CENTRE: f32 = 10.0;
+pub const NEAR_CENTRE: f32 = 10.0;
 /// The gap at the crossing while a tool has the left button.
 const GAP: f32 = 16.0;
 /// A press has to move this far to be a drag of a handle rather than a click.

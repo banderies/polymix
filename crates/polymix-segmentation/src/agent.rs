@@ -620,6 +620,7 @@ pub fn actions() -> Vec<Action> {
                 "measure": arg::choice(&mm_image::Measure::ALL.map(|m| m.key()), "Images: edges (default; CT or cone-beam CT with MR), mutual_information (CT with MR), vessels (a DSA that shows only vessels), correlation (two scans of the same kind)"),
                 "choose_placement": arg::integer("Place scan 2 by another of placements_found (its number)"),
                 "add_point": arg::boolean("Add a matched point at the crosshair, on the scan in the views (the k-th of scan 1 goes with the k-th of scan 2)"),
+                "move_point": arg::integer("Move matched point number n of the scan in the views to the crosshair"),
                 "remove_point": arg::integer("Remove matched point number n from both scans"),
                 "clear_points": arg::boolean("Remove every matched point"),
                 "register_points": arg::boolean("Place scan 2 so its matched points lie on scan 1's (three or more to turn it too)"),
