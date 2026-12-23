@@ -130,7 +130,7 @@ impl Nav {
     /// Zoom by `f` keeping the point `at` (screen) fixed.
     fn zoom_about(&mut self, view: Rect, at: Pos2, f: f32) {
         let f = f.clamp(0.01, 100.0);
-        let new_zoom = (self.zoom * f).clamp(0.2, 50.0);
+        let new_zoom = (self.zoom * f).clamp(0.05, 50.0);
         let f = new_zoom / self.zoom;
         let c = view.center() + self.pan;
         let c2 = at - (at - c) * f;

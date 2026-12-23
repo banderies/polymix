@@ -18,7 +18,7 @@
 
 use crate::layers::{Slab, SlabMode};
 use crate::oblique::{rotated, Frame};
-use crate::slice_view::{grid_frames, on_plane, towards, within, ViewMap, ViewState, PLANES};
+use crate::slice_view::{contains, grid_frames, on_plane, slide, towards, within, ViewMap, ViewState, PLANES};
 use egui::{pos2, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 use glam::DVec3;
 use mm_volume::load::LoadedVolume;
@@ -235,7 +235,10 @@ impl Grab {
         let g = &vol.geometry;
         let voxels = self.map.voxel_at(p) - self.map.voxel_at(self.press);
         let moved = g.world(self.map.voxel_at(p)) - g.world(self.map.voxel_at(self.press));
+        // (Beside another image the crosshair may lie outside this one: it is not pulled in.)
+        let inside = contains(vol, self.cursor);
         match self.part {
+            Part::Centre if !inside => state.cursor = self.cursor_at(moved, vol),
             Part::Centre => {
                 let to = self.cursor_at(moved, vol);
                 state.cursor = self.map.oblique.map_or_else(|| within(vol, to), |g| on_plane(vol, self.cursor, g.frame[2], to));
@@ -245,8 +248,12 @@ impl Grab {
             Part::Line(k) if self.before.1.is_none() => {
                 let a = plane_axes(g, PLANES[k]).slice;
                 let mut to = self.cursor;
-                to[a] += voxels[a];
-                state.cursor = within(vol, to);
+                to[a] = (to[a] + voxels[a]).clamp(0.0, vol.dims[a] as f64 - 1.0);
+                state.cursor = to;
+            }
+            Part::Line(k) if !inside => {
+                let n = self.frames[k][2];
+                state.cursor = g.matrix().inverse().transform_point3(slide(vol, g.world(self.cursor), n, moved.dot(n)));
             }
             Part::Line(k) => {
                 let n = self.frames[k][2];

@@ -41,13 +41,22 @@ pub struct ViewState {
     pub frames: Option<[Frame; 3]>,
     /// The views are an MPR set: moved and turned by the lines in them ([`crate::mpr`]).
     pub mpr: bool,
+    /// The frames are another image's slices, which this one is shown on beside it: turned by
+    /// that, not by hand, so these are 2D views all the same.
+    pub resliced: bool,
 }
 
 impl ViewState {
     /// The middle voxel of the volume, with the automatic window.
     pub fn new(vol: &LoadedVolume) -> Self {
         let mid = |a: usize| (vol.dims[a].saturating_sub(1) / 2) as f64;
-        Self { cursor: DVec3::new(mid(0), mid(1), mid(2)), window: vol.auto_window, colour_map: ColourMap::Grey, slab: Slab::default(), fusion: None, frames: None, mpr: false }
+        Self { cursor: DVec3::new(mid(0), mid(1), mid(2)), window: vol.auto_window, colour_map: ColourMap::Grey, slab: Slab::default(), fusion: None, frames: None, mpr: false, resliced: false }
+    }
+
+    /// The point the views' crosshair is drawn at: on the voxel grid, the middle of the voxel
+    /// shown.
+    pub fn shown(&self) -> DVec3 {
+        if self.frames.is_some() { self.cursor } else { self.cursor.round() }
     }
 
     /// Back to the stock 2D views: planes along the voxel grid, thin slices, no MPR lines.
@@ -55,6 +64,7 @@ impl ViewState {
     pub fn to_2d(&mut self) {
         self.mpr = false;
         self.frames = None;
+        self.resliced = false;
         self.slab.mode = SlabMode::Off;
     }
 }
@@ -104,11 +114,25 @@ pub struct SliceOptions {
     /// The pointer is on something drawn over the view that can be dragged (a measurement, a
     /// seed): it goes before the MPR handles there.
     pub held: bool,
+    /// The image is shown beside another, whose views move with this one's: what it is called
+    /// ("Scan 2"). Its crosshair may then lie outside it, where the other image goes on; a plane
+    /// that misses it is black and says how far off it is.
+    pub beside: Option<&'static str>,
+    /// Slices scrolled are only told ([`SliceResponse::slices`]): the image beside it moves both.
+    pub slices_told: bool,
+}
+
+/// How a view is looked at, whatever the image in it: screen points per millimetre, and where
+/// the crosshair is from the view's middle (points).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sight {
+    pub ppm: f32,
+    pub cross: Vec2,
 }
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false }
+        Self { left_drag_scrolls: true, crosshair: true, smooth: true, brush_mm: None, tool_secondary_drag: false, info: true, held: false, beside: None, slices_told: false }
     }
 }
 
@@ -129,6 +153,8 @@ pub struct SliceResponse {
     pub tool_drag: Option<(crate::ToolDrag, Option<DVec3>)>,
     /// Double-clicked (the layout around the view decides what that does).
     pub double_clicked: bool,
+    /// Slices scrolled and not taken here ([`SliceOptions::slices_told`]).
+    pub slices: i64,
     /// Where voxels of the slice shown were drawn this frame (to draw over the view).
     pub map: ViewMap,
 }
@@ -151,6 +177,8 @@ pub struct ViewMap {
     /// An oblique plane (the view does not follow the voxel grid: `axes` and `slice` do not
     /// apply, and positions across and down the plane are its image's pixels).
     pub oblique: Option<ObliqueGrid>,
+    /// How far (mm) the plane asked for lies outside the volume; 0: it cuts it.
+    pub gap: f64,
 }
 
 impl ViewMap {
@@ -347,16 +375,51 @@ pub(crate) fn towards(vol: &LoadedVolume, from: DVec3, to: DVec3) -> DVec3 {
     within(vol, from + (to - from) * t)
 }
 
-/// The point of the volume nearest to `to` (in voxels) on the plane through `from` (in the
-/// volume) across `normal` (RAS): `to` itself when it is in the volume.
+/// Whether voxel coordinates `v` lie in the volume (but for rounding).
+pub(crate) fn contains(vol: &LoadedVolume, v: DVec3) -> bool {
+    v.distance(within(vol, v)) < ROUNDING
+}
+
+/// How far (mm) the volume reaches along `normal` (RAS) from the point `at` (RAS): its nearest
+/// and farthest voxel centres, or with `more` the box that many voxels wider on every side.
+fn reach(vol: &LoadedVolume, at: DVec3, normal: DVec3, more: f64) -> (f64, f64) {
+    let corners = corners(vol, more).map(|c| (c - at).dot(normal));
+    corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &d| (lo.min(d), hi.max(d)))
+}
+
+/// The corners (RAS) of the box through the outermost voxel centres, or one `more` voxels wider
+/// on every side.
+fn corners(vol: &LoadedVolume, more: f64) -> [DVec3; 8] {
+    let end = |a: usize, far: bool| if far { vol.dims[a] as f64 - 1.0 + more } else { -more };
+    std::array::from_fn(|c| vol.geometry.world(DVec3::new(end(0, c & 1 > 0), end(1, c & 2 > 0), end(2, c & 4 > 0))))
+}
+
+/// `at` (RAS) moved by `by` mm along `normal`, no farther than the volume's outermost voxels lie
+/// that way; from beyond them, to the nearest. Never sideways: where the plane cuts the volume
+/// somewhere else, the point stays where it is in the plane.
+pub(crate) fn slide(vol: &LoadedVolume, at: DVec3, normal: DVec3, by: f64) -> DVec3 {
+    let (lo, hi) = reach(vol, at, normal, 0.0);
+    let by = if lo > 1e-9 { lo } else if hi < -1e-9 { hi } else { by.clamp(lo.min(0.0), hi.max(0.0)) };
+    at + normal * by
+}
+
+/// The point of the volume nearest to `to` (in voxels) on the plane through `from` across
+/// `normal` (RAS), or on the nearest plane that cuts the volume: `to` itself when it is in the
+/// volume.
 pub(crate) fn on_plane(vol: &LoadedVolume, from: DVec3, normal: DVec3, to: DVec3) -> DVec3 {
-    let from = within(vol, from);
     // Millimetres off the plane for each step along i, j and k.
     let m = vol.geometry.matrix();
     let steps = DVec3::from([DVec3::X, DVec3::Y, DVec3::Z].map(|e| m.transform_vector3(e).dot(normal)));
     let steps = DVec3::from(steps.to_array().map(|s| if s.abs() < 1e-9 * steps.abs().max_element() { 0.0 } else { s }));
     let at = |l: f64| within(vol, to + steps * l);
-    let off = |l: f64| (at(l) - from).dot(steps);
+    // (`from` may lie beside the volume, or its plane outside it.)
+    let level = from.dot(steps);
+    let ends = (0..3).fold((0.0, 0.0), |(lo, hi), a| {
+        let far = steps[a] * (vol.dims[a] as f64 - 1.0);
+        (lo + far.min(0.0), hi + far.max(0.0))
+    });
+    let level = level.clamp(ends.0, ends.1);
+    let off = |l: f64| at(l).dot(steps) - level;
     if off(0.0).abs() < ROUNDING {
         return at(0.0);
     }
@@ -392,6 +455,23 @@ pub fn step_slices(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i
             state.cursor[a] = (nearest(state.cursor[a], dim) as i64 + n * grid.step).clamp(0, dim as i64 - 1) as f64;
         }
     }
+}
+
+/// [`step_slices`] for an image shown beside another ([`SliceOptions::beside`]): the crosshair
+/// may lie outside this one, and moves across the planes only.
+pub fn step_beside(vol: &LoadedVolume, state: &mut ViewState, plane: Plane, n: i64) {
+    let index = crate::PLANES.iter().position(|p| *p == plane).unwrap_or(0);
+    let Some(f) = state.frames else { return step_slices(vol, state, plane, n) };
+    let g = ObliqueGrid::new(vol, f[index], state.cursor);
+    let w = slide(vol, g.to_world.transform_point3(state.cursor), f[index][2], g.px * n as f64);
+    state.cursor = g.to_voxel.transform_point3(w);
+}
+
+/// The way (mm, along `normal`) from the plane through `at` (RAS) across it to the volume's
+/// outermost voxels; 0 when the plane passes between them.
+pub fn way_in(vol: &LoadedVolume, at: DVec3, normal: DVec3) -> f64 {
+    let (lo, hi) = reach(vol, at, normal, 0.0);
+    lo.max(0.0) + hi.min(0.0)
 }
 
 /// Voxel index nearest coordinate `x` on an axis of `n` voxels.
@@ -916,7 +996,61 @@ impl SliceView {
             None => (grid.size, grid.content()),
         };
         let image = self.nav.image_rect_as(rect, content, grid.content());
-        ViewMap { plane: self.plane, axes: grid.axes, slice, step: grid.step, rect, image, size, oblique }
+        let gap = match &oblique {
+            Some(g) => {
+                let (lo, hi) = reach(vol, g.origin, g.frame[2], 0.5);
+                let slab = if state.slab.mode == SlabMode::Off { 0.0 } else { state.slab.mm * 0.5 };
+                (lo.max(-hi) - slab).max(0.0)
+            }
+            None => {
+                let a = grid.axes.slice;
+                (-0.5 - state.cursor[a]).max(state.cursor[a] - (vol.dims[a] as f64 - 0.5)).max(0.0) * vol.geometry.spacing[a]
+            }
+        };
+        ViewMap { plane: self.plane, axes: grid.axes, slice, step: grid.step, rect, image, size, oblique, gap }
+    }
+
+    /// The view's map in `rect` as [`Self::ui`] will draw it, and the point its crosshair is
+    /// drawn at (voxel coordinates).
+    fn aim(&mut self, vol: &LoadedVolume, state: &ViewState, rect: Rect) -> (ViewMap, DVec3) {
+        let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+        self.follow_planes(vol, state, index);
+        let map = self.map(vol, &Grid::new(vol, self.plane), state, index, rect);
+        (map, state.shown())
+    }
+
+    /// How the view, drawn in `rect`, is looked at: to look at another image the same way
+    /// ([`Self::look_at`]).
+    pub fn sight(&mut self, vol: &LoadedVolume, state: &ViewState, rect: Rect) -> Sight {
+        let (map, at) = self.aim(vol, state, rect);
+        Sight { ppm: map.points_per_mm(vol.geometry.spacing), cross: map.project(at).0 - rect.center() }
+    }
+
+    /// Zoom and pan the view, drawn in `rect`, to look at its image as `s` says.
+    pub fn look_at(&mut self, vol: &LoadedVolume, state: &ViewState, rect: Rect, s: Sight) {
+        let (map, _) = self.aim(vol, state, rect);
+        self.nav.zoom *= s.ppm / map.points_per_mm(vol.geometry.spacing).max(1e-9);
+        self.nav.pan = Vec2::ZERO;
+        let (map, at) = self.aim(vol, state, rect);
+        self.nav.pan = rect.center() + s.cross - map.project(at).0;
+    }
+
+    /// The image's outline in the plane shown, in millimetres from the crosshair (right and down
+    /// on the screen): the slice of the grid, or on a turned plane all of the volume as seen
+    /// across it, so that it is the same on every slice.
+    pub fn outline(&self, vol: &LoadedVolume, state: &ViewState) -> Rect {
+        let index = crate::PLANES.iter().position(|p| *p == self.plane).unwrap_or(0);
+        let at = state.shown();
+        let Some(f) = state.frames.map(|f| f[index]) else {
+            let grid = Grid::new(vol, self.plane);
+            let from = Vec2::new((grid.u_of(at[grid.axes.across]) * grid.mm[0]) as f32, (grid.v_of(at[grid.axes.down]) * grid.mm[1]) as f32);
+            return Rect::from_min_size((-from).to_pos2(), grid.content());
+        };
+        let c = vol.geometry.world(at);
+        corners(vol, 0.5).iter().fold(Rect::NOTHING, |mut r, p| {
+            r.extend_with(Pos2::new((*p - c).dot(f[0]) as f32, (*p - c).dot(f[1]) as f32));
+            r
+        })
     }
 
     #[cfg(test)]
@@ -1020,8 +1154,12 @@ impl SliceView {
         let ev = if grabbed { NavEvents { hover: response.hover_pos(), ..Default::default() } } else { self.nav.handle(ui, &response) };
 
         // Slices (a tool's left drag does not scroll).
-        if ev.slices != 0 && !tool_drag {
-            step_slices(vol, state, self.plane, ev.slices as i64);
+        let slices = if tool_drag { 0 } else { ev.slices as i64 };
+        match (slices, opts.beside) {
+            (0, _) => {}
+            _ if opts.slices_told => {}
+            (n, Some(_)) => step_beside(vol, state, self.plane, n),
+            (n, None) => step_slices(vol, state, self.plane, n),
         }
         if let Some(d) = ev.window {
             state.window = drag_window(state.window, d);
@@ -1032,10 +1170,12 @@ impl SliceView {
             let c = self.map(vol, &grid, state, index, rect).project(state.cursor).0;
             let turn = (b - c).angle() - (a - c).angle();
             state.frames = Some(mpr::turned(state.frames.unwrap_or_else(|| grid_frames(vol)), index, turn as f64));
+            state.resliced = false;
         }
         let map = self.map(vol, &grid, state, index, rect);
+        let missed = map.gap > 0.0 && opts.beside.is_some();
         // Pointer → voxel coordinates (over the image only).
-        let at = |p: Pos2| map.on_image(p).then(|| map.voxel_at(p));
+        let at = |p: Pos2| (map.on_image(p) && !missed).then(|| map.voxel_at(p));
         let clicked_voxel = ev.clicked.and_then(at);
         if let (Some(c), true) = (clicked_voxel, opts.left_drag_scrolls) {
             state.cursor = map.oblique.map_or_else(|| within(vol, c), |g| on_plane(vol, state.cursor, g.frame[2], c));
@@ -1044,7 +1184,9 @@ impl SliceView {
         let left_drag_voxel = if tool_drag { response.interact_pointer_pos().and_then(at) } else { None };
         let tool_drag = ev.tool_drag.map(|d| (d, at(d.press)));
 
-        self.update_texture(ui.ctx(), vol, &grid, &map, state, overlay, opts.smooth);
+        if !missed {
+            self.update_texture(ui.ctx(), vol, &grid, &map, state, overlay, opts.smooth);
+        }
         let scouts = if lines { mpr::scouts(&map, vol, state) } else { Vec::new() };
         let hot = match (&self.grab, ev.hover) {
             (Some(g), _) => Some(g.part),
@@ -1061,7 +1203,7 @@ impl SliceView {
         let blended = opts.info && state.fusion.as_ref().is_some_and(|f| f.compare == crate::Compare::Blend);
         let bottom = rect.bottom() - 24.0 - if blended { crate::layers::FADE_ROOM } else { 0.0 };
         histogram::show(ui, response.id, rect, bottom, key, &vol.values, state.window, vol.invert, self.nav.windowing());
-        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, map }
+        SliceResponse { response, hover_voxel, clicked_voxel, left_drag_voxel, brush_wheel, tool_drag, double_clicked: ev.double_clicked, slices: if opts.slices_told { slices } else { 0 }, map }
     }
 
     /// Re-make the texture when what it shows has changed: only the part a dirty box covers
@@ -1270,7 +1412,12 @@ impl SliceView {
         let (rect, img) = (map.rect, map.image);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
-        if let Some(t) = &self.texture {
+        if let Some(name) = opts.beside.filter(|_| map.gap > 0.0) {
+            if opts.info {
+                let mm = if map.gap < 10.0 { format!("{:.1}", map.gap) } else { format!("{:.0}", map.gap) };
+                painter.text(rect.center(), Align2::CENTER_CENTER, format!("{name} ends {mm} mm from here"), FontId::proportional(14.0), Color32::from_gray(150));
+            }
+        } else if let Some(t) = &self.texture {
             painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         // The wipe's divider.
@@ -1306,7 +1453,8 @@ impl SliceView {
                     for other in Plane::ALL.into_iter().filter(|&p| p != self.plane) {
                         let s = plane_axes(&vol.geometry, other).slice;
                         let colour = plane_colour(other).gamma_multiply(0.7);
-                        let k = nearest(state.cursor[s], vol.dims[s]) as f64;
+                        // (Beside another image, where it is there.)
+                        let k = if opts.beside.is_some() { state.cursor[s].round() } else { nearest(state.cursor[s], vol.dims[s]) as f64 };
                         if s == axes.across {
                             let x = img.min.x + (grid.u_of(k) / grid.size[0] as f64) as f32 * img.width();
                             painter.vline(x, rect.y_range(), Stroke::new(1.0, colour));
@@ -1330,6 +1478,7 @@ impl SliceView {
                 }
             }
             (None, true) => format!("{} MPR", self.plane.label()),
+            (Some(_), false) if state.resliced => format!("{} · resliced", self.plane.label()),
             (Some(_), false) => format!("{} (oblique)", self.plane.label()),
             (None, false) => self.plane.label().to_string(),
         };
@@ -1562,7 +1711,7 @@ mod tests {
         let ob = ObliqueGrid::new(&vol, frame, cursor);
         let grid = Grid::new(&vol, Plane::Coronal);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 300.0));
-        let map = ViewMap { plane: Plane::Coronal, axes: grid.axes, slice: 0, step: 1, rect, image: rect, size: ob.size, oblique: Some(ob) };
+        let map = ViewMap { plane: Plane::Coronal, axes: grid.axes, slice: 0, step: 1, rect, image: rect, size: ob.size, oblique: Some(ob), gap: 0.0 };
         // The cursor lies on the plane; a screen point maps to a voxel on it and back.
         let (p, d) = map.project(cursor);
         assert!(d.abs() < 1e-9);
@@ -2042,5 +2191,157 @@ mod tests {
             images.push(got.pixels);
         }
         assert!(images[0] != images[1] && images[2] != images[3], "the thickness shows");
+    }
+
+    /// Two images of one patient on different grids: other voxels, other spacing and turned.
+    fn two_grids() -> [LoadedVolume; 2] {
+        let r = glam::DMat3::from_axis_angle(DVec3::new(0.4, -0.2, 1.0).normalize(), 0.3);
+        [phantom([-DVec3::X, -DVec3::Y, DVec3::Z], [60, 50, 40], [1.0, 1.0, 2.0]), phantom([r.x_axis, r.y_axis, r.z_axis], [80, 70, 90], [0.5, 0.5, 0.4])]
+    }
+
+    #[test]
+    fn a_view_is_looked_at_as_another_image_s_is() {
+        let vols = two_grids();
+        let rects = [Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0)), Rect::from_min_size(Pos2::new(420.0, 10.0), Vec2::new(400.0, 300.0))];
+        let oblique = |v: &LoadedVolume| grid_frames(v).map(|f| rotated(f, DVec3::new(1.0, 0.5, 0.2).normalize(), 0.4));
+        for (k, plane) in PLANES.into_iter().enumerate() {
+            for turned in 0..4 {
+                let mut state = [0, 1].map(|n| ViewState { frames: (turned & (1 << n) > 0).then(|| oblique(&vols[n])), cursor: DVec3::new(12.3, 30.6, 7.8), ..ViewState::new(&vols[n]) });
+                let mut views = [SliceView::new(plane), SliceView::new(plane)];
+                (views[0].nav.zoom, views[0].nav.pan) = (2.3, Vec2::new(-31.0, 12.0));
+                let s = views[0].sight(&vols[0], &state[0], rects[0]);
+                views[1].look_at(&vols[1], &state[1], rects[1], s);
+                let got = views[1].sight(&vols[1], &state[1], rects[1]);
+                assert!((got.ppm / s.ppm - 1.0).abs() < 1e-4 && (got.cross - s.cross).length() < 0.01, "{plane:?} {turned}: {got:?} for {s:?}");
+                // A millimetre is as many points in both, and its own sight changes nothing.
+                let map = views[1].map_now(&vols[1], &state[1], rects[1]);
+                assert!((map.points_per_mm(vols[1].geometry.spacing) / s.ppm - 1.0).abs() < 1e-4);
+                let nav = views[0].nav.clone();
+                views[0].look_at(&vols[0], &state[0], rects[0], s);
+                assert!((views[0].nav.zoom - nav.zoom).abs() < 1e-4 && (views[0].nav.pan - nav.pan).length() < 0.01);
+                // The outline is where the image is drawn (on the grid), or holds it.
+                let at = |p: Pos2| rects[1].center() + s.cross + p.to_vec2() * s.ppm;
+                let o = views[1].outline(&vols[1], &state[1]);
+                let drawn = Rect::from_min_max(at(o.min), at(o.max));
+                if turned & 2 == 0 {
+                    assert!(drawn.min.distance(map.image.min) < 0.05 && drawn.max.distance(map.image.max) < 0.05, "{plane:?}: {drawn:?} for {:?}", map.image);
+                } else {
+                    let size = o.size();
+                    state[1].cursor = vols[1].geometry.matrix().inverse().transform_point3(vols[1].geometry.world(state[1].cursor) + state[1].frames.unwrap()[k][2] * 5.0);
+                    let next = views[1].outline(&vols[1], &state[1]);
+                    assert!((next.size() - size).length() < 1e-3 && next.min.distance(o.min) < 1e-3, "the same on every slice");
+                    assert!(map.image.expand(1.0).contains_rect(drawn), "{plane:?}: {drawn:?} in {:?}", map.image);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_crosshair_beside_the_volume_is_not_pulled_in() {
+        let [_, vol] = two_grids();
+        let world = |v: DVec3| vol.geometry.world(v);
+        let frames = grid_frames(&vol).map(|f| rotated(f, DVec3::new(0.2, 1.0, 0.1).normalize(), 0.25));
+        for (k, plane) in PLANES.into_iter().enumerate() {
+            let n = frames[k][2];
+            // Far beside it in the plane, which still cuts it.
+            let middle = DVec3::from(vol.dims.map(|n| (n as f64 - 1.0) * 0.5));
+            let from = world(middle) + frames[k][0] * 90.0 - frames[k][1] * 70.0;
+            let mut state = ViewState { frames: Some(frames), cursor: vol.geometry.matrix().inverse().transform_point3(from), ..ViewState::new(&vol) };
+            step_beside(&vol, &mut state, plane, 3);
+            let by = world(state.cursor) - from;
+            assert!((by - n * by.dot(n)).length() < 1e-9 && (by.dot(n) - 3.0 * 0.4).abs() < 1e-9, "{plane:?}: across the plane only, {by}");
+            // To its last slice and no farther; from beyond it, back to the last one at once.
+            step_beside(&vol, &mut state, plane, 10_000);
+            let last = world(state.cursor);
+            assert!(way_in(&vol, last, n).abs() < 1e-6 && way_in(&vol, last + n, n) + 1.0 < 1e-6, "{plane:?}");
+            state.cursor = vol.geometry.matrix().inverse().transform_point3(last + n * 25.0);
+            step_beside(&vol, &mut state, plane, 1);
+            assert!(world(state.cursor).distance(last) < 1e-6);
+            // A click on the plane stays on it, although the crosshair was beside the volume.
+            let to = middle + DVec3::new(3.0, -2.0, 0.5);
+            let on = on_plane(&vol, vol.geometry.matrix().inverse().transform_point3(from), n, to);
+            assert!((world(on) - from).dot(n).abs() < 1e-6 && contains(&vol, on), "{plane:?}");
+        }
+    }
+
+    /// The texts and the pictures a view drew.
+    fn drawn(out: &egui::FullOutput) -> (Vec<String>, usize) {
+        fn walk(s: &egui::Shape, out: &mut (Vec<String>, usize)) {
+            match s {
+                egui::Shape::Text(t) => out.0.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                s if s.texture_id() != egui::TextureId::default() => out.1 += 1,
+                _ => {}
+            }
+        }
+        let mut found = (Vec::new(), 0);
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut found));
+        found
+    }
+
+    #[test]
+    fn a_plane_outside_an_image_beside_another_is_black_and_says_so() {
+        let vol = &two_grids()[0];
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0));
+        // A few frames of a new view, one of them with `events`: how far the plane is from the
+        // volume, the slices told, and what was drawn last.
+        let frame = |state: &mut ViewState, opts: SliceOptions, events: Vec<egui::Event>| {
+            let (mut view, mut gap, mut told, mut last) = (SliceView::new(Plane::Axial), 0.0, 0, Default::default());
+            for e in [vec![], vec![], events, vec![]] {
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: e, ..Default::default() }, |ui| {
+                    let r = view.ui(ui, vol, state, None, &opts);
+                    gap = r.map.gap;
+                    told += r.slices;
+                });
+                last = drawn(&out);
+            }
+            (gap, told, last)
+        };
+        let beside = SliceOptions { beside: Some("Scan 2"), ..Default::default() };
+        let at = |z: f64| ViewState { cursor: DVec3::new(20.0, 20.0, z), ..ViewState::new(vol) };
+        // (Slices of 2 mm: 6.5 past the last one's far side.)
+        let (gap, _, (texts, pictures)) = frame(&mut at(46.0), beside, vec![]);
+        assert!((gap - 13.0).abs() < 1e-9 && pictures == 0 && texts.iter().any(|t| t == "Scan 2 ends 13 mm from here"), "{gap} {texts:?} {pictures}");
+        let hidden = frame(&mut at(46.0), SliceOptions { info: false, ..beside }, vec![]);
+        assert!(hidden.2 == (vec![], 0), "{:?}", hidden.2);
+        let (gap, _, (texts, pictures)) = frame(&mut at(39.4), beside, vec![]);
+        assert!(gap == 0.0 && pictures == 1 && !texts.iter().any(|t| t.contains("ends")), "{texts:?}");
+        // On its own a view never leaves its image.
+        assert_eq!(frame(&mut at(46.0), SliceOptions::default(), vec![]).2 .1, 1);
+        // On a turned plane, as far as the nearest corner.
+        let turned = grid_frames(vol).map(|f| rotated(f, DVec3::X, 0.2));
+        let mut state = ViewState { frames: Some(turned), resliced: true, ..at(60.0) };
+        let (gap, _, (texts, pictures)) = frame(&mut state, beside, vec![]);
+        let w = vol.geometry.world(state.cursor);
+        let nearest = corners(vol, 0.5).iter().map(|c| (w - *c).dot(turned[0][2])).fold(f64::INFINITY, f64::min);
+        assert!((gap - nearest).abs() < 1e-6 && gap > 0.0 && pictures == 0, "{gap} {nearest}");
+        assert!(texts.iter().any(|t| t == "Axial · resliced"), "{texts:?}");
+        // Slices only told are not taken.
+        let wheel = |p| vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 2.0), phase: egui::TouchPhase::Move, modifiers: Default::default(), source: egui::MouseWheelSource::Wheel }];
+        let mut state = at(20.0);
+        let (_, told, _) = frame(&mut state, SliceOptions { slices_told: true, ..beside }, wheel(rect.center()));
+        assert!(told.abs() == 2 && state.cursor.z == 20.0, "{told}");
+        let (_, told, _) = frame(&mut state, beside, wheel(rect.center()));
+        assert!(told == 0 && (state.cursor.z - 20.0).abs() == 2.0, "{}", state.cursor);
+    }
+
+    /// How long a thick slab on a turned plane takes to scroll, in one view (run by hand:
+    /// `--ignored --nocapture`).
+    #[test]
+    #[ignore = "timing"]
+    fn time_a_slab_on_a_turned_plane() {
+        let dims = [512, 512, 600];
+        let g = Geometry::from_axes([512, 512, 600, 1], [0.5; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let vol = LoadedVolume::from_values("t", dims, (0..512 * 512 * 600).map(|n| (n * 7 % 1000) as f32).collect(), g);
+        let f = rotated(grid_frames(&vol)[0], DVec3::new(1.0, 0.4, 0.2).normalize(), 0.3);
+        for (what, half, mode) in [("thin", 0.0, SlabMode::Off), ("20 mm MIP", 10.0, SlabMode::Max)] {
+            let t = std::time::Instant::now();
+            for k in 0..10 {
+                let g = ObliqueGrid::new(&vol, f, DVec3::new(256.0, 256.0, 300.0 + k as f64));
+                assert!(g.sample(&vol, &vol.values, true, half, mode).len() == g.size[0] * g.size[1]);
+            }
+            println!("{what}: {:.1} ms a slice", t.elapsed().as_secs_f64() * 100.0);
+        }
     }
 }

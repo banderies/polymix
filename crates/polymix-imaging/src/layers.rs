@@ -483,6 +483,7 @@ pub fn oblique_controls(ui: &mut egui::Ui, state: &mut crate::ViewState) {
     if state.frames.is_some() {
         if ui.button("Straighten").on_hover_text("Back to planes along the voxel grid").clicked() {
             state.frames = None;
+            state.resliced = false;
         }
     } else {
         ui.weak("⌥ drag: turn planes").on_hover_text("⌥ / Alt + left drag in a view turns the other two planes about it (oblique planes)");

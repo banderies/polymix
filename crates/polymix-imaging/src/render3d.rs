@@ -112,6 +112,8 @@ pub struct VolumeView3d {
     pitch: f32,
     zoom: f32,
     pan: Vec3,
+    /// The space the camera was set in, when that is another volume's ([`Self::adopt`]).
+    room: Option<Room>,
     /// A left + right drag (window / level) is in progress, until both buttons are up.
     windowing: bool,
     /// The camera when the buttons went down (put back if the drag turns into window / level).
@@ -121,6 +123,15 @@ pub struct VolumeView3d {
     token: Arc<()>,
     /// What the last frames drew, to tell whether the view is moving.
     seen: Option<Box<Seen>>,
+}
+
+/// Another volume's space, in which a camera was set: its world → this volume's, and the centre
+/// and radius (mm) the camera turns about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Room {
+    to_own: DMat4,
+    centre: DVec3,
+    radius: f64,
 }
 
 /// The uniforms of the last frame drawn and of the frame before it.
@@ -436,7 +447,7 @@ fn occupancy_maxima(occ: &[u8], td: [u32; 3]) -> Vec<u8> {
 
 impl VolumeView3d {
     pub fn new() -> Self {
-        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
+        Self { mode: Mode3d::Volume, threshold: None, opacity: 1.0, show_labels: true, label_smoothing: 2, tool_drags: false, held: false, yaw: 0.0, pitch: 0.15, zoom: 1.0, pan: Vec3::ZERO, room: None, windowing: false, grab: None, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), token: Arc::new(()), seen: None }
     }
 
     pub fn reset_camera(&mut self) {
@@ -444,6 +455,23 @@ impl VolumeView3d {
         self.pitch = 0.15;
         self.zoom = 1.0;
         self.pan = Vec3::ZERO;
+        self.room = None;
+    }
+
+    /// See `vol` from where `from` sees `from_vol`, in the same way: `to_world` takes that
+    /// volume's world to this one's. (The surface threshold stays: it is the image's own.)
+    pub fn adopt(&mut self, vol: &LoadedVolume, from: &VolumeView3d, from_vol: &LoadedVolume, to_world: DMat4) {
+        (self.yaw, self.pitch, self.zoom, self.pan) = (from.yaw, from.pitch, from.zoom, from.pan);
+        (self.mode, self.opacity, self.show_labels, self.label_smoothing) = (from.mode, from.opacity, from.show_labels, from.label_smoothing);
+        let room = from.room.unwrap_or_else(|| {
+            let (centre, radius) = Self::bounds(from_vol);
+            Room { to_own: DMat4::IDENTITY, centre, radius }
+        });
+        let room = Room { to_own: to_world * room.to_own, ..room };
+        // Back in the volume it was set in: its own space.
+        let (centre, radius) = Self::bounds(vol);
+        let home = room.to_own.abs_diff_eq(DMat4::IDENTITY, 1e-9) && room.centre.distance(centre) < 1e-6 && (room.radius - radius).abs() < 1e-6;
+        self.room = (!home).then_some(room);
     }
 
     /// World-space bounds of the volume: centre and radius.
@@ -457,14 +485,41 @@ impl VolumeView3d {
         ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1.0))
     }
 
+    /// The camera in `vol`'s own world.
     fn camera(&self, vol: &LoadedVolume) -> Camera {
-        let (c, r) = Self::bounds(vol);
+        let (eye, target, up, fov) = self.room_camera(vol);
+        let Some(m) = self.room.map(|r| r.to_own) else { return (eye, target, up, fov) };
+        let at = |p: Vec3| m.transform_point3(p.as_dvec3()).as_vec3();
+        (at(eye), at(target), m.transform_vector3(up.as_dvec3()).normalize_or(DVec3::Z).as_vec3(), fov)
+    }
+
+    /// The camera in the space it was set in: `vol`'s own, or the [`Room`]'s.
+    fn room_camera(&self, vol: &LoadedVolume) -> Camera {
+        let (c, r) = self.room.map_or_else(|| Self::bounds(vol), |r| (r.centre, r.radius));
         let fov = 30f32.to_radians();
         let dist = (r as f32 / (fov * 0.5).sin()) * 1.05 / self.zoom;
         // Yaw 0 looks at the patient's face (from anterior), superior up.
         let dir = Vec3::new(self.yaw.sin() * self.pitch.cos(), self.yaw.cos() * self.pitch.cos(), self.pitch.sin());
         let target = c.as_vec3() + self.pan;
         (target + dir * dist, target, Vec3::Z, fov)
+    }
+
+    /// The planes a camera's rays run between, about `vol` wherever it is: `placed` maps the
+    /// camera's world to `vol`'s, when that is another.
+    fn depths(&self, &(eye, target, _, _): &Camera, placed: Option<DMat4>, vol: &LoadedVolume) -> (f32, f32) {
+        let (centre, r) = Self::bounds(vol);
+        let dist = (eye - target).length();
+        // (A camera set in another volume's space does not look at this one's middle.)
+        let (depth, r) = match placed.or(self.room.map(|_| DMat4::IDENTITY)) {
+            None => (dist, r as f32),
+            Some(m) => {
+                let back = m.inverse();
+                let wide = (0..3).map(|a| back.col(a).truncate().length()).fold(0.0, f64::max);
+                ((back.transform_point3(centre).as_vec3() - eye).dot((target - eye) / dist), (r * wide) as f32)
+            }
+        };
+        let near = (depth - r * 1.2).max(dist * 0.01);
+        (near, (depth + r * 1.2).max(near * 1.01))
     }
 
     /// Draw the view in the space left in `ui`, with its controls in the top left corner. A
@@ -589,7 +644,7 @@ impl VolumeView3d {
             self.pitch = (self.pitch + d.y * 0.01).clamp(-1.55, 1.55);
         } else if r.dragged_by(egui::PointerButton::Secondary) {
             // The point at the target's depth follows the cursor.
-            let (eye, target, up, fov) = self.camera(vol);
+            let (eye, target, up, fov) = self.room_camera(vol);
             let per_point = 2.0 * (eye - target).length() * (fov * 0.5).tan() / r.rect.height().max(1.0);
             let fwd = (target - eye).normalize();
             let right = fwd.cross(up).normalize();
@@ -617,10 +672,8 @@ impl VolumeView3d {
 
     /// [`Self::project`] as a function, for many points (its camera worked out once).
     pub fn projector(&self, vol: &LoadedVolume, rect: Rect) -> impl Fn(DVec3) -> Option<Pos2> + Sync + Send + use<> {
-        let (eye, target, up, fov) = self.camera(vol);
-        let (_, r) = Self::bounds(vol);
-        let dist = (eye - target).length();
-        let (near, far) = ((dist - r as f32 * 1.2).max(dist * 0.01), dist + r as f32 * 1.2);
+        let camera @ (eye, target, up, fov) = self.camera(vol);
+        let (near, far) = self.depths(&camera, None, vol);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
         let view = glam::camera::rh::view::look_at_mat4(eye, target, up);
         let m = (proj * view).as_dmat4() * vol.geometry.matrix();
@@ -639,10 +692,8 @@ impl VolumeView3d {
     /// it — Surface the first value at the threshold, Volume the first at the window's centre,
     /// MIP the brightest.
     pub fn pick(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, rect: Rect, p: Pos2) -> Option<DVec3> {
-        let (eye, target, up, fov) = self.camera(vol);
-        let (_, r) = Self::bounds(vol);
-        let dist = (eye - target).length();
-        let (near, far) = ((dist - r as f32 * 1.2).max(dist * 0.01), dist + r as f32 * 1.2);
+        let camera @ (eye, target, up, fov) = self.camera(vol);
+        let (near, far) = self.depths(&camera, None, vol);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
         let view = glam::camera::rh::view::look_at_mat4(eye, target, up);
         let inv = (proj * view).as_dmat4().inverse();
@@ -779,20 +830,9 @@ impl VolumeView3d {
     /// `vol` seen by `camera`, which is in `vol`'s own world, or in another that `placed` maps
     /// to it.
     #[allow(clippy::too_many_arguments)]
-    fn uniforms_from(&self, &(eye, target, up_dir, fov): &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
-        let (centre, r) = Self::bounds(vol);
-        let dist = (eye - target).length();
-        // Rays run from the near plane to the far one: about the volume, wherever it is.
-        let (depth, r) = match placed {
-            None => (dist, r as f32),
-            Some(m) => {
-                let back = m.inverse();
-                let wide = (0..3).map(|a| back.col(a).truncate().length()).fold(0.0, f64::max);
-                ((back.transform_point3(centre).as_vec3() - eye).dot((target - eye) / dist), (r * wide) as f32)
-            }
-        };
-        let near = (depth - r * 1.2).max(dist * 0.01);
-        let far = (depth + r * 1.2).max(near * 1.01);
+    fn uniforms_from(&self, camera: &Camera, placed: Option<DMat4>, vol: &LoadedVolume, window: (f64, f64), labels: Option<&LabelOverlay>, rect: Rect, bg: Color32, up: &Uploaded) -> Uniforms {
+        let &(eye, target, up_dir, fov) = camera;
+        let (near, far) = self.depths(camera, placed, vol);
         let proj = glam::camera::rh::proj::directx::perspective(fov, (rect.width() / rect.height().max(1.0)).max(1e-3), near, far);
         let view = glam::camera::rh::view::look_at_mat4(eye, target, up_dir);
         let inv_view_proj = (proj * view).inverse();
@@ -1651,6 +1691,47 @@ mod tests {
                 assert!(off <= 1.5, "{mode:?} at {k}: off by {off}");
             }
             assert_eq!(diff(&render(&device, &queue, &mut res, &[&below, &above(1.0)], screen, ppp), &b), (0, 0), "it alone at the far end");
+        }
+    }
+
+    #[test]
+    fn a_camera_taken_over_sees_the_other_volume_from_the_same_place() {
+        let g = |dims: [usize; 3], mm: f64, at: DVec3| mm_volume::geometry::Geometry::from_axes([dims[0], dims[1], dims[2], 1], [mm; 3], [DVec3::X, DVec3::Y, DVec3::Z], at);
+        let vol = |dims: [usize; 3], mm, at| LoadedVolume::from_values("t", dims, vec![0.0; dims.iter().product()], g(dims, mm, at));
+        let first = vol([40, 40, 40], 1.0, DVec3::ZERO);
+        let (_, r) = VolumeView3d::bounds(&first);
+        // Turned, and half a radius away from the first one's middle.
+        let turn = DMat4::from_axis_angle(DVec3::new(0.2, 1.0, -0.4).normalize(), 0.7);
+        for off in [0.5, 1.5] {
+            let second = vol([60, 50, 30], 0.7, DVec3::new(r * off, 0.0, 0.0));
+            let mut a = VolumeView3d { yaw: 0.8, pitch: -0.3, zoom: 0.6, pan: Vec3::new(4.0, -2.0, 1.0), opacity: 0.4, ..VolumeView3d::new() };
+            let mut b = VolumeView3d { threshold: Some(123.0), ..VolumeView3d::new() };
+            let to_second = turn;
+            b.adopt(&second, &a, &first, to_second);
+            assert!(b.threshold == Some(123.0) && b.opacity == 0.4);
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+            // (Voxels; the first volume's are its millimetres.)
+            let (seen, there) = (a.projector(&first, rect), b.projector(&second, rect));
+            for p in [DVec3::ZERO, DVec3::new(12.0, -7.0, 9.0), DVec3::new(30.0, 20.0, 5.0)] {
+                let (x, y) = (seen(p).unwrap(), there(second.geometry.matrix().inverse().transform_point3(to_second.transform_point3(p))).unwrap());
+                assert!(x.distance(y) < 0.05, "{x:?} {y:?}");
+            }
+            // All of the second volume lies between the planes the rays run between.
+            let camera @ (eye, target, ..) = b.camera(&second);
+            let (near, far) = b.depths(&camera, None, &second);
+            let forward = (target - eye).normalize();
+            for c in 0..8 {
+                let v = DVec3::from([0, 1, 2].map(|k| if c & (1 << k) > 0 { second.dims[k] as f64 - 1.0 } else { 0.0 }));
+                let d = (second.geometry.world(v).as_vec3() - eye).dot(forward);
+                assert!(d < far && (d > near || near <= (eye - target).length() * 0.0101), "{off}: {d} in {near}..{far}");
+            }
+            // Turned there and taken back: the first one's camera is in its own space again.
+            b.yaw += 0.2;
+            a.adopt(&first, &b, &second, to_second.inverse());
+            assert!(a.room.is_none() && a.yaw == b.yaw);
+            b.adopt(&second, &a, &first, to_second);
+            b.reset_camera();
+            assert!(b.room.is_none());
         }
     }
 }
