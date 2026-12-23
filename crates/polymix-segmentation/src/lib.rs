@@ -29,6 +29,7 @@ pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
 mod vessel_follow;
+mod vessel_marks;
 mod vessel_path;
 mod vessels;
 
@@ -1421,6 +1422,8 @@ impl SegmentationWorkspace {
             self.scans.move_tool = false;
         } else if escape && self.vessels.placing {
             self.vessels.placing = false;
+        } else if escape && self.vessels.marks.cancel() {
+            // (Points placed along a vessel, or the tool that places them.)
         } else if escape && self.measure.cancel_pending() {
             // (A measurement being made, its menu or its text.)
         } else if escape && self.measure.tool.is_some() {
@@ -1618,6 +1621,12 @@ impl SegmentationWorkspace {
             "seg.along" => self.go_along(nums(arg).first().copied().unwrap_or(0.0)),
             "seg.step_along" => self.go_along(self.vessels.s + nums(arg).first().copied().unwrap_or(0.0)),
             "seg.follow" => self.set_following(arg != "off"),
+            // seg.narrowing:<mm>,<reference mm>[,<reference mm>]; seg.length:<from mm>,<to mm>
+            "seg.narrowing" | "seg.length" => {
+                let kind = if cmd == "seg.length" { vessel_marks::Kind::Length } else { vessel_marks::Kind::Narrowing };
+                let r = self.add_mark(kind, &nums(arg)).and_then(|()| self.mark_text(self.vessels.marks.items.len() - 1));
+                self.say_result(r);
+            }
             // seg.path:<branch from 1>[,junction|start|tip <n>]
             "seg.path" => {
                 let (branch, from) = arg.split_once(',').unwrap_or((arg, "junction"));
@@ -2094,7 +2103,7 @@ impl SegmentationWorkspace {
             self.points_before(&ctx);
             self.measure.delete_key(&ctx);
         }
-        self.info |= self.measure.take_used() || placing;
+        self.info |= self.measure.take_used() || placing || self.vessels.marks.tool.is_some();
         self.measure.hidden = !self.info;
         let tool_drags = moving || placing || effect.is_some_and(|e| self.settings.as_ref().is_some_and(|s| s.takes_left_button(e)));
         let on_point = live && self.points.busy();

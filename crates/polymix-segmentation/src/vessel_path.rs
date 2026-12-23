@@ -187,10 +187,27 @@ impl SegmentationWorkspace {
 pub(crate) const LINE: Color32 = Color32::from_rgb(255, 150, 60);
 pub(crate) const NARROW: Color32 = Color32::from_rgb(255, 80, 80);
 
+/// A point of a measurement along the vessel, on the graph's line.
+pub(crate) struct GraphMark {
+    /// Which it is: of which item, and which of its points (`None`: being placed).
+    pub of: Option<(usize, usize)>,
+    pub mm: f64,
+    pub label: &'static str,
+    pub selected: bool,
+}
+
 /// What the graph shows beside the diameters.
-pub(crate) struct GraphInput {
+#[derive(Default)]
+pub(crate) struct GraphInput<'a> {
     /// The place shown, mm along the path.
     pub place: f64,
+    pub marks: Vec<GraphMark>,
+    /// From one place and diameter to another: the reference diameters measured against.
+    pub references: Vec<[(f64, f64); 2]>,
+    /// The lengths measured, from and to.
+    pub lengths: Vec<[f64; 2]>,
+    /// The sections of the lumen compared with.
+    pub other: Option<&'a [CrossSection]>,
 }
 
 /// What the mouse did in the graph.
@@ -198,19 +215,30 @@ pub(crate) struct GraphInput {
 pub(crate) struct GraphAnswer {
     /// The place pressed or dragged to, mm along the path.
     pub place: Option<f64>,
+    /// The point of a measurement that was pressed.
+    pub grabbed: Option<(usize, usize)>,
+    /// The mouse went down in the graph, is being dragged, was let go; and it was a click.
+    pub pressed: bool,
+    pub moved: bool,
+    pub released: bool,
+    pub clicked: bool,
 }
+
+/// How near the pointer has to be to a point to take it, in points.
+const NEAR_MARK: f32 = 8.0;
 
 /// The diameter along the path in `rect`: the equivalent diameter as a line, from the smallest
 /// to the largest as a band, the place shown as an upright line, which a press or drag moves.
 /// Junctions, where another vessel's width was measured, are shaded. `x_of` and `mm_at` give the
-/// screen's x for a distance along the path, and back.
+/// screen's x for a distance along the path, and back. A press on a point of a measurement takes
+/// that ([`GraphAnswer::grabbed`]); what a drag or click then does is the caller's.
 pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathState, x_of: &dyn Fn(f64) -> f32, mm_at: &dyn Fn(f32) -> f64, g: &GraphInput) -> GraphAnswer {
     let response = ui.interact(rect, id, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
     let (weak, strong) = (ui.visuals().weak_text_color(), ui.visuals().text_color());
     let small = egui::FontId::proportional(10.0);
-    let top = p.sections.iter().map(|s| s.max_diameter_mm.max(s.equivalent_diameter_mm)).fold(0.0, f64::max).max(1e-3) * 1.1;
+    let top = p.sections.iter().chain(g.other.into_iter().flatten()).map(|s| s.max_diameter_mm.max(s.equivalent_diameter_mm)).fold(0.0, f64::max).max(1e-3) * 1.1;
     let y_range = egui::Rangef::new(rect.min.y + 12.0, rect.max.y - 12.0);
     let at = |mm: f64, d: f64| Pos2::new(x_of(mm), y_range.max - (d / top) as f32 * y_range.span());
     // Half the way between two sections, to shade a stretch of them.
@@ -228,6 +256,22 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
         painter.add(egui::Shape::closed_line(band, Stroke::new(1.0, LINE.gamma_multiply(0.35))));
         painter.add(egui::Shape::line(run.iter().map(|s| at(s.distance_mm, s.equivalent_diameter_mm)).collect(), Stroke::new(1.5, LINE)));
     }
+    for run in g.other.into_iter().flat_map(|s| s.split(|s| s.area_mm2 <= 0.0)).filter(|r| r.len() > 1) {
+        painter.add(egui::Shape::line(run.iter().map(|s| at(s.distance_mm, s.equivalent_diameter_mm)).collect(), Stroke::new(1.5, crate::vessel_marks::OTHER)));
+    }
+    let mark = crate::vessel_marks::MARK;
+    for [(a, from), (b, to)] in &g.references {
+        painter.extend(egui::Shape::dashed_line(&[at(*a, *from), at(*b, *to)], Stroke::new(1.0, mark), 4.0, 3.0));
+    }
+    for [a, b] in &g.lengths {
+        let (a, b) = (x_of(*a), x_of(*b));
+        let y = y_range.max - 5.0;
+        painter.hline(egui::Rangef::new(a.min(b), a.max(b)), y, Stroke::new(1.0, mark));
+        [a, b].into_iter().for_each(|x| {
+            painter.vline(x, egui::Rangef::new(y - 4.0, y + 4.0), Stroke::new(1.0, mark));
+        });
+    }
+    let on_line = |mm: f64| at(mm, p.section_near(mm).map_or(0.0, |i| p.sections[i].equivalent_diameter_mm));
     if let Some((i, _)) = p.narrowest {
         let s = &p.sections[i];
         painter.circle_stroke(at(s.distance_mm, s.equivalent_diameter_mm), 4.0, Stroke::new(1.5, NARROW));
@@ -235,8 +279,23 @@ pub(crate) fn vessel_graph(ui: &egui::Ui, rect: Rect, id: egui::Id, p: &PathStat
     let mut answer = GraphAnswer::default();
     // A press takes the place there at once, and a drag along.
     let held = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-    if let Some(at) = response.interact_pointer_pos().filter(|_| held || response.clicked()) {
-        answer.place = Some(mm_at(at.x).clamp(0.0, p.path.length()));
+    if let Some(q) = response.interact_pointer_pos().filter(|_| held || response.clicked()) {
+        answer.pressed = held && ui.input(|i| i.pointer.primary_pressed());
+        (answer.moved, answer.clicked) = (response.dragged(), response.clicked());
+        let near = |m: &&GraphMark| m.of.is_some() && on_line(m.mm).distance(q) <= NEAR_MARK;
+        // (Of two in one place, that of the measurement selected.)
+        let taken = g.marks.iter().filter(near).min_by(|a, b| on_line(a.mm).distance(q).total_cmp(&on_line(b.mm).distance(q)).then(b.selected.cmp(&a.selected)));
+        answer.grabbed = taken.filter(|_| answer.pressed).and_then(|m| m.of);
+        // (A point pressed is gone to itself, not to where near it the pointer is.)
+        let mm = taken.filter(|_| !answer.moved).map_or_else(|| mm_at(q.x), |m| m.mm);
+        answer.place = Some(mm.clamp(0.0, p.path.length()));
+    }
+    answer.released = !held && ui.input(|i| i.pointer.primary_released());
+    for m in &g.marks {
+        let c = on_line(m.mm);
+        painter.circle(c, if m.selected { 4.0 } else { 3.0 }, if m.selected { mark } else { Color32::TRANSPARENT }, Stroke::new(1.5, mark));
+        let up = c.y - 18.0 > y_range.min;
+        painter.text(c + egui::vec2(0.0, if up { -6.0 } else { 6.0 }), if up { egui::Align2::CENTER_BOTTOM } else { egui::Align2::CENTER_TOP }, m.label, small.clone(), mark);
     }
     painter.vline(x_of(answer.place.unwrap_or(g.place)), y_range, Stroke::new(1.5, strong));
     // What was measured under the pointer.

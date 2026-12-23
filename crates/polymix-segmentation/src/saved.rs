@@ -107,12 +107,15 @@ impl SavedWork {
         self
     }
 
-    /// The same images' grids, segments and measurements, placed the same.
+    /// The same images' grids, segments and measurements (in the slices and along vessels),
+    /// placed the same.
     fn same_as(&self, o: &Self) -> bool {
         let scans = |w: &Self| w.about["scans"].as_array().cloned().unwrap_or_default();
         let (a, b) = (scans(self), scans(o));
+        // (A project of before they were kept has no such list: none.)
+        let along = |v: &Value| v["centerline"]["along"].as_array().cloned().unwrap_or_default();
         let place = |w: &Self| w.about["two_scans"]["scan_2_world_to_scan_1_columns"].clone();
-        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| ["grid", "segments", "measurements"].iter().all(|k| a[k] == b[k])) && place(self) == place(o) && self.labels == o.labels
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| ["grid", "segments", "measurements"].iter().all(|k| a[k] == b[k]) && along(a) == along(b)) && place(self) == place(o) && self.labels == o.labels
     }
 }
 
@@ -220,6 +223,7 @@ impl ScanRef<'_> {
                 "branch": v.branch,
                 "from": crate::vessel_path::start_key(v.start),
                 "follow": v.align,
+                "along": v.marks.items.iter().map(crate::vessel_marks::to_json).collect::<Vec<_>>(),
                 // The segment it was extracted from, as it is.
                 "of": v.result.as_ref().filter(|r| r.version == self.seg.version).map(|r| r.label),
             },
@@ -238,6 +242,7 @@ impl ScanRef<'_> {
             hash_points(m.frame.as_ref().map_or(&[], |f| f.as_slice()), h);
         }
         hash_points(&self.vessels.ends, h);
+        self.vessels.marks.items.hash(h);
     }
 
     /// Everything [`Self::json`] writes.
@@ -318,6 +323,7 @@ fn read_vessels(v: &Value) -> Vessels {
         pieces: v["pieces"].as_u64().map_or(1, |n| n.clamp(1, 50) as usize),
         step_mm: v["step_mm"].as_f64().map_or(d.step_mm, |x| x.clamp(0.1, 10.0)),
         align: v["follow"].as_bool().unwrap_or(d.align),
+        marks: crate::vessel_marks::Marks::of(v["along"].as_array().into_iter().flatten().filter_map(crate::vessel_marks::from_json).collect()),
         ends: v["ends"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect(),
         ..d
     }
@@ -411,7 +417,7 @@ impl SegmentationWorkspace {
             return Some(w.version);
         }
         let scans = self.scan_refs();
-        if scans.len() < 2 && scans.iter().all(|s| s.seg.segments.is_empty() && s.measure.items.is_empty()) {
+        if scans.len() < 2 && scans.iter().all(|s| s.seg.segments.is_empty() && s.measure.items.is_empty() && s.vessels.marks.items.is_empty()) {
             return None;
         }
         let mut h = std::hash::DefaultHasher::new();
@@ -447,7 +453,7 @@ impl SegmentationWorkspace {
         }
         let scans = self.scan_refs();
         let placed = scans.len() == 2 && (!self.scans.undo.is_empty() || self.scans.points.iter().any(|p| !p.is_empty()));
-        (placed || scans.iter().any(|s| (s.seg.modified && !s.seg.segments.is_empty()) || !s.measure.items.is_empty())) && self.in_project != Some(self.content())
+        (placed || scans.iter().any(|s| (s.seg.modified && !s.seg.segments.is_empty()) || !s.measure.items.is_empty() || !s.vessels.marks.items.is_empty())) && self.in_project != Some(self.content())
     }
 
     /// It waits for the user to say whether an opened project replaces the unsaved work here.
@@ -839,6 +845,12 @@ mod tests {
         let version = ws.work_version();
         let last = ws.vessels.result.as_ref().unwrap().tree.branches.len() - 1;
         ws.vessels.pick(last, mm_segment::PathStart::Root).unwrap();
+        // Measured along it.
+        ws.add_mark(crate::vessel_marks::Kind::Length, &[1.0, 4.0]).unwrap();
+        ws.add_mark(crate::vessel_marks::Kind::Narrowing, &[2.0, 4.5, 1.0]).unwrap();
+        let i = &mut ws.vessels.marks.items[1];
+        (i.rule, i.of, i.average_mm, i.note) = (mm_segment::ReferenceRule::InLine, mm_segment::DiameterOf::Smallest, 0.75, "at the bend".into());
+        ws.vessels.align = false;
         assert_ne!(ws.work_version(), version, "the path shown is saved");
         let work = ws.work().unwrap();
         assert_eq!(Some(work.version), ws.work_version());
@@ -865,7 +877,9 @@ mod tests {
         assert_eq!(back.measure.items, ws.measure.items);
         let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
-        assert_eq!((back.vessels.branch, back.vessels.start), (last, mm_segment::PathStart::Root));
+        assert_eq!((back.vessels.branch, back.vessels.start, back.vessels.align), (last, mm_segment::PathStart::Root, false));
+        assert_eq!(back.vessels.marks.items, ws.vessels.marks.items);
+        assert!(ws.vessels.marks.items.len() == 2 && !back.has_unsaved_work());
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
         let again = back.work().unwrap();
         for (a, b) in [(&again.about["scans"], &work.about["scans"]), (&again.about["two_scans"], &work.about["two_scans"])] {
@@ -984,6 +998,31 @@ mod tests {
         let v = saved(&mut ws).version;
         ws.masking.area = EditableArea::InsideAll;
         assert!(ws.work_version() != Some(v) && !ws.has_unsaved_work(), "a setting is saved, not asked about");
+        // A mark along the vessel is work, also when it is all that what was recovered after a
+        // crash has more than what is open.
+        ws.scans.other = None;
+        act(&mut ws, &ctx, "centerline", json!({"segment": "lumen"})).unwrap();
+        let without = saved(&mut ws);
+        assert!(!without.about["scans"][0]["centerline"]["along"].as_array().unwrap().is_empty() || ws.vessels.marks.items.is_empty());
+        ws.add_mark(crate::vessel_marks::Kind::Length, &[1.0, 6.0]).unwrap();
+        assert!(ws.has_unsaved_work());
+        let mut with = ws.work().unwrap();
+        with.unsaved = true;
+        assert!(with.same_as(&with) && !with.same_as(&without));
+        ws.vessels.marks.items.clear();
+        assert!(ws.open_work(Some(with), None, &ctx) && ws.asking(), "asked, not dropped");
+        ws.answer_offer(false, &ctx);
+        // A project of before there were marks is the same as one without any, and opens.
+        let mut old = without.clone();
+        let c = old.about["scans"][0]["centerline"].as_object_mut().unwrap();
+        assert!(["along", "branch", "from", "follow"].iter().all(|k| c.remove(*k).is_some()));
+        assert!(old.same_as(&without));
+        let v = read_vessels(&old.about["scans"][0]["centerline"]);
+        assert!(v.marks.items.is_empty() && v.align);
+        // Marks that make no sense are left out.
+        let bad = json!({"along": [{"kind": "length", "segment": 1, "points": [[0, 0, 0]]}, {"kind": "narrowing", "segment": 1, "points": [[0, 0, 0], [1, null, 2]]}, {"kind": "width"}, {"kind": "length", "segment": 1, "points": [[0, 0, 0], [0, 0, 5]]}]});
+        assert_eq!(read_vessels(&bad).marks.items.len(), 1);
+        saved(&mut ws);
         // How the view is looked at alone is nothing to ask about either.
         ws.state.as_mut().unwrap().cursor.x += 1.0;
         assert!(!ws.open_work(None, None, &ctx), "all of it is in the last project");

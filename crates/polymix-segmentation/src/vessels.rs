@@ -5,7 +5,8 @@
 
 use crate::effects::Outcome;
 use crate::vessel_follow::Following;
-use crate::vessel_path::{vessel_graph, GraphInput, PathState, LINE, NARROW};
+use crate::vessel_marks::{Marks, Measured, Reading};
+use crate::vessel_path::{vessel_graph, GraphAnswer, GraphInput, PathState, LINE, NARROW};
 use crate::SegmentationWorkspace;
 use egui::{Pos2, Rect, RichText, Stroke};
 use glam::DVec3;
@@ -59,11 +60,13 @@ pub(crate) struct Vessels {
     /// and they go on with it from there ([`crate::vessel_follow`]).
     pub align: bool,
     pub following: Option<Following>,
+    /// What is measured along the vessel.
+    pub marks: Marks,
 }
 
 impl Default for Vessels {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true, following: None }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true, following: None, marks: Marks::default() }
     }
 }
 
@@ -124,8 +127,10 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let idle = self.running.is_none();
         let mut extract = false;
-        let (mut picked, mut go_to, mut place, mut follow) = (None, None, None, false);
+        let (mut picked, mut go_to, mut pressed, mut follow) = (None, None, GraphAnswer::default(), false);
         self.sync_path();
+        let other = self.other_lumen().and_then(Result::ok);
+        let readings = self.read_marks(&None);
         let title = match &self.vessels.result {
             Some(r) => format!("Centerline ({} branch{})", r.tree.branches.len(), if r.tree.branches.len() == 1 { "" } else { "es" }),
             None => "Centerline".into(),
@@ -183,7 +188,10 @@ impl SegmentationWorkspace {
             });
             v.refresh |= settled;
             extract = crate::look::primary(ui, idle, "Extract centerline").clicked();
-            let Some(r) = &v.result else { return };
+            let Some(r) = &v.result else {
+                // (What was measured is there to be read, or removed, without one.)
+                return self.marks_ui(ui);
+            };
             if let Some(name) = of {
                 crate::look::hint(ui, format!("Of segment “{name}”"));
             }
@@ -216,14 +224,16 @@ impl SegmentationWorkspace {
                     ui.end_row();
                 }
             });
+            let label = r.label;
             v.path_row(ui);
             if let Some(p) = &v.path {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(360.0), 110.0), egui::Sense::hover());
                 let (x0, wide, length) = (rect.min.x + 28.0, rect.width() - 34.0, p.path.length().max(1e-6));
                 let x_of = move |mm: f64| x0 + (mm / length) as f32 * wide;
                 let mm_at = move |x: f32| ((x - x0) / wide) as f64 * length;
-                let g = GraphInput { place: v.s };
-                place = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g).place;
+                let g = GraphInput { place: v.s, marks: v.marks.in_graph(&readings, p), other: other.as_deref(), references: references(&readings), lengths: lengths(&readings) };
+                pressed = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g);
+                v.marks.graph(&pressed, p, label);
                 crate::look::hint(ui, format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)));
                 follow = ui.checkbox(&mut v.align, "Follow the vessel").on_hover_text("Going to a place (in the graph, or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two. The wheel, a left drag and the arrow keys over the cross-section then go along the vessel. Off: only the crosshair moves").changed();
                 crate::look::hint(ui, match v.following.as_ref().map(|f| crate::PLANES[f.across].label()) {
@@ -232,7 +242,8 @@ impl SegmentationWorkspace {
                     None => "Only the crosshair goes along".into(),
                 });
             }
-            let Some(r) = &v.result else { return };
+            self.marks_ui(ui);
+            let Some(r) = &self.vessels.result else { return };
             if ui.button("Copy sections").on_hover_text("Every cross-section of every branch, as CSV").clicked() {
                 let mut csv = String::from("branch,distance_mm,r_mm,a_mm,s_mm,area_mm2,equivalent_diameter_mm,min_diameter_mm,max_diameter_mm,inscribed_radius_mm\n");
                 for (b, sections) in r.sections.iter().enumerate() {
@@ -257,7 +268,7 @@ impl SegmentationWorkspace {
         }
         if let Some((ras, tangent)) = go_to {
             self.go_to_section(ras, tangent);
-        } else if let Some(mm) = place {
+        } else if let Some(mm) = pressed.place {
             self.go_along(mm);
         } else if follow {
             self.set_following(self.vessels.align);
@@ -331,6 +342,13 @@ impl SegmentationWorkspace {
                 painter.add(egui::Shape::line(line, Stroke::new(2.5, LINE)));
             }
         }
+        self.paint_marks(ui, maps);
+        // The place shown, over the 3D view.
+        if let (Some((rect, project)), Some(p)) = (&project_3d, path) {
+            if let Some(at) = project(to_voxel.transform_point3(p.path.at(self.vessels.s).centre)) {
+                ui.painter_at(*rect).circle_stroke(at, 6.0, Stroke::new(1.5, egui::Color32::WHITE));
+            }
+        }
         // The narrowest section of the path shown.
         if let Some((s, _)) = path.and_then(|p| p.narrowest.map(|(i, pct)| (&p.sections[i], pct))) {
             let v = to_voxel.transform_point3(DVec3::from(s.ras));
@@ -361,6 +379,24 @@ impl SegmentationWorkspace {
             }
         }
     }
+}
+
+/// The dashed lines of the narrowings in the graph: the reference diameter, from the narrow place
+/// to the places it was taken at.
+fn references(readings: &[Reading]) -> Vec<[(f64, f64); 2]> {
+    readings
+        .iter()
+        .filter_map(|r| {
+            let Ok(Measured::Narrowing(n)) = &r.found else { return None };
+            let places: Vec<f64> = r.places.iter().flatten().copied().collect();
+            let (lo, hi) = places.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+            Some([(lo, n.reference_diameter_mm), (hi, n.reference_diameter_mm)])
+        })
+        .collect()
+}
+
+fn lengths(readings: &[Reading]) -> Vec<[f64; 2]> {
+    readings.iter().filter(|r| matches!(r.found, Ok(Measured::Length(_)))).filter_map(|r| Some([r.places[0]?, r.places[1]?])).collect()
 }
 
 /// The narrowest section of a branch and its narrowing (`mm_segment::stenosis`), leaving out the
@@ -534,6 +570,7 @@ pub(crate) mod tests {
         ws.compare.segment = Some(1);
         ws.start_compare(&ctx, None, None);
         finish(&mut ws, &ctx);
+        assert!(ws.comparison_is_current());
         let stations = &ws.compare.result.as_ref().expect("compared").stations[0];
         let near: Vec<f64> = stations.iter().filter(|s| (s.ras[0] - 35.0).abs() < 10.0).map(|s| s.reference.equivalent_diameter_mm).collect();
         assert!(near.len() > 20 && near.iter().all(|d| (d - 12.0).abs() < 0.6), "{near:?}");
