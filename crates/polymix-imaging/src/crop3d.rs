@@ -17,6 +17,9 @@ use mm_volume::load::LoadedVolume;
 pub(crate) const MOST: usize = 8;
 /// The smallest side of a box, mm.
 const SMALLEST: f64 = 1.0;
+/// How far (mm) beyond a cut something may lie and still be on it: the slice a cut follows does,
+/// by rounding.
+pub(crate) const ON_PLANE: f64 = 1e-6;
 /// The handles' reach, points.
 const REACH: f32 = 14.0;
 /// The box's colour: none of the slice planes'.
@@ -121,17 +124,14 @@ impl Crop3d {
     }
 
     /// What is shown lies where `n · x + w` is not negative for each of these (RAS mm, in the
-    /// world of `vol`). Faces of the box that cut nothing off `vol` are left out.
+    /// world of `vol`): all of them, for whatever is drawn there ([`cutting`]).
     pub fn planes(&self, vol: &LoadedVolume, state: &ViewState) -> Vec<DVec4> {
         let mut planes = Vec::new();
         if let Some(b) = &self.bounds {
-            let ends = corners(vol);
-            for k in 0..6 {
+            planes.extend((0..6).map(|k| {
                 let (at, outward) = b.face(k);
-                if ends.iter().any(|c| (*c - at).dot(outward) > 1e-3) {
-                    planes.push((-outward).extend(outward.dot(at)));
-                }
-            }
+                (-outward).extend(outward.dot(at))
+            }));
         }
         let shift = |p: DVec4, by: f64| DVec4::new(p.x, p.y, p.z, p.w + by);
         match self.cut {
@@ -149,11 +149,20 @@ impl Crop3d {
     }
 }
 
+/// Those of `planes` that cut something off `vol`, which lies where `placed` (the planes' world →
+/// its own) has it. A plane on its very edge would only compete with that edge: rounding would
+/// decide, ray by ray, whether there is a cut face.
+pub(crate) fn cutting(planes: &[DVec4], vol: &LoadedVolume, placed: Option<DMat4>) -> Vec<DVec4> {
+    let back = placed.map(|m| m.inverse());
+    let ends = corners(vol).map(|c| back.map_or(c, |m| m.transform_point3(c)));
+    planes.iter().copied().filter(|p| ends.iter().any(|c| p.dot(c.extend(1.0)) < -1e-3)).collect()
+}
+
 /// Whether each voxel (coordinates of `vol`) lies in what `planes` (RAS mm) leave.
 pub fn kept(vol: &LoadedVolume, planes: &[DVec4]) -> impl Fn(DVec3) -> bool + Sync + use<> {
     let planes: Vec<DVec4> = planes.iter().map(|p| to_voxels(vol, *p)).collect();
     // (The slice a cut follows goes through its voxels' centres: they are shown.)
-    move |v| planes.iter().all(|p| p.dot(v.extend(1.0)) >= -1e-6)
+    move |v| planes.iter().all(|p| p.dot(v.extend(1.0)) >= -ON_PLANE)
 }
 
 /// How thick a slab the 3D view shows around the slice of view `k`: the slices' own slab, also
@@ -205,11 +214,12 @@ pub(crate) struct Drag {
 impl VolumeView3d {
     /// The box's outline and handles over the view drawn in `rect`: a dot on each face moves
     /// that face, one in the middle the whole box. After the view's own response, so that they
-    /// have the pointer before it.
-    pub(crate) fn crop_handles(&mut self, ui: &egui::Ui, vol: &LoadedVolume, rect: Rect) {
+    /// have the pointer before it. Only the left button is theirs: the others and the wheel work
+    /// on the view as beside them (a window / level drag is returned, as by `navigate`).
+    pub(crate) fn crop_handles(&mut self, ui: &egui::Ui, vol: &LoadedVolume, rect: Rect) -> Option<Vec2> {
         let Some(b) = self.crop.bounds.filter(|_| self.lines) else {
             self.crop_drag = None;
-            return;
+            return None;
         };
         let to_voxel = vol.geometry.matrix().inverse();
         let voxels = self.projector(vol, rect);
@@ -224,7 +234,7 @@ impl VolumeView3d {
         }
         if !self.handles {
             self.crop_drag = None;
-            return;
+            return None;
         }
         // Points per millimetre across the view at the box's middle.
         let (eye, target, up, fov) = self.camera(vol);
@@ -233,6 +243,8 @@ impl VolumeView3d {
         let scale = rect.height() as f64 / (2.0 * depth.max(1e-6) * (fov as f64 * 0.5).tan());
         let mut now = b;
         let mut held = false;
+        let mut windowed = None;
+        let only_left = ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down() && !i.pointer.middle_down());
         for k in 0..7 {
             // (The way a face goes on the screen, per millimetre. One that comes straight at
             // the viewer goes nowhere: it cannot be dragged.)
@@ -263,6 +275,9 @@ impl VolumeView3d {
                 let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
                 self.crop_drag = Some(Drag { handle: k, from: b, press });
             }
+            if !stuck && !only_left && self.crop_drag.is_none() {
+                windowed = windowed.or(self.navigate(ui, &r, rect, vol));
+            }
             let dragged = self.crop_drag.as_ref().filter(|d| d.handle == k && r.dragged_by(egui::PointerButton::Primary));
             if let (Some(d), Some(p)) = (dragged, r.interact_pointer_pos()) {
                 held = true;
@@ -286,6 +301,7 @@ impl VolumeView3d {
             self.crop.bounds = Some(now);
             ui.ctx().request_repaint();
         }
+        windowed
     }
 
     /// The menu of what the view shows of the volume. (It stays open while numbers are typed.)
@@ -307,7 +323,7 @@ fn crop_settings(ui: &mut egui::Ui, crop: &mut Crop3d, vol: &LoadedVolume, state
     // (A menu draws buttons and numbers as bare text: here they are fields to type in.)
     ui.visuals_mut().widgets = ui.ctx().global_style().visuals.widgets.clone();
     let mut on = crop.bounds.is_some();
-    if ui.checkbox(&mut on, "Box").on_hover_text("Show only what lies in a box. It starts as the whole volume: drag its sides' dots, or type its size").changed() {
+    if ui.checkbox(&mut on, "Box").on_hover_text("Show only what lies in a box (of the other scan too). It starts around the whole volume in the views: drag its sides' dots, or type its size").changed() {
         crop.bounds = on.then(|| CropBox::whole(vol));
     }
     if let Some(b) = &mut crop.bounds {
@@ -456,9 +472,9 @@ mod tests {
             assert!(whole.valid());
             let size = DVec3::from([0, 1, 2].map(|a| vol.dims[a] as f64 * vol.geometry.spacing[a]));
             assert!((whole.half * 2.0 - size).length() < 1e-9, "{whole:?}");
-            assert_eq!(Crop3d { bounds: Some(whole), cut: Cut::None }.planes(&vol, &state), vec![]);
+            assert_eq!(cutting(&Crop3d { bounds: Some(whole), cut: Cut::None }.planes(&vol, &state), &vol, None), vec![]);
             let smaller = whole.with_face_moved(0, -10.0);
-            let planes = Crop3d { bounds: Some(smaller), cut: Cut::None }.planes(&vol, &state);
+            let planes = cutting(&Crop3d { bounds: Some(smaller), cut: Cut::None }.planes(&vol, &state), &vol, None);
             assert_eq!(planes.len(), 1);
             // The side across from it stays; what is within 10 mm of the moved one is cut off.
             assert!((smaller.face(1).0 - whole.face(1).0).length() < 1e-9);
@@ -526,6 +542,34 @@ mod tests {
         view.crop.bounds = Some(CropBox { centre: DVec3::new(0.0, 0.0, 0.0), half: DVec3::splat(3.0), ..CropBox::whole(&vol) });
         assert_eq!(pick(&view), None);
         assert_eq!(view.pick(&vol, &state, None, VIEW, at), None);
+    }
+
+    /// A box around all of a small scan cuts a larger one that is placed over it, on every side
+    /// it reaches past.
+    #[test]
+    fn a_box_around_this_scan_cuts_a_larger_one_over_it() {
+        let vol = straight();
+        let mut state = ViewState::new(&vol);
+        state.window = (500.0, 100.0);
+        let g = Geometry::from_axes([80, 80, 80, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO);
+        let large = Arc::new(LoadedVolume::from_values("large", [80, 80, 80], vec![100.0; 80 * 80 * 80], g));
+        // (Its middle where the small one's is.)
+        let middle = CropBox::whole(&vol).centre;
+        let to_world = DMat4::from_translation(DVec3::splat(39.5) - middle) * DMat4::from_translation(middle) * DMat4::from_rotation_z(0.2) * DMat4::from_translation(-middle);
+        let mut view = VolumeView3d::new();
+        view.set_aim(0.0, 0.0, 1.0);
+        view.mode = Mode3d::Surface;
+        let mut theirs = VolumeView3d::new();
+        let mut front = |crop: Crop3d| {
+            view.crop = crop;
+            let over = crate::Over { view: &mut theirs, volume: &large, window: (50.0, 100.0), labels: None, to_world, opacity: 1.0 };
+            view.pick_at(&vol, &state, None, Some(&over), VIEW, VIEW.center()).unwrap().voxel.y
+        };
+        let whole = Crop3d { bounds: Some(CropBox::whole(&vol)), cut: Cut::None };
+        assert!(front(Crop3d::default()) > 50.0);
+        assert!((front(whole) - 35.5).abs() < 1e-6, "at the box, though it cuts nothing off this scan");
+        let planes = whole.planes(&vol, &state);
+        assert_eq!((cutting(&planes, &vol, None).len(), cutting(&planes, &large, Some(to_world)).len()), (0, 6));
     }
 
     /// The 3D view drawn frame by frame, with the mouse.
@@ -629,6 +673,54 @@ mod tests {
         b.drag(at, at + shift);
         assert_eq!(b.view.crop.bounds, Some(moved));
         assert_ne!(b.view.aim(), aim);
+    }
+
+    /// Over a handle the right and middle buttons, both buttons together and the wheel do what
+    /// they do beside it.
+    #[test]
+    fn handles_leave_the_other_buttons_and_the_wheel_to_the_view() {
+        let gestures = |on_handle: bool| {
+            let mut b = Bench::new();
+            let whole = CropBox::whole(&b.vol);
+            b.view.crop.bounds = Some(whole);
+            b.view.handles = on_handle;
+            b.frames(2);
+            let at = b.at(whole.centre);
+            let press = |button, pressed, pos| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let mut after = Vec::new();
+            for buttons in [&[PointerButton::Secondary][..], &[PointerButton::Middle], &[PointerButton::Secondary, PointerButton::Primary]] {
+                b.view.reset_camera();
+                b.frame(vec![Event::PointerMoved(at)]);
+                b.frames(1);
+                for button in buttons {
+                    b.frame(vec![press(*button, true, at)]);
+                }
+                for k in 1..4 {
+                    b.frame(vec![Event::PointerMoved(at + vec2(12.0, 7.0) * k as f32)]);
+                }
+                for button in buttons {
+                    b.frame(vec![press(*button, false, at + vec2(36.0, 21.0))]);
+                }
+                b.frames(3);
+                after.push((b.at(whole.centre), b.view.aim(), b.state.window));
+            }
+            b.view.reset_camera();
+            b.frame(vec![Event::PointerMoved(at)]);
+            b.frames(2);
+            b.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 30.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+            b.frame(vec![Event::Zoom(1.2)]);
+            b.frames(20);
+            after.push((b.at(whole.centre), b.view.aim(), b.state.window));
+            assert_eq!(b.view.crop.bounds, Some(whole), "the box stays");
+            after
+        };
+        let (on, beside) = (gestures(true), gestures(false));
+        for (n, (a, b)) in on.iter().zip(&beside).enumerate() {
+            assert!(a.0.distance(b.0) < 0.5 && (a.1.2 - b.1.2).abs() < 1e-3 && (a.1.0, a.1.1) == (b.1.0, b.1.1) && a.2 == b.2, "gesture {n}: {a:?} on it, {b:?} beside it");
+        }
+        // (And these do something.)
+        let still = Bench::new();
+        assert!(on[0].0.distance(still.at(CropBox::whole(&still.vol).centre)) > 20.0 && on[1].1.2 < 0.95 && on[2].2 != still.state.window && on[3].1.2 > 1.1, "{on:?}");
     }
 
     #[test]

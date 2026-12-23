@@ -31,6 +31,7 @@ impl Bench {
         let out = ctx.run_ui(input, |ui| {
             ws.place_other();
             ws.keys(ui.ctx());
+            ws.note_open_menus(ui.ctx());
             // (In a strip of its own, as in the tab: it must not widen the views.)
             let (bar, views) = SCREEN.split_top_bottom_at_y(40.0);
             ws.toolbar(&mut ui.new_child(egui::UiBuilder::new().max_rect(bar).id_salt("bar")));

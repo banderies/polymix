@@ -35,6 +35,12 @@ fn view_named(name: &str) -> Option<usize> {
     PLANES.iter().position(|p| p.label().eq_ignore_ascii_case(name))
 }
 
+/// Whether voxel coordinates `v` lie in the image. (What is seen of the other scan need not.
+/// What is seen at the image's own edge does, whatever rounding makes of it.)
+fn inside(vol: &LoadedVolume, v: DVec3) -> bool {
+    (0..3).all(|a| v[a] >= -0.5 - 1e-3 && v[a] <= vol.dims[a] as f64 - 0.5 + 1e-3)
+}
+
 fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     let v: Vec<f64> = v.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
     v.try_into().ok().filter(|v: &[f64; N]| v.iter().all(|x| x.is_finite()))
@@ -159,18 +165,26 @@ impl SegmentationWorkspace {
         self.shown_3d(|ws, labels, over| ws.view3d.pick_at(vol, ws.state.as_ref()?, labels, over, rect, p))
     }
 
-    /// A click in the 3D view no tool wants: the slices go to what is seen there.
+    /// A click in the 3D view no tool wants: the slices go to what is seen there. (Not where
+    /// only the other scan reaches: [`inside`].)
     pub(crate) fn go_to_seen(&mut self, vol: &LoadedVolume, rect: Rect, p: Pos2) -> Option<Picked> {
         let picked = self.seen_3d(vol, rect, p)?;
-        let v = picked.voxel;
-        // (Of the other scan, beside this one.)
-        if (0..3).any(|a| v[a] < -0.5 || v[a] > vol.dims[a] as f64 - 0.5) {
+        if !inside(vol, picked.voxel) {
             self.say("That point of the other scan lies outside this one: the crosshair stays", false);
             return Some(picked);
         }
-        self.state.as_mut()?.cursor = polymix_imaging::slice_view::within(vol, v);
+        self.state.as_mut()?.cursor = polymix_imaging::slice_view::within(vol, picked.voxel);
         self.planes_moved();
         Some(picked)
+    }
+
+    /// Remember, before anything of the frame is drawn, whether the left button goes down while
+    /// a menu is open: that click closes it (the Crop menu lies over the 3D view), and must not
+    /// take the slices elsewhere too.
+    pub(crate) fn note_open_menus(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            self.press_closes_menu = egui::Popup::is_any_open(ctx);
+        }
     }
 
     /// The slice planes and the crosshair over the 3D view (with the lines in the slices, and
@@ -200,8 +214,17 @@ impl SegmentationWorkspace {
         }
     }
 
-    /// Take out of `mask` the voxels the 3D view's crop hides: an edit made there changes only
-    /// what is seen.
+    /// With a crop on: whether it leaves the voxel at an index of `vol`, for the brush in the 3D
+    /// view (see [`Self::leave_cropped`]).
+    pub(crate) fn shown_by_crop(&self, vol: &LoadedVolume) -> Option<impl Fn(usize) -> bool + use<>> {
+        let state = self.state.as_ref().filter(|_| self.view3d.crop.is_on())?;
+        let shown = crop3d::kept(vol, &self.view3d.crop.planes(vol, state));
+        let [nx, ny, _] = vol.dims;
+        Some(move |i: usize| shown(DVec3::new((i % nx) as f64, (i / nx % ny) as f64, (i / (nx * ny)) as f64)))
+    }
+
+    /// Take out of `mask` the voxels the 3D view's crop hides: Scissors there change only what
+    /// is seen.
     pub(crate) fn leave_cropped(&self, vol: &LoadedVolume, mask: &mut mm_segment::Mask) {
         let Some(state) = self.state.as_ref().filter(|_| self.view3d.crop.is_on()) else { return };
         let shown = crop3d::kept(vol, &self.view3d.crop.planes(vol, state));
@@ -391,7 +414,12 @@ impl SegmentationWorkspace {
         let p = rect.min + egui::vec2(x as f32, y as f32) * rect.size();
         let moves = a.opt_bool("move").unwrap_or(true);
         let picked = if moves { self.go_to_seen(vol, rect, p) } else { self.seen_3d(vol, rect, p) }.ok_or("Nothing under that point")?;
-        Ok(format!("{}: {}", if moves { "The crosshair goes to" } else { "There" }, self.seen_text(vol, &picked)))
+        let here = match (moves, inside(vol, picked.voxel)) {
+            (false, _) => "There",
+            (true, true) => "The crosshair goes to",
+            (true, false) => "The crosshair stays where it is; there",
+        };
+        Ok(format!("{here}: {}", self.seen_text(vol, &picked)))
     }
 
     /// What was hit and where, in words.
@@ -400,16 +428,26 @@ impl SegmentationWorkspace {
             Hit::Segment(l) => {
                 let seg = if p.other { self.scans.other.as_ref().and_then(|o| o.seg.as_ref()) } else { self.seg.as_ref() };
                 let name = seg.and_then(|s| s.index_of(l).map(|k| s.segments[k].name.clone())).unwrap_or_default();
-                format!("segment {name} (label {l}){}", if p.other { " of the other scan" } else { "" })
+                format!("segment {name} (label {l})")
             }
             Hit::Surface => "the surface at the threshold".into(),
             Hit::Opacity => "what gives the pixel most of what is seen".into(),
             Hit::Brightest => "the brightest value behind the pixel".into(),
         };
         let v = p.voxel;
-        let i = [0, 1, 2].map(|a| v[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize);
+        let at = if inside(vol, v) { format!("voxel ({:.1}, {:.1}, {:.1})", v.x, v.y, v.z) } else { "outside the scan in the views".into() };
         let ras: DVec3 = vol.geometry.world(v);
-        format!("{what}, voxel ({:.1}, {:.1}, {:.1}), RAS {} mm, value {}", v.x, v.y, v.z, vec3(ras.to_array(), 2), round(vol.get(i[0], i[1], i[2]) as f64, 4))
+        // (The value of the image that was hit, which is not the one in the views for the other
+        // scan.)
+        let value = |vol: &LoadedVolume, v: DVec3| {
+            let i = [0, 1, 2].map(|a| v[a].round().clamp(0.0, vol.dims[a] as f64 - 1.0) as usize);
+            round(vol.get(i[0], i[1], i[2]) as f64, 4)
+        };
+        let (whose, value) = match self.scans.other_volume().zip(self.other_to_voxel()).filter(|_| p.other) {
+            Some((other, m)) => (" of the other scan", value(other, m.transform_point3(v))),
+            None => ("", value(vol, v)),
+        };
+        format!("{what}{whose}, {at}, RAS {} mm, value {value}{}", vec3(ras.to_array(), 2), if p.other { " in the other scan" } else { "" })
     }
 }
 
@@ -653,6 +691,93 @@ mod tests {
         assert_eq!(after[slice * 11..], before[slice * 11..], "what is hidden stays");
         b.ws.seg.as_mut().unwrap().undo();
         assert_eq!(b.ws.seg.as_ref().unwrap().labels, before);
+    }
+
+    /// A brush in the 3D view is a ball about a place on the cut face: the half of it that the
+    /// crop hides changes nothing.
+    #[test]
+    fn the_brush_in_3d_leaves_what_is_cropped_away() {
+        let mut b = bench();
+        let vol = b.ws.volume.clone().unwrap();
+        let seg = b.ws.seg.as_mut().unwrap();
+        seg.labels.fill(1);
+        seg.changed(true);
+        b.ws.view3d.show_labels = true;
+        b.ws.state.as_mut().unwrap().cursor = DVec3::new(14.0, 13.0, 10.0);
+        b.ws.view3d.crop.cut = Cut::Plane { view: view_index("axial"), flip: false };
+        // From above, onto the cut.
+        b.ws.view3d.set_aim(0.0, 1.5, 1.0);
+        b.ws.effect = Some(Effect::Erase);
+        b.ws.follow_effect();
+        b.ws.settings.as_mut().unwrap().brush_mm = 5.0;
+        b.settle();
+        let before = b.ws.seg.as_ref().unwrap().labels.clone();
+        let slice = vol.dims[0] * vol.dims[1];
+        let at = b.ws.rects[1].center();
+        b.modifiers = egui::Modifiers::COMMAND;
+        b.drag(egui::PointerButton::Primary, at, at + egui::vec2(30.0, 0.0));
+        b.modifiers = egui::Modifiers::NONE;
+        let after = &b.ws.seg.as_ref().unwrap().labels;
+        assert!(after[slice * 8..slice * 11].iter().filter(|l| **l == 0).count() > 20, "what is shown is erased");
+        assert_eq!(after[slice * 11..], before[slice * 11..], "what is hidden stays");
+        // A brush in a slice view knows nothing of the crop.
+        b.ws.brush(&vol, Some(mm_volume::slice::Plane::Axial), DVec3::new(14.0, 13.0, 15.0), true);
+        b.ws.end_stroke();
+        assert_ne!(b.ws.seg.as_ref().unwrap().labels[slice * 15..slice * 16], before[slice * 15..slice * 16]);
+    }
+
+    /// The Crop menu lies over the 3D view: the click beside it that closes it does only that.
+    #[test]
+    fn closing_the_crop_menu_leaves_the_crosshair() {
+        let mut b = bench();
+        let (rect, vol) = (b.ws.rects[1], b.ws.volume.clone().unwrap());
+        // On the vessel, right of or below the menu.
+        let at = (1..400).rev().map(|k| rect.min + egui::vec2((k % 20) as f32, (k / 20) as f32) / 20.0 * rect.size()).find(|p| b.ws.seen_3d(&vol, rect, *p).is_some_and(|h| h.voxel.distance(cursor(&b)) > 3.0)).unwrap();
+        let here = cursor(&b);
+        b.click_on("Crop");
+        let menu = b.texts.iter().filter(|t| t.0.starts_with("Cut along") || t.0.starts_with("Show everything")).fold(Rect::NOTHING, |r, t| r.union(t.1));
+        assert!(menu.is_positive() && !menu.expand(12.0).contains(at), "{menu:?} {at}");
+        b.click(at);
+        assert!(!b.shows("Cut along"), "it closed");
+        assert_eq!(cursor(&b), here);
+        // The next one is a click like any other.
+        b.click(at);
+        assert_ne!(cursor(&b), here);
+    }
+
+    /// What an agent is told of a place in the other scan is that scan's; and where only that
+    /// one reaches, that the crosshair stays.
+    #[test]
+    fn agents_are_told_of_which_scan_they_picked() {
+        let mut b = bench();
+        // Its values are another image's: 1000 more than here.
+        let o = b.ws.scans.other.as_mut().unwrap();
+        let theirs = o.volume.as_ref().unwrap();
+        o.volume = Some(std::sync::Arc::new(LoadedVolume::from_values("cbct", theirs.dims, theirs.values.iter().map(|v| v + 1000.0).collect(), theirs.geometry.clone())));
+        o.view3d.threshold = Some(990.0);
+        // (Shown anew: until now it was the image just replaced.)
+        b.ws.state.as_mut().unwrap().fusion = None;
+        b.ws.scans.look.fade = 1.0;
+        b.settle();
+        let here = cursor(&b);
+        let said = act(&mut b, "pick_3d", json!({"x": 0.5, "y": 0.5})).unwrap();
+        assert!(said.contains("The crosshair goes to") && said.contains("surface at the threshold of the other scan") && said.contains("voxel ("), "{said}");
+        let value: f64 = said.split("value ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(value >= 990.0 && said.contains("in the other scan"), "{said}");
+        assert_ne!(cursor(&b), here);
+        // Moved far to the side: seen, but beside the scan in the views.
+        let here = cursor(&b);
+        b.ws.scans.set_pose(DMat4::from_translation(DVec3::new(0.0, 0.0, 60.0)));
+        b.ws.view3d.set_aim(0.0, 0.0, 0.3);
+        b.settle();
+        let vol = b.ws.volume.clone().unwrap();
+        let rect = b.ws.rects[1];
+        let y = (1..40).map(|k| k as f32 / 40.0).find(|y| b.ws.seen_3d(&vol, rect, rect.min + egui::vec2(0.5, *y) * rect.size()).is_some()).unwrap();
+        let said = act(&mut b, "pick_3d", json!({"x": 0.5, "y": y})).unwrap();
+        assert!(said.contains("The crosshair stays") && said.contains("outside the scan in the views"), "{said}");
+        assert_eq!(cursor(&b), here);
+        // The image's own edge is no outside.
+        assert!(inside(&vol, DVec3::new(-0.5 - 1e-9, 3.0, vol.dims[2] as f64 - 0.5 + 1e-9)));
     }
 
     #[test]

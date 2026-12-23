@@ -646,6 +646,11 @@ impl SegmentationWorkspace {
                 }
             }
         }
+        // Left in MPR: as when it is switched on, with the lines it is worked by.
+        if let Some(s) = self.state.as_mut().filter(|s| s.mpr) {
+            s.mpr = false;
+            self.set_mpr(true);
+        }
         self.wants_choices = true;
         self.names_due = true;
         self.in_project = (!work.unsaved).then(|| self.content());
@@ -907,6 +912,28 @@ mod tests {
         act(&mut back, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
         let g = &back.seg.as_ref().unwrap().segments[1];
         assert_eq!((g.name.as_str(), g.visible, g.colour), ("sinus, left", false, Color32::from_rgb(1, 2, 3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MPR is worked by its lines: opened in it, they are there, whatever 2D had.
+    #[test]
+    fn a_project_left_in_mpr_has_its_lines() {
+        let (dir, ctx) = (scratch("mpr"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        for mpr in [true, false] {
+            ws.set_mpr(mpr);
+            let mut back = SegmentationWorkspace::new(&ctx, None);
+            back.crosshair = false;
+            back.open_work(Some(through_a_file(&ws.work().unwrap())), Some(&v), &ctx);
+            settle(&mut back, &ctx);
+            assert_eq!((back.in_mpr(), back.crosshair), (mpr, mpr));
+            back.set_mpr(false);
+            assert!(!back.crosshair, "2D as it was");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

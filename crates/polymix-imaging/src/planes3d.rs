@@ -2,6 +2,7 @@
 //! volume, in its view's colour, the lines where the planes meet and a ring at the crosshair.
 //! Drawn over the image, which stays readable: outlines only.
 
+use crate::crop3d::ON_PLANE;
 use crate::mpr::mpr_colour;
 use crate::pick3d::Hit;
 use crate::render3d::{Mode3d, Over, VolumeView3d};
@@ -65,10 +66,11 @@ pub fn plane_in_box(vol: &LoadedVolume, plane: DVec4) -> Vec<DVec3> {
 }
 
 /// The part of the outline `shape` (in order around it) where `n · x + w` is not negative for
-/// every one of `planes`, all in the same coordinates.
+/// every one of `planes`, all in the same coordinates. What lies on a plane stays: the outline
+/// of the slice a cut follows does, and rounding must not take corners of it.
 pub(crate) fn clip_shape(mut shape: Vec<DVec3>, planes: &[DVec4]) -> Vec<DVec3> {
     for n in planes {
-        let off = |p: &DVec3| n.dot(p.extend(1.0));
+        let off = |p: &DVec3| n.dot(p.extend(1.0)) + ON_PLANE;
         let mut kept = Vec::new();
         for (k, p) in shape.iter().enumerate() {
             let q = &shape[(k + 1) % shape.len()];
@@ -85,11 +87,11 @@ pub(crate) fn clip_shape(mut shape: Vec<DVec3>, planes: &[DVec4]) -> Vec<DVec3> 
     shape
 }
 
-/// The stretch of the line `a + d · t` that lies on the inner side of `planes`.
+/// The stretch of the line `a + d · t` that lies on the inner side of `planes`, or on them.
 pub(crate) fn clip_line(a: DVec3, d: DVec3, planes: &[DVec4]) -> Option<[DVec3; 2]> {
     let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
     for n in planes {
-        let (f, slope) = (n.dot(a.extend(1.0)), n.truncate().dot(d));
+        let (f, slope) = (n.dot(a.extend(1.0)) + ON_PLANE, n.truncate().dot(d));
         if slope.abs() < 1e-12 {
             if f < 0.0 {
                 return None;
@@ -241,13 +243,44 @@ mod tests {
         let square = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
         let half = clip_shape(square.clone(), &[DVec3::X.extend(-0.5)]);
         assert_eq!(half.len(), 4);
-        assert!(half.iter().all(|p| p.x >= 0.5 - 1e-12));
+        assert!(half.iter().all(|p| p.x >= 0.5 - 2.0 * ON_PLANE));
         assert_eq!(clip_shape(square.clone(), &[DVec3::X.extend(1.0)]), square);
         assert!(clip_shape(square, &[DVec3::X.extend(-2.0)]).is_empty());
         let vol = volume(Geometry::from_axes([10, 10, 10, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO));
         let [a, b] = clip_line(DVec3::splat(4.0), DVec3::Z, &box_planes(&vol)).unwrap();
-        assert!((a.z + 0.5).abs() < 1e-9 && (b.z - 9.5).abs() < 1e-9);
+        assert!((a.z + 0.5).abs() < 1e-5 && (b.z - 9.5).abs() < 1e-5);
         assert!(clip_line(DVec3::splat(40.0), DVec3::Z, &box_planes(&vol)).is_none());
+    }
+
+    /// The slice a cut follows lies on the cut: its outline is whole, and so are the lines in it,
+    /// at every slice.
+    #[test]
+    fn the_slice_a_cut_follows_keeps_its_outline() {
+        let r = DMat3::from_euler(glam::EulerRot::XYZ, 0.1, 0.2, -0.15);
+        for turned in [false, true] {
+            let vol = volume(Geometry::from_axes([64, 64, 90, 1], [0.47, 0.47, 0.9], [r.x_axis, r.y_axis, r.z_axis], DVec3::new(-63.1, -71.7, -40.3)));
+            let mut state = ViewState::new(&vol);
+            if turned {
+                state.frames = Some(crate::mpr::turned(crate::grid_frames(&vol), 1, 0.12));
+            }
+            for (view, flip) in [(0, false), (0, true), (1, false), (2, true)] {
+                let crop = crate::Crop3d { bounds: None, cut: crate::Cut::Plane { view, flip } };
+                for k in 0..60 {
+                    state.cursor = DVec3::new(2.3, 1.7, 2.1) + DVec3::splat(k as f64);
+                    let kept: Vec<DVec4> = crop.planes(&vol, &state).iter().map(|p| to_voxels(&vol, *p)).collect();
+                    let plane = slice_plane(&vol, &state, view);
+                    let whole = plane_in_box(&vol, plane);
+                    assert_eq!(clip_shape(whole.clone(), &kept), whole, "slice {k} of view {view}, turned {turned}");
+                    let across = slice_plane(&vol, &state, (view + 1) % 3);
+                    let along = to_voxels(&vol, plane).truncate().cross(to_voxels(&vol, across).truncate());
+                    let on = whole.iter().sum::<DVec3>() / whole.len() as f64;
+                    let within = box_planes(&vol);
+                    let line = clip_line(on, along, &within).unwrap();
+                    let cut = clip_line(on, along, &[within, kept].concat()).expect("the line where two planes meet");
+                    assert!(line[0].distance(cut[0]) + line[1].distance(cut[1]) < 1e-3);
+                }
+            }
+        }
     }
 
     #[test]

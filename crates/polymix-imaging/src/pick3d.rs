@@ -63,6 +63,8 @@ impl Ray {
 struct Scene<'a> {
     vol: &'a LoadedVolume,
     window: (f64, f64),
+    /// Where its surface is, in its own units: an MRI's level says nothing about a CT.
+    threshold: f64,
     labels: Option<&'a LabelOverlay<'a>>,
     placed: Option<DMat4>,
 }
@@ -101,7 +103,7 @@ impl VolumeView3d {
             t0 = t0.max(u.min(v));
             t1 = t1.min(u.max(v));
         }
-        let (t0, t1, cap) = crate::crop3d::clip_span(planes, from, to, t0, t1)?;
+        let (t0, t1, cap) = crate::crop3d::clip_span(&crate::crop3d::cutting(planes, vol, placed), from, to, t0, t1)?;
         Some(Ray { a, d, t0, t1, cap })
     }
 
@@ -110,8 +112,8 @@ impl VolumeView3d {
     /// more is looked at first; what is found there is given in this one's voxel coordinates.
     pub fn pick_at(&self, vol: &LoadedVolume, state: &ViewState, labels: Option<&LabelOverlay>, over: Option<&Over>, rect: Rect, p: Pos2) -> Option<Picked> {
         let planes = self.crop.planes(vol, state);
-        let own = Scene { vol, window: state.window, labels, placed: None };
-        let other = over.filter(|o| o.opacity > 0.0).map(|o| (Scene { vol: o.volume, window: o.window, labels: o.labels.as_ref(), placed: Some(o.to_world) }, o.opacity));
+        let own = Scene { vol, window: state.window, threshold: self.threshold.unwrap_or(state.window.0), labels, placed: None };
+        let other = over.filter(|o| o.opacity > 0.0).map(|o| (Scene { vol: o.volume, window: o.window, threshold: o.view.threshold.unwrap_or(o.window.0), labels: o.labels.as_ref(), placed: Some(o.to_world) }, o.opacity));
         let look = |s: &Scene| {
             let ray = self.ray(s.vol, vol, s.placed, &planes, rect, p)?;
             let (t, hit) = self.along(s, &ray)?;
@@ -146,7 +148,6 @@ impl VolumeView3d {
             let g = ((v - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0);
             if vol.invert { 1.0 - g } else { g }
         };
-        let threshold = self.threshold.unwrap_or(s.window.0);
         let mut brightest: Option<(f64, f64)> = None;
         let mut volume = Runs::default();
         for k in 0..n {
@@ -175,7 +176,7 @@ impl VolumeView3d {
                         break;
                     }
                 }
-                Mode3d::Surface if v >= threshold => {
+                Mode3d::Surface if v >= s.threshold => {
                     if k == 0 {
                         return Some((ray.t0, Hit::Surface));
                     }
@@ -183,7 +184,7 @@ impl VolumeView3d {
                     let (mut out, mut inside) = (t - dt, t);
                     for _ in 0..12 {
                         let m = 0.5 * (out + inside);
-                        if value(m) >= threshold { inside = m } else { out = m }
+                        if value(m) >= s.threshold { inside = m } else { out = m }
                     }
                     return Some((inside, Hit::Surface));
                 }
@@ -408,6 +409,28 @@ mod tests {
             s.2.pick_at(&s.0, &s.1, None, Some(&over), RECT, RECT.center()).is_some()
         };
         assert!(dim(0.8) && !dim(1.0));
+    }
+
+    /// Each scan's surface is at its own level, as it is drawn: a threshold in MRI units means
+    /// nothing in a CT.
+    #[test]
+    fn the_other_scans_surface_is_at_its_own_threshold() {
+        // Both rise towards the back, the other one ten times as steeply.
+        let mut s = scene([32, 40, 32], |p| (39.0 - p.y) * 4.0);
+        let (other, _, mut view) = scene([32, 40, 32], |p| (39.0 - p.y) * 40.0);
+        let other = Arc::new(other);
+        s.2.mode = Mode3d::Surface;
+        let mut surface = |own: Option<f64>, theirs: Option<f64>, opacity: f32| {
+            s.2.threshold = own;
+            view.threshold = theirs;
+            let over = Over { view: &mut view, volume: &other, window: (1000.0, 2000.0), labels: None, to_world: DMat4::IDENTITY, opacity };
+            s.2.pick_at(&s.0, &s.1, None, Some(&over), RECT, RECT.center()).unwrap().voxel.y
+        };
+        for own in [None, Some(20.0), Some(100.0)] {
+            assert!((surface(own, Some(600.0), 0.8) - 24.0).abs() < 0.05);
+            assert!((surface(own, None, 0.8) - 14.0).abs() < 0.05, "its window's centre");
+        }
+        assert!((surface(Some(20.0), Some(600.0), 0.2) - 34.0).abs() < 0.05);
     }
 
     #[test]

@@ -209,6 +209,8 @@ pub struct SegmentationWorkspace {
     crosshair_2d: Option<bool>,
     /// The planes changed under a left drag: it does nothing more until the button is up.
     press_again: bool,
+    /// A menu was open when the left button went down: the click only closes it.
+    press_closes_menu: bool,
     smooth: bool,
     /// The voxel under the pointer, and in which view.
     hover: Option<(Plane, DVec3)>,
@@ -374,6 +376,7 @@ impl SegmentationWorkspace {
             info: storage.filter(|_| !polymix_workspace::scripted()).and_then(|s| s.get_string("segmentation.info")).is_none_or(|v| v != "off"),
             crosshair_2d: None,
             press_again: false,
+            press_closes_menu: false,
             smooth: true,
             hover: None,
             rects: [Rect::NOTHING; 4],
@@ -883,12 +886,14 @@ impl SegmentationWorkspace {
     /// A brush dab or stroke at `at` (voxel coordinates): a disc in `plane`'s slice, or a ball
     /// with the sphere brush or from the 3D view (`plane` `None`).
     fn brush(&mut self, vol: &LoadedVolume, plane: Option<Plane>, at: DVec3, erase: bool) {
-        self.brush_as(vol, plane.map(|p| plane_axes(&vol.geometry, p).slice).into(), at, erase);
+        // (From the 3D view: a ball reaches past the cut faces of its crop.)
+        let shown = if plane.is_none() { self.shown_by_crop(vol) } else { None };
+        self.brush_as(vol, plane.map(|p| plane_axes(&vol.geometry, p).slice).into(), at, erase, shown.as_ref().map(|f| f as _));
     }
 
     /// As [`Self::brush`], with a brush shaped as `tip` (a ball with the sphere brush). The
-    /// first dab of a stroke makes the undo step.
-    fn brush_as(&mut self, vol: &LoadedVolume, tip: effects::Tip, at: DVec3, erase: bool) {
+    /// first dab of a stroke makes the undo step. `shown`: only voxels (indices) it says yes to.
+    fn brush_as(&mut self, vol: &LoadedVolume, tip: effects::Tip, at: DVec3, erase: bool, shown: Option<&dyn Fn(usize) -> bool>) {
         let (Some(seg), Some(st)) = (&mut self.seg, &self.settings) else { return };
         if self.stroke.is_none() {
             if seg.selected.is_none() && (erase || seg.add_segment(None).is_none()) {
@@ -905,7 +910,10 @@ impl SegmentationWorkspace {
         // painting it again would change nothing.
         let key = |at: DVec3, version: u64| DabKey { at, label, erase, radius, tip, masking: self.masking, version };
         let painted = self.stroke.is_some() && self.last_dab == Some(key(from, seg.version));
-        let voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, tip, painted);
+        let mut voxels = effects::stroke(vol.dims, vol.geometry.spacing, from, at, radius, tip, painted);
+        if let Some(shown) = shown {
+            voxels.retain(|&i| shown(i));
+        }
         seg.paint(vol, &voxels, label, erase, &self.masking);
         self.last_dab = Some(key(at, seg.version));
         self.stroke = Some(at);
@@ -1003,7 +1011,7 @@ impl SegmentationWorkspace {
             Some(e @ (Effect::Paint | Effect::Erase)) => match responses.iter().find_map(|(_, r)| r.left_drag_voxel.map(|v| (r.map, v))) {
                 Some((map, v)) => {
                     let tip = map.oblique.map_or(effects::Tip::Slice(map.axes.slice), |g| effects::Tip::Plane(planar::steps_along(&g)));
-                    self.brush_as(vol, tip, v, e == Effect::Erase);
+                    self.brush_as(vol, tip, v, e == Effect::Erase, None);
                 }
                 None if !self.stroke_3d => self.end_stroke(),
                 None => {}
@@ -2223,7 +2231,8 @@ impl SegmentationWorkspace {
             }
             let command = ui.input(|i| i.modifiers.command);
             stroking = paints && command && r3.dragged_by(egui::PointerButton::Primary);
-            clicked = r3.clicked() && !r3.double_clicked();
+            // (Not one that closes a menu, which may lie over the view.)
+            clicked = r3.clicked() && !r3.double_clicked() && !self.press_closes_menu;
             went = r3.interact_pointer_pos().filter(|_| !command && !self.points.in_3d());
             if stroking || clicked {
                 picked = r3.interact_pointer_pos().and_then(|p| view3d.pick(vol, state, labels3d.as_ref(), r3.rect, p));
@@ -2347,6 +2356,7 @@ impl Workspace for SegmentationWorkspace {
             }
         }
         self.keys(&ctx);
+        self.note_open_menus(&ctx);
         self.look_strip(ui);
         if self.look.look == look::Look::Current {
             egui::Panel::top("segmentation.toolbar").show(ui, |ui| self.toolbar(ui));

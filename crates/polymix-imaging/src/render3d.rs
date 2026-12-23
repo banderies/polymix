@@ -509,7 +509,7 @@ impl VolumeView3d {
         let r = ui.allocate_rect(rect, Sense::click_and_drag());
         // Dark whatever the theme, as medical viewers have it.
         let bg = Color32::from_rgb(12, 14, 18);
-        if let Some(d) = self.navigate(ui, &r, vol) {
+        if let Some(d) = self.navigate(ui, &r, rect, vol) {
             state.window = crate::nav::drag_window(state.window, d);
         }
         let has_labels = labels.is_some() || over.as_ref().is_some_and(|o| o.labels.is_some());
@@ -519,7 +519,9 @@ impl VolumeView3d {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "The 3D view needs the GPU renderer", egui::FontId::proportional(13.0), ui.visuals().weak_text_color());
             }
         }
-        self.crop_handles(ui, vol, rect);
+        if let Some(d) = self.crop_handles(ui, vol, rect) {
+            state.window = crate::nav::drag_window(state.window, d);
+        }
         self.controls(ui, rect, vol, state, has_labels);
         let key = (vol.values.as_ptr() as usize, vol.values.len(), vol.range.0.to_bits(), vol.range.1.to_bits());
         crate::histogram::show(ui, r.id, rect, rect.bottom() - 24.0, key, &vol.values, state.window, vol.invert, self.windowing);
@@ -588,9 +590,10 @@ impl VolumeView3d {
         seen.before.is_some_and(|b| bytemuck::bytes_of(&b) != bytemuck::bytes_of(u))
     }
 
-    /// Turn, pan and zoom the camera; a left + right drag is window / level instead (its
+    /// Turn, pan and zoom the camera of the view in `rect` with what `r` (the view, or a handle
+    /// on it) has of the mouse; a left + right drag is window / level instead (its
     /// movement returned: across widens the window, down lowers the level).
-    fn navigate(&mut self, ui: &egui::Ui, r: &Response, vol: &LoadedVolume) -> Option<Vec2> {
+    pub(crate) fn navigate(&mut self, ui: &egui::Ui, r: &Response, rect: Rect, vol: &LoadedVolume) -> Option<Vec2> {
         let (primary, secondary, any, delta) = ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.any_down(), i.pointer.delta()));
         let active = r.is_pointer_button_down_on() || r.dragged();
         if !any {
@@ -628,7 +631,7 @@ impl VolumeView3d {
         } else if r.dragged_by(egui::PointerButton::Secondary) {
             // The point at the target's depth follows the cursor.
             let (eye, target, up, fov) = self.camera(vol);
-            let per_point = 2.0 * (eye - target).length() * (fov * 0.5).tan() / r.rect.height().max(1.0);
+            let per_point = 2.0 * (eye - target).length() * (fov * 0.5).tan() / rect.height().max(1.0);
             let fwd = (target - eye).normalize();
             let right = fwd.cross(up).normalize();
             let up2 = right.cross(fwd);
@@ -708,7 +711,7 @@ impl VolumeView3d {
         }
         // Only what the crop leaves.
         let world = vol.geometry.matrix();
-        let (t0, t1, _) = crop3d::clip_span(&self.crop.planes(vol, state), world.transform_point3(a), world.transform_point3(b), t0, t1)?;
+        let (t0, t1, _) = crop3d::clip_span(&crop3d::cutting(&self.crop.planes(vol, state), vol, None), world.transform_point3(a), world.transform_point3(b), t0, t1)?;
         let steps = ((t1 - t0) * d.length() * 2.0).ceil().max(1.0) as usize;
         let (c, _) = state.window;
         let level = match self.mode {
@@ -864,7 +867,7 @@ impl VolumeView3d {
         }
         let bgc = bg.to_normalized_gamma_f32();
         let light = (eye - target).normalize();
-        let (clip, clips) = crop3d::clip_uniforms(planes, world_to_tex);
+        let (clip, clips) = crop3d::clip_uniforms(&crop3d::cutting(planes, vol, placed), world_to_tex);
         let nb = brick_dims(up.tex_dims);
         Uniforms {
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
@@ -904,6 +907,7 @@ impl VolumeView3d {
                 }
             }
             Mode3d::Volume => {
+                room_for_slider(&mut child, 164.0);
                 child.add(egui::Slider::new(&mut self.opacity, 0.1..=5.0).logarithmic(true).text("opacity"));
             }
             Mode3d::Mip => {}
@@ -912,13 +916,18 @@ impl VolumeView3d {
         if has_labels {
             child.checkbox(&mut self.show_labels, "Segments");
             if self.show_labels {
-                // (A slider does not wrap by itself.)
-                if child.available_size_before_wrap().x < 190.0 {
-                    child.end_row();
-                }
+                room_for_slider(&mut child, 184.0);
                 child.add(egui::Slider::new(&mut self.label_smoothing, 0..=8).text("smoothing")).on_hover_text("Smoothing of the segments' surfaces (0: the voxels' steps)");
             }
         }
+    }
+}
+
+/// A new row where a slider, `wide` with its number and its word, does not fit on this one.
+/// (Sliders do not wrap by themselves.)
+fn room_for_slider(ui: &mut egui::Ui, wide: f32) {
+    if ui.available_size_before_wrap().x < wide {
+        ui.end_row();
     }
 }
 
@@ -1884,5 +1893,20 @@ mod tests {
         let placed = render(&device, &queue, &mut res, &[&Draw { id: over.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
         let far = first.chunks(4).zip(placed.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 12)).count();
         assert!(far < 100, "{far} pixels differ");
+        // A box around all of a small scan, which it does not cut, cuts a larger one over it: what
+        // is left is as large as the small one.
+        let solid = |n: usize, at: f64| Arc::new(LoadedVolume::from_values("solid", [n; 3], (0..n * n * n).map(|k| (k > 0) as u8 as f32 * 80.0).collect(), mm_volume::geometry::Geometry::from_axes([n, n, n, 1], [1.0; 3], [DVec3::X, DVec3::Y, DVec3::Z], DVec3::splat(at))));
+        let (small, large) = (solid(20, 10.0), solid(40, 0.0));
+        view.crop = Crop3d { bounds: Some(crate::crop3d::CropBox::whole(&small)), cut: Cut::None };
+        let mut state = ViewState::new(&small);
+        state.window = (40.0, 80.0);
+        let mut draw = |v: &VolumeView3d, vol: &Arc<LoadedVolume>| {
+            let up = v.sync_with(&device, &queue, TARGET, &mut res, vol, None, 2048);
+            let uniforms = v.uniforms_from(&view.camera(&small), Some(DMat4::IDENTITY), vol, state.window, &view.crop.planes(&small, &state), None, rect, Color32::BLACK, &up);
+            let px = render(&device, &queue, &mut res, &[&Draw { id: v.id, rect, uniforms, half: false, opacity: 1.0 }], screen, 1.0);
+            px.chunks(4).filter(|p| p[0] > 40).count()
+        };
+        let (want, got) = (draw(&view, &small), draw(&over, &large));
+        assert!(want > 2000 && got.abs_diff(want) < want / 50, "{got} pixels instead of {want}");
     }
 }
