@@ -546,7 +546,7 @@ const TASK_WORK: usize = 500_000;
 
 /// The cost of a pixel's colour (in the units of [`PARALLEL_WORK`]): its value through the
 /// colour map, and a second image's.
-fn colour_cost(fusion: bool) -> usize {
+pub(crate) fn colour_cost(fusion: bool) -> usize {
     if fusion {
         5
     } else {
@@ -556,7 +556,7 @@ fn colour_cost(fusion: bool) -> usize {
 
 /// `f` on each row of `out` (`w` pixels wide, each costing `cost`) with its number: in
 /// parallel tasks for big jobs.
-fn for_rows<T: Send>(out: &mut [T], w: usize, cost: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn for_rows<T: Send>(out: &mut [T], w: usize, cost: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let w = w.max(1);
     if out.len() * cost >= PARALLEL_WORK {
         out.par_chunks_mut(w).with_min_len(TASK_WORK.div_ceil(w * cost)).enumerate().for_each(|(y, r)| f(y, r));
@@ -577,14 +577,14 @@ fn for_rows2<A: Send, B: Send>(a: &mut [A], b: &mut [B], w: usize, cost: usize, 
 
 /// A window (centre, width) as grey levels.
 #[derive(Clone, Copy)]
-struct Level {
+pub(crate) struct Level {
     lo: f64,
     scale: f64,
     invert: bool,
 }
 
 impl Level {
-    fn new((c, w): (f64, f64), invert: bool) -> Self {
+    pub(crate) fn new((c, w): (f64, f64), invert: bool) -> Self {
         Self { lo: c - w * 0.5, scale: 255.0 / w.max(f64::MIN_POSITIVE), invert }
     }
 
@@ -600,26 +600,26 @@ impl Level {
 
 /// How the slice's values become colours: the window and colour map, and the second image's
 /// as compared with the first.
-struct Palette<'a> {
-    level: Level,
-    lut: [Color32; 256],
-    second: Option<Second<'a>>,
+pub(crate) struct Palette<'a> {
+    pub level: Level,
+    pub lut: [Color32; 256],
+    pub second: Option<Second<'a>>,
 }
 
-struct Second<'a> {
-    values: &'a [f32],
-    level: Level,
-    lut: [Color32; 256],
-    compare: Compare,
-    opacity: f32,
+pub(crate) struct Second<'a> {
+    pub values: &'a [f32],
+    pub level: Level,
+    pub lut: [Color32; 256],
+    pub compare: Compare,
+    pub opacity: f32,
     /// Wipe: pixels left of this column show the first image.
-    divider: usize,
-    showing: bool,
+    pub divider: usize,
+    pub showing: bool,
 }
 
 impl Palette<'_> {
     /// The colours of columns `x` of row `y` (its pixels' `values`) into `out`.
-    fn row(&self, y: usize, x: Range<usize>, values: &[f32], out: &mut [Color32]) {
+    pub(crate) fn row(&self, y: usize, x: Range<usize>, values: &[f32], out: &mut [Color32]) {
         let (first, w) = (x.start, values.len());
         let (values, out) = (&values[x.clone()], &mut out[x]);
         match &self.second {
@@ -668,18 +668,18 @@ impl Palette<'_> {
 }
 
 /// Segments as Slicer draws them over the image: a see-through fill and a solid outline.
-struct Outline<'a> {
+pub(crate) struct Outline<'a> {
     /// The slice's labels, row by row.
-    labels: &'a [u8],
-    colours: &'a [Color32],
-    fill: f32,
-    size: [usize; 2],
+    pub labels: &'a [u8],
+    pub colours: &'a [Color32],
+    pub fill: f32,
+    pub size: [usize; 2],
 }
 
 impl Outline<'_> {
     /// Row `y` with the labels over its colours `base`, into `out` (most pixels have no label
     /// and keep their colour).
-    fn row(&self, y: usize, base: &[Color32], out: &mut [Color32]) {
+    pub(crate) fn row(&self, y: usize, base: &[Color32], out: &mut [Color32]) {
         out.copy_from_slice(base);
         let w = self.size[0];
         for (x, &l) in self.labels[y * w..][..w].iter().enumerate() {
@@ -911,7 +911,7 @@ impl Grid {
 /// Take the wheel events of this frame from the input (so the slice controls do not see
 /// them) and return them in notches. macOS turns Shift + wheel into a horizontal scroll, so
 /// either direction counts.
-fn take_wheel(ctx: &egui::Context) -> f32 {
+pub(crate) fn take_wheel(ctx: &egui::Context) -> f32 {
     ctx.input_mut(|i| {
         let mut notches = 0.0;
         for e in &i.raw.events {
@@ -932,9 +932,9 @@ fn take_wheel(ctx: &egui::Context) -> f32 {
 }
 
 /// Identifies a volume (by its voxel array) so a new one is noticed.
-type VolumeId = (usize, usize, [usize; 3]);
+pub(crate) type VolumeId = (usize, usize, [usize; 3]);
 
-fn volume_id(vol: &LoadedVolume) -> VolumeId {
+pub(crate) fn volume_id(vol: &LoadedVolume) -> VolumeId {
     (vol.values.as_ptr() as usize, vol.values.len(), vol.dims)
 }
 
