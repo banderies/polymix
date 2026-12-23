@@ -216,6 +216,9 @@ impl ScanRef<'_> {
                 "pieces": v.pieces,
                 "step_mm": v.step_mm,
                 "ends": v.ends.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                // The path shown: to the tip of this branch, from there.
+                "branch": v.branch,
+                "from": crate::vessel_path::start_key(v.start),
                 // The segment it was extracted from, as it is.
                 "of": v.result.as_ref().filter(|r| r.version == self.seg.version).map(|r| r.label),
             },
@@ -248,7 +251,7 @@ impl ScanRef<'_> {
         self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
         format!("{:?}", self.masking).hash(h);
         let v = self.vessels;
-        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version))).hash(h);
+        (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version)), v.branch, v.start).hash(h);
     }
 }
 
@@ -684,6 +687,9 @@ impl SegmentationWorkspace {
         }
         let mut vessels = read_vessels(&about["centerline"]);
         vessels.result = r.centerline;
+        let c = &about["centerline"];
+        let start = c["from"].as_str().and_then(crate::vessel_path::start_from_key).unwrap_or_default();
+        vessels.pick_or_branch(c["branch"].as_u64().unwrap_or(0) as usize, start);
         let mut scan = Scan::loaded(r.volume, source);
         scan.seg = Some(r.seg);
         scan.state = Some(state);
@@ -828,6 +834,10 @@ mod tests {
         assert_ne!(ws.work_version(), version, "matched points are work");
         ws.scans.measure = Measure::Vessels;
         ws.scans.image_params.max_turn_deg = 90.0;
+        let version = ws.work_version();
+        let last = ws.vessels.result.as_ref().unwrap().tree.branches.len() - 1;
+        ws.vessels.pick(last, mm_segment::PathStart::Root).unwrap();
+        assert_ne!(ws.work_version(), version, "the path shown is saved");
         let work = ws.work().unwrap();
         assert_eq!(Some(work.version), ws.work_version());
 
@@ -853,6 +863,7 @@ mod tests {
         assert_eq!(back.measure.items, ws.measure.items);
         let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
+        assert_eq!((back.vessels.branch, back.vessels.start), (last, mm_segment::PathStart::Root));
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
         let again = back.work().unwrap();
         for (a, b) in [(&again.about["scans"], &work.about["scans"]), (&again.about["two_scans"], &work.about["two_scans"])] {

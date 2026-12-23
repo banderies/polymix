@@ -28,6 +28,7 @@ pub use saved::SavedWork;
 pub use scans::{save_placement, MeshOrigin, ScanPair};
 mod segmentation;
 mod sketch;
+mod vessel_path;
 mod vessels;
 
 use eframe::egui_wgpu;
@@ -830,9 +831,9 @@ impl SegmentationWorkspace {
             Ok(Outcome::Centerline(r)) => {
                 let (n, left_out) = (r.tree.branches.len(), r.tree.left_out);
                 let narrow = r.narrowest.iter().enumerate().filter_map(|(k, x)| x.map(|(_, p)| (k, p))).max_by(|a, b| a.1.total_cmp(&b.1));
-                self.vessels.branch = narrow.map_or(0, |(k, _)| k);
                 self.vessels.placing = false;
-                self.vessels.result = Some(*r);
+                self.vessels.take(*r);
+                self.sync_path();
                 let note = narrow.map_or(String::new(), |(k, p)| format!("; narrowest {p:.0}% (branch {})", k + 1));
                 let out = if left_out > 0.02 { format!("; {:.0} % of the segment is in separate pieces that were not traced (raise Pieces to trace them)", 100.0 * left_out) } else { String::new() };
                 (format!("Centerline: {n} line(s){note}{out}"), false)
@@ -1609,6 +1610,16 @@ impl SegmentationWorkspace {
                 self.vessels.max_branches = n.first().map(|&x| x as usize);
                 self.vessels.pieces = n.get(1).map_or(1, |&x| x as usize);
                 self.extract_centerline(ctx);
+            }
+            // seg.path:<branch from 1>[,junction|start|tip <n>]
+            "seg.path" => {
+                let (branch, from) = arg.split_once(',').unwrap_or((arg, "junction"));
+                let r = match (branch.trim().parse::<usize>(), vessel_path::start_from_key(from)) {
+                    (Ok(b), Some(s)) if b > 0 => self.vessels.pick(b - 1, s),
+                    _ => Err(format!("seg.path: not a path: {arg}")),
+                };
+                self.sync_path();
+                self.say_result(r.map(|()| "The path was chosen".into()));
             }
             "seg.register_lines" => {
                 let r = self.start_line_registration(ctx);

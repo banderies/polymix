@@ -10,6 +10,7 @@ use crate::segmentation::{EditableArea, Overwrite, Segmentation};
 use crate::{drag, SegmentationWorkspace, PLANES};
 use glam::DVec3;
 use mm_volume::load::LoadedVolume;
+use mm_segment::PathStart;
 use mm_volume::slice::Plane;
 use polymix_workspace::agent::{arg, round, vec3, Action, AgentReply, AgentTool, Args};
 use serde_json::{json, Value};
@@ -177,7 +178,58 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
     })
 }
 
+/// The path shown along the centerline: distances along the vessel count from its start.
+fn path_json(ws: &SegmentationWorkspace) -> Option<Value> {
+    let p = ws.vessels.path.as_ref()?;
+    let tree = &ws.vessels.result.as_ref()?.tree;
+    let mut from = 0.0;
+    let legs: Vec<Value> = p.legs.iter().map(|l| {
+        let to = from + mm_segment::joined(tree, std::slice::from_ref(l)).length_mm;
+        let v = json!({"branch": l.branch + 1, "from_mm": round(from, 2), "to_mm": round(to, 2)});
+        from = to;
+        v
+    }).collect();
+    Some(json!({
+        "to_the_tip_of_branch": p.key.2 + 1,
+        "from": crate::vessel_path::start_key(p.key.1),
+        "length_mm": round(p.path.length(), 2),
+        "at_mm": round(ws.vessels.s, 2),
+        "legs": legs,
+        "narrowest": p.narrowest.map(|(i, pct)| json!({"narrowing_percent": round(pct, 1), "distance_mm": round(p.sections[i].distance_mm, 2)})),
+    }))
+}
+
+/// The path `args` ask for (`branch`, `from`, `from_branch`), chosen; as it is without them.
+fn choose_path(ws: &mut SegmentationWorkspace, a: &Args) -> Result<(), String> {
+    let n = ws.vessels.result.as_ref().ok_or("No centerline yet: centerline first")?.tree.branches.len();
+    let number = |b: usize| b.checked_sub(1).filter(|b| *b < n).ok_or(format!("there are {n} branches"));
+    let branch = a.opt_usize("branch").map_or(Ok(ws.vessels.branch), number)?;
+    match a.opt_str("from") {
+        Some("start") => ws.vessels.pick(branch, PathStart::Root)?,
+        Some("tip") => {
+            let from = number(a.opt_usize("from_branch").ok_or("from tip: give from_branch")?)?;
+            ws.vessels.pick(branch, PathStart::Tip(from))?;
+        }
+        Some(_) => ws.vessels.pick(branch, PathStart::Junction)?,
+        None => ws.vessels.pick_or_branch(branch, ws.vessels.start),
+    }
+    ws.sync_path();
+    Ok(())
+}
+
+/// Where the path shown is at, and what was measured there.
+fn at_on_path(ws: &SegmentationWorkspace) -> Result<String, String> {
+    let (v, p) = (&ws.vessels, ws.vessels.path.as_ref().ok_or("The path is too short to follow")?);
+    let along = match p.key.1 {
+        PathStart::Junction => format!("branch {}", p.key.2 + 1),
+        PathStart::Root => format!("the path from the start to the tip of branch {}", p.key.2 + 1),
+        PathStart::Tip(k) => format!("the path from the tip of branch {} to the tip of branch {}", k + 1, p.key.2 + 1),
+    };
+    Ok(format!("At {:.1} mm along {along} ({:.1} mm long): {}", v.s, p.path.length(), p.reading(v.s)))
+}
+
 fn centerline(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, String> {
+    ws.sync_path();
     let r = ws.vessels.result.as_ref().ok_or("No centerline yet: segmentation_do centerline")?;
     let name = ws.seg.as_ref().and_then(|s| s.index_of(r.label).map(|k| s.segments[k].name.clone()));
     let only = args.get("branch").and_then(Value::as_u64).map(|b| b as usize);
@@ -208,7 +260,7 @@ fn centerline(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, Str
         })
         .collect();
     let stale = ws.seg.as_ref().is_some_and(|s| s.version != r.version);
-    Ok(json!({"segment": name, "segments_changed_since": stale, "branches": branches}))
+    Ok(json!({"segment": name, "segments_changed_since": stale, "branches": branches, "path": path_json(ws)}))
 }
 
 fn comparison(ws: &mut SegmentationWorkspace, args: &Value) -> Result<Value, String> {
@@ -474,7 +526,12 @@ pub fn actions() -> Vec<Action> {
         Action::new(
             "go_to_section",
             "Move the crosshair to a cross-section of the last centerline (branch number, distance along it in mm; default the narrowest), turning the planes with the vessel there unless align is false: the view most nearly across it (axial for a vessel running up, sagittal for one running left to right) shows its cross-section, the other two run along it",
-            json!({"branch": arg::integer("Branch (1 = the first)"), "distance_mm": arg::number("Distance along the branch, mm"), "align": arg::boolean("Turn the planes with the vessel (default true)")}),
+            json!({"branch": arg::integer("Branch (1 = the first)"), "distance_mm": arg::number("Distance along the path to the branch's tip, mm: from where the branch leaves its parent, unless vessel_view chose another start"), "align": arg::boolean("Turn the planes with the vessel (default true)")}),
+        ),
+        Action::new(
+            "vessel_view",
+            "Choose the path shown along the last centerline, which distances along the vessel count on: to the tip of `branch`, `from` where it leaves its parent (junction, the default), from the start of the centerline (start), or from another branch's tip (tip, `from_branch`). at_mm goes to that place on it. Says where on the path the views are, and the diameter there",
+            json!({"branch": arg::integer("The branch whose tip it runs to (1 = the first; default: as chosen)"), "from": arg::choice(&["junction", "start", "tip"], "Where it starts (default: as chosen)"), "from_branch": arg::integer("from tip: that branch"), "at_mm": arg::number("Go to this distance along it, mm")}),
         ),
         Action::new(
             "engrave",
@@ -841,18 +898,19 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
             }
         }
         "go_to_section" => {
-            let r = ws.vessels.result.as_ref().ok_or("No centerline yet: centerline first")?;
-            let b = a.opt_usize("branch").map_or(ws.vessels.branch, |b| b.saturating_sub(1));
-            let sections = r.sections.get(b).ok_or(format!("there are {} branches", r.sections.len()))?;
-            let i = match a.opt_f64("distance_mm") {
-                Some(d) => (0..sections.len()).min_by(|&x, &y| (sections[x].distance_mm - d).abs().total_cmp(&(sections[y].distance_mm - d).abs())).ok_or("the branch has no sections")?,
-                None => r.narrowest[b].map(|n| n.0).or((!sections.is_empty()).then_some(0)).ok_or("the branch has no sections")?,
-            };
-            let s = sections[i];
-            ws.vessels.branch = b;
+            choose_path(ws, a)?;
+            let p = ws.vessels.path.as_ref().ok_or("The path is too short to follow")?;
+            let mm = a.opt_f64("distance_mm").unwrap_or_else(|| p.narrowest.map_or(0.0, |(i, _)| p.sections[i].distance_mm));
             ws.vessels.align = a.opt_bool("align").unwrap_or(true);
-            ws.go_to_section(DVec3::from(s.ras), DVec3::from(s.normal));
-            Ok(format!("At {:.1} mm along branch {}: ⌀ {:.2} mm ({:.2}–{:.2}), {:.1} mm²", s.distance_mm, b + 1, s.equivalent_diameter_mm, s.min_diameter_mm, s.max_diameter_mm, s.area_mm2))
+            ws.go_along(mm);
+            at_on_path(ws)
+        }
+        "vessel_view" => {
+            choose_path(ws, a)?;
+            if let Some(mm) = a.opt_f64("at_mm") {
+                ws.go_along(mm);
+            }
+            at_on_path(ws)
         }
         "guided_vessel" => {
             let in_voxels = a.opt_bool("in_voxels") == Some(true);

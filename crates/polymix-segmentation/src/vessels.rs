@@ -4,15 +4,19 @@
 //! the crosshair), and the centerline drawn in the views.
 
 use crate::effects::Outcome;
+use crate::vessel_path::{vessel_graph, GraphInput, PathState, LINE, NARROW};
 use crate::SegmentationWorkspace;
-use egui::{Color32, Pos2, Rect, RichText, Stroke};
+use egui::{Pos2, Rect, RichText, Stroke};
 use glam::DVec3;
-use mm_segment::{CenterlineParams, Centerlines, CrossSection};
+use mm_segment::{CenterlineParams, Centerlines, CrossSection, PathStart};
 use polymix_imaging::ViewMap;
 use polymix_workspace::jobs::Job;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A segment's centerline and its cross-sections.
 pub(crate) struct VesselResult {
+    /// Another for each extraction: what was made from one is not taken for another's.
+    pub id: u64,
     pub label: u8,
     /// The label map's version it was made from.
     pub version: u64,
@@ -42,15 +46,21 @@ pub(crate) struct Vessels {
     /// What the centerline keeps was changed since the last extraction began: the one shown is
     /// extracted again as soon as nothing else runs.
     pub refresh: bool,
-    /// The branch shown in the plot.
+    /// The path shown goes to the tip of this branch ([`Vessels::pick`] changes it), from
+    /// `start`.
     pub branch: usize,
+    pub start: PathStart,
+    /// That path, made when first asked for (`SegmentationWorkspace::sync_path`), and the place
+    /// on it, mm from its start.
+    pub path: Option<PathState>,
+    pub s: f64,
     /// Going to a section also turns the planes: one across the vessel, two along it.
     pub align: bool,
 }
 
 impl Default for Vessels {
     fn default() -> Self {
-        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, align: true }
+        Self { min_branch_mm: 5.0, max_branches: None, pieces: 1, step_mm: 0.5, ends: Vec::new(), placing: false, result: None, refresh: false, branch: 0, start: PathStart::Junction, path: None, s: 0.0, align: true }
     }
 }
 
@@ -74,10 +84,9 @@ pub(crate) fn extract(mask: &mm_segment::Mask, geometry: &mm_volume::geometry::G
     let sections: Vec<Vec<CrossSection>> = tree.branches.iter().map(|b| mm_segment::cross_sections(&mask, geometry, b, step)).collect();
     let narrowest = sections.iter().map(|s| narrowest(s)).collect();
     let diameters = sections.iter().map(|s| diameter_range(s)).collect();
-    Ok(VesselResult { label, version, tree, sections, narrowest, diameters })
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Ok(VesselResult { id: NEXT.fetch_add(1, Ordering::Relaxed), label, version, tree, sections, narrowest, diameters })
 }
-
-const LINE: Color32 = Color32::from_rgb(255, 150, 60);
 
 impl SegmentationWorkspace {
     /// Extract the selected segment's centerline and cross-sections (in the background).
@@ -112,7 +121,8 @@ impl SegmentationWorkspace {
         let ctx = ui.ctx().clone();
         let idle = self.running.is_none();
         let mut extract = false;
-        let mut go_to = None;
+        let (mut picked, mut go_to, mut place) = (None, None, None);
+        self.sync_path();
         let title = match &self.vessels.result {
             Some(r) => format!("Centerline ({} branch{})", r.tree.branches.len(), if r.tree.branches.len() == 1 { "" } else { "es" }),
             None => "Centerline".into(),
@@ -178,13 +188,14 @@ impl SegmentationWorkspace {
                 crate::look::hint(ui, "(the segments changed since: extract again)");
             }
             egui::Grid::new("segmentation.branches").num_columns(4).striped(true).spacing([10.0, 2.0]).show(ui, |ui| {
-                for h in ["Branch", "Length mm", "⌀ mm (min–max)", "Narrowest"] {
+                for h in ["Branch", "Length mm", "⌀ mm (min–max)"] {
                     ui.label(RichText::new(h).small().strong());
                 }
+                ui.label(RichText::new("Narrowest (automatic)").small().strong()).on_hover_text("The smallest cross-section of the branch against the mean of the widest one before it and the widest one after it, by equivalent diameter. Measure a narrowing against places chosen by hand under the graph");
                 ui.end_row();
                 for (k, b) in r.tree.branches.iter().enumerate() {
                     if ui.selectable_label(v.branch == k, format!("{}{}", k + 1, b.parent.map_or(String::new(), |p| format!(" (of {})", p + 1)))).clicked() {
-                        v.branch = k;
+                        picked = Some(k);
                     }
                     ui.label(format!("{:.1}", b.length_mm));
                     ui.label(r.diameters[k].map_or("—".into(), |(lo, hi)| format!("{lo:.2} – {hi:.2}")));
@@ -192,7 +203,7 @@ impl SegmentationWorkspace {
                         Some((i, pct)) => {
                             if crate::look::link(ui, format!("{pct:.0}% at {:.1} mm", r.sections[k][i].distance_mm)).on_hover_text("Show it: the crosshair moves there").clicked() {
                                 go_to = Some((DVec3::from(r.sections[k][i].ras), DVec3::from(r.sections[k][i].normal)));
-                                v.branch = k;
+                                picked = Some(k);
                             }
                         }
                         None => {
@@ -202,13 +213,18 @@ impl SegmentationWorkspace {
                     ui.end_row();
                 }
             });
-            let k = v.branch.min(r.sections.len().saturating_sub(1));
-            if let Some(sections) = r.sections.get(k) {
-                if let Some(i) = diameter_plot(ui, sections, r.narrowest[k].map(|n| n.0)) {
-                    go_to = Some((DVec3::from(sections[i].ras), DVec3::from(sections[i].normal)));
-                }
-                ui.checkbox(&mut v.align, "Turn the planes with the vessel").on_hover_text("Going to a section (a click in the plot or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two");
+            v.path_row(ui);
+            if let Some(p) = &v.path {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(360.0), 110.0), egui::Sense::hover());
+                let (x0, wide, length) = (rect.min.x + 28.0, rect.width() - 34.0, p.path.length().max(1e-6));
+                let x_of = move |mm: f64| x0 + (mm / length) as f32 * wide;
+                let mm_at = move |x: f32| ((x - x0) / wide) as f64 * length;
+                let g = GraphInput { place: v.s };
+                place = vessel_graph(ui, rect, egui::Id::unique("segmentation.vessels.graph"), p, &x_of, &mm_at, &g).place;
+                crate::look::hint(ui, format!("At {:.1} of {:.1} mm: {}", v.s, p.path.length(), p.reading(v.s)));
+                ui.checkbox(&mut v.align, "Turn the planes with the vessel").on_hover_text("Going to a section (in the graph, or on the narrowest) shows the vessel's cross-section in the view most nearly across it (axial for a vessel running up, sagittal for one running left to right), and the vessel along its length in the other two");
             }
+            let Some(r) = &v.result else { return };
             if ui.button("Copy sections").on_hover_text("Every cross-section of every branch, as CSV").clicked() {
                 let mut csv = String::from("branch,distance_mm,r_mm,a_mm,s_mm,area_mm2,equivalent_diameter_mm,min_diameter_mm,max_diameter_mm,inscribed_radius_mm\n");
                 for (b, sections) in r.sections.iter().enumerate() {
@@ -227,9 +243,23 @@ impl SegmentationWorkspace {
                 self.extract_centerline_of(label, &ctx);
             }
         }
+        if let Some(k) = picked {
+            self.vessels.pick_or_branch(k, self.vessels.start);
+            self.sync_path();
+        }
         if let Some((ras, tangent)) = go_to {
             self.go_to_section(ras, tangent);
+        } else if let Some(mm) = place {
+            self.go_along(mm);
         }
+    }
+
+    /// Go to `mm` along the path shown.
+    pub(crate) fn go_along(&mut self, mm: f64) {
+        self.sync_path();
+        let Some(f) = self.vessels.path.as_ref().map(|p| p.path.at(mm)) else { return };
+        self.go_to_section(f.centre, f.tangent);
+        self.vessels.s = f.s;
     }
 
     /// Move the crosshair to a cross-section (RAS), and turn the planes with the vessel there
@@ -237,6 +267,9 @@ impl SegmentationWorkspace {
     pub(crate) fn go_to_section(&mut self, ras: DVec3, tangent: DVec3) {
         let (Some(vol), Some(st)) = (&self.volume, &mut self.state) else { return };
         st.cursor = vol.geometry.matrix().inverse().transform_point3(ras);
+        if let Some(p) = &self.vessels.path {
+            self.vessels.s = p.path.nearest(ras).0;
+        }
         if self.vessels.align {
             st.frames = Some(polymix_imaging::oblique::along_vessel(tangent).0);
             st.mpr = true;
@@ -250,39 +283,44 @@ impl SegmentationWorkspace {
             self.paint_ends(ui, maps);
             return;
         };
+        let path = self.vessels.path.as_ref().filter(|p| p.key == (r.id, self.vessels.start, self.vessels.branch));
         let to_voxel = vol.geometry.matrix().inverse();
         // The 3D view's camera, worked out once for every point of every branch.
         let project_3d = view3d.map(|rect| (rect, self.view3d.projector(vol, rect)));
         let mut on_map: Vec<(Pos2, f64)> = Vec::new();
         for (k, b) in r.tree.branches.iter().enumerate() {
-            let width = if k == self.vessels.branch { 2.5 } else { 1.5 };
+            let leg = path.and_then(|p| p.legs.iter().find(|l| l.branch == k));
+            // (The path's stretch of it is drawn thicker.)
+            let (from, to) = leg.map_or((1, 0), |l| (l.from.min(l.to), l.from.max(l.to)));
+            let width = |n: usize| if (from..to).contains(&n) { 2.5 } else { 1.5 };
             let pts: Vec<DVec3> = b.points.iter().map(|p| DVec3::from(p.voxel)).collect();
             for m in maps {
                 let painter = ui.painter_at(m.rect);
                 // Each point placed once, for the segments either side of it.
                 on_map.clear();
                 on_map.extend(pts.iter().map(|&p| m.project(p)));
-                for w in on_map.windows(2) {
+                for (n, w) in on_map.windows(2).enumerate() {
                     let ((a, da), (b, db)) = (w[0], w[1]);
                     if da.abs() <= 1.0 && db.abs() <= 1.0 {
-                        painter.line_segment([a, b], Stroke::new(width, LINE));
+                        painter.line_segment([a, b], Stroke::new(width(n), LINE));
                     }
                 }
             }
             if let Some((rect, project)) = &project_3d {
                 let painter = ui.painter_at(*rect);
                 let line: Vec<Pos2> = pts.iter().filter_map(|&p| project(p)).collect();
-                painter.add(egui::Shape::line(line, Stroke::new(width, LINE)));
+                painter.add(egui::Shape::line(line, Stroke::new(1.5, LINE)));
+                let line: Vec<Pos2> = pts.iter().take(to + 1).skip(from).filter_map(|&p| project(p)).collect();
+                painter.add(egui::Shape::line(line, Stroke::new(2.5, LINE)));
             }
         }
-        // The narrowest section of the branch shown.
-        if let Some((i, _)) = r.narrowest.get(self.vessels.branch).copied().flatten() {
-            let s = &r.sections[self.vessels.branch][i];
+        // The narrowest section of the path shown.
+        if let Some((s, _)) = path.and_then(|p| p.narrowest.map(|(i, pct)| (&p.sections[i], pct))) {
             let v = to_voxel.transform_point3(DVec3::from(s.ras));
             for m in maps {
                 let (at, d) = m.project(v);
                 if d.abs() <= 1.0 {
-                    ui.painter_at(m.rect).circle_stroke(at, 6.0, Stroke::new(2.0, Color32::from_rgb(255, 80, 80)));
+                    ui.painter_at(m.rect).circle_stroke(at, 6.0, Stroke::new(2.0, NARROW));
                 }
             }
         }
@@ -311,7 +349,7 @@ impl SegmentationWorkspace {
 /// The narrowest section of a branch and its narrowing (`mm_segment::stenosis`), leaving out the
 /// sections within a radius of either end: where a vessel leaves the image, its last sections
 /// are cut short, not narrowed.
-fn narrowest(sections: &[CrossSection]) -> Option<(usize, f64)> {
+pub(crate) fn narrowest(sections: &[CrossSection]) -> Option<(usize, f64)> {
     let length = sections.last()?.distance_mm;
     let inner: Vec<usize> = (0..sections.len()).filter(|&i| {
         let (d, r) = (sections[i].distance_mm, sections[i].radius_mm.max(0.5));
@@ -329,43 +367,8 @@ fn diameter_range(sections: &[CrossSection]) -> Option<(f64, f64)> {
     (!d.is_empty()).then_some((lo, hi))
 }
 
-/// The equivalent diameter along a branch (the narrowest section marked); the section
-/// clicked, if any.
-fn diameter_plot(ui: &mut egui::Ui, sections: &[CrossSection], narrowest: Option<usize>) -> Option<usize> {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(360.0), 110.0), egui::Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    let valid: Vec<&CrossSection> = sections.iter().filter(|s| s.equivalent_diameter_mm > 0.0).collect();
-    if valid.len() < 2 {
-        return None;
-    }
-    let (d0, d1) = (valid[0].distance_mm, valid[valid.len() - 1].distance_mm.max(valid[0].distance_mm + 1e-6));
-    let top = valid.iter().map(|s| s.max_diameter_mm.max(s.equivalent_diameter_mm)).fold(0.0, f64::max) * 1.1;
-    let inner = rect.shrink2(egui::vec2(28.0, 12.0));
-    let at = |d: f64, y: f64| Pos2::new(inner.min.x + ((d - d0) / (d1 - d0)) as f32 * inner.width(), inner.max.y - (y / top.max(1e-6)) as f32 * inner.height());
-    let text = ui.visuals().weak_text_color();
-    painter.text(Pos2::new(rect.min.x + 4.0, inner.min.y), egui::Align2::LEFT_TOP, format!("{top:.1}"), egui::FontId::proportional(10.0), text);
-    painter.text(Pos2::new(rect.min.x + 4.0, inner.max.y), egui::Align2::LEFT_BOTTOM, "0", egui::FontId::proportional(10.0), text);
-    painter.text(Pos2::new(inner.max.x, rect.max.y - 1.0), egui::Align2::RIGHT_BOTTOM, format!("{:.0} mm along", d1), egui::FontId::proportional(10.0), text);
-    // Min and max diameter as a band, the equivalent diameter as the line.
-    let band: Vec<Pos2> = valid.iter().map(|s| at(s.distance_mm, s.max_diameter_mm)).chain(valid.iter().rev().map(|s| at(s.distance_mm, s.min_diameter_mm))).collect();
-    painter.add(egui::Shape::closed_line(band, Stroke::new(1.0, LINE.gamma_multiply(0.35))));
-    painter.add(egui::Shape::line(valid.iter().map(|s| at(s.distance_mm, s.equivalent_diameter_mm)).collect(), Stroke::new(1.5, LINE)));
-    if let Some(s) = narrowest.and_then(|i| sections.get(i)) {
-        painter.circle_stroke(at(s.distance_mm, s.equivalent_diameter_mm), 4.0, Stroke::new(1.5, Color32::from_rgb(255, 80, 80)));
-    }
-    // The section under the pointer, and a click there.
-    let pointer = response.hover_pos()?;
-    let d = d0 + ((pointer.x - inner.min.x) / inner.width()).clamp(0.0, 1.0) as f64 * (d1 - d0);
-    let i = (0..sections.len()).filter(|&i| sections[i].equivalent_diameter_mm > 0.0).min_by(|&a, &b| (sections[a].distance_mm - d).abs().total_cmp(&(sections[b].distance_mm - d).abs()))?;
-    let s = &sections[i];
-    painter.vline(at(s.distance_mm, 0.0).x, inner.y_range(), Stroke::new(1.0, text));
-    painter.text(at(s.distance_mm, top * 0.95), egui::Align2::LEFT_TOP, format!(" {:.1} mm: ⌀ {:.2} ({:.2}–{:.2}), {:.1} mm²", s.distance_mm, s.equivalent_diameter_mm, s.min_diameter_mm, s.max_diameter_mm, s.area_mm2), egui::FontId::proportional(10.0), ui.visuals().text_color());
-    response.clicked().then_some(i)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mm_segment::Mask;
     use mm_volume::geometry::Geometry;
@@ -379,13 +382,13 @@ mod tests {
     }
 
     /// Whether `p` is within `r` of the segment from `a` to `b`.
-    fn tube(p: DVec3, a: [f64; 3], b: [f64; 3], r: f64) -> bool {
+    pub(crate) fn tube(p: DVec3, a: [f64; 3], b: [f64; 3], r: f64) -> bool {
         let (a, b) = (DVec3::from(a), DVec3::from(b));
         (p - a.lerp(b, ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0))).length() <= r
     }
 
     /// A workspace with a segment for each of `segments` (labels from 1), the last selected.
-    fn workspace(ctx: &egui::Context, segments: &[(&str, &dyn Fn(DVec3) -> bool)]) -> SegmentationWorkspace {
+    pub(crate) fn workspace(ctx: &egui::Context, segments: &[(&str, &dyn Fn(DVec3) -> bool)]) -> SegmentationWorkspace {
         let mut ws = SegmentationWorkspace::new(ctx, None);
         ws.finish_loading(Ok(LoadedVolume::from_values("t", DIMS, vec![0.0; DIMS.iter().product()], grid())), false);
         let seg = ws.seg.as_mut().unwrap();
@@ -403,12 +406,12 @@ mod tests {
     }
 
     /// A vessel with a side branch some 12 mm long, and a bone beside it.
-    fn vessel_and_bone(ctx: &egui::Context) -> SegmentationWorkspace {
+    pub(crate) fn vessel_and_bone(ctx: &egui::Context) -> SegmentationWorkspace {
         let vessel = |p| tube(p, [8.0, 12.0, 10.0], [60.0, 12.0, 10.0], 3.0) || tube(p, [30.0, 12.0, 10.0], [30.0, 28.0, 10.0], 2.0);
         workspace(ctx, &[("vessel", &vessel), ("bone", &|p| tube(p, [10.0, 42.0, 10.0], [50.0, 42.0, 10.0], 3.0))])
     }
 
-    fn finish(ws: &mut SegmentationWorkspace, ctx: &egui::Context) {
+    pub(crate) fn finish(ws: &mut SegmentationWorkspace, ctx: &egui::Context) {
         while ws.running.is_some() {
             ws.tick(ctx, true);
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -416,7 +419,7 @@ mod tests {
     }
 
     /// A frame of the Vessels section; the texts drawn and where.
-    fn frame(ws: &mut SegmentationWorkspace, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+    pub(crate) fn frame(ws: &mut SegmentationWorkspace, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
         fn texts(s: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match s {
                 egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
@@ -432,7 +435,7 @@ mod tests {
     }
 
     /// Click the text that starts with `text`.
-    fn click(ws: &mut SegmentationWorkspace, ctx: &egui::Context, text: &str) {
+    pub(crate) fn click(ws: &mut SegmentationWorkspace, ctx: &egui::Context, text: &str) {
         let shown = frame(ws, ctx, Vec::new());
         let at = shown.iter().find(|t| t.0.starts_with(text)).unwrap_or_else(|| panic!("no “{text}” in {shown:?}")).1;
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
