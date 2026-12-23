@@ -38,6 +38,18 @@ pub fn tools() -> Vec<AgentTool> {
             "The last comparison along the centerline (segmentation_do compare): what was compared with which settings, and per branch the test − reference differences over the stations used (equivalent diameter mm, area mm² and %, wall distance along every ray mm: n, mean, SD, limits of agreement = mean ± 1.96 SD), the wall distance by patient direction (R L A P S I), the offset of the cuts' centres, each lumen's narrowest (narrowing %) and smallest station, and stations where either lumen is missing. With `stations` every station: distance along, RAS mm, used in the summary, both cuts (area, equivalent / min / max diameter) and their differences",
             json!({"branch": {"type": "integer", "description": "Only this branch (1 = the first)"}, "stations": {"type": "boolean", "description": "Include every station"}}),
         ),
+        AgentTool::new(
+            "segmentation_profile",
+            "The images' values along a line, as the window \"Values along the line\" graphs them: of the scan in the views, and of the image shown over it or of the other scan where it is placed (also while hidden). Interpolated between voxels, no slab. The line: `measurement` (the index of a ruler in segmentation_state measurements), or `from` and `to`. With `edge`, how wide the structure on the line is where the values cross a level; for structures about as narrow as the image's blur, the width at half height is wider than the structure",
+            json!({
+                "measurement": arg::integer("Index of a distance in segmentation_state measurements"),
+                "from": arg::point("The line's start (RAS mm, or voxels with in_voxels)"),
+                "to": arg::point("The line's end"),
+                "in_voxels": arg::boolean("Positions are voxel indices (i, j, k), not RAS mm"),
+                "max_points": arg::integer("Most values listed per image, evenly taken (default 200)"),
+                "edge": {"type": "object", "description": "Measure widths: {\"base\": low value, \"peak\": high value, \"percent\": share of the way from what is around the structure to the structure (default 50), \"dark\": true for one darker than what is around it}; the same for every image"},
+            }),
+        ),
     ]
 }
 
@@ -47,6 +59,7 @@ pub fn call(ws: &mut SegmentationWorkspace, tool: &str, args: &Value, _ctx: &egu
         "segmentation_statistics" => statistics(ws, args),
         "segmentation_centerline" => AgentReply::Now(centerline(ws, args)),
         "segmentation_compare" => AgentReply::Now(comparison(ws, args)),
+        "segmentation_profile" => AgentReply::Now(crate::profile::read(ws, args)),
         _ => AgentReply::error(format!("the Volumes workspace has no tool {tool}")),
     }
 }
@@ -164,6 +177,7 @@ fn state(ws: &mut SegmentationWorkspace) -> Value {
             "next": "segmentation_compare",
         })),
         "measurements": ws.measure.items.iter().map(|m| json!({"tool": m.tool.key(), "plane": m.plane.label(), "slice": m.frame.is_none().then_some(m.slice), "turned_plane": m.frame.is_some(), "result": m.text()})).collect::<Vec<_>>(),
+        "measurement_graphed": ws.measure.profiled(),
         "overlay_choices": ws.overlay_choices.iter().map(|(_, l)| polymix_workspace::guard::scrub_paths(l)).collect::<Vec<_>>(),
         "volume_switch_prompt": ws.pending.as_ref().map(|_| "Another volume, on a different voxel grid, is selected in the Browser workspace. Opening it discards the segmentation: answer with segmentation_do answer_volume_switch."),
         "running": ws.running.as_ref().map(|r| r.what.clone()),
@@ -485,7 +499,7 @@ pub fn actions() -> Vec<Action> {
         Action::new(
             "measure",
             "Measure or annotate in a slice of `plane` (through points[0]). Two points: ruler (distance, mm), vertical (straight down the view), region (circular ROI: centre, a point of its edge), ellipse (centre, a corner of its box), sphere (centre, a point of its surface), arrow (tip, tail), circle (an annotation, not measured). Three: angle (at the second), freehand and freehand_3d (an outline of three points or more). Four, as two lines: perpendicular (long and short axis), ratio, angle_two_lines, cobb. One: point (the value there), text (or two: what it points at, then the text). Regions give area or volume and the image's mean, SD, min and max. What is made is listed and drawn on its slice. delete: remove one, by its number in segmentation_state's measurements (from 0); clear: remove them all",
-            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "text": arg::text("A text shown with it (required for text)"), "all_slices": arg::boolean("Show it on every slice of the plane, not its own alone"), "delete": arg::integer("Remove this one alone (its number in segmentation_state's measurements, from 0)"), "clear": arg::boolean("Remove every measurement")}),
+            json!({"tool": arg::choice(&polymix_imaging::MeasureTool::ALL.map(|t| t.key()), "What to measure"), "points": arg::points("Points (RAS mm, or voxels with in_voxels)"), "in_voxels": in_voxels(), "plane": arg::choice(&["axial", "sagittal", "coronal"], "The slice measured in (default axial)"), "text": arg::text("A text shown with it (required for text)"), "all_slices": arg::boolean("Show it on every slice of the plane, not its own alone"), "delete": arg::integer("Remove this one alone (its number in segmentation_state's measurements, from 0)"), "clear": arg::boolean("Remove every measurement"), "profile": {"description": "Show the values along a ruler as a graph in the window: its number in segmentation_state's measurements; false: close it"}}),
         ),
         Action::new(
             "centerline",
@@ -881,6 +895,9 @@ fn act_now(ws: &mut SegmentationWorkspace, action: &str, a: &Args, ctx: &egui::C
                 let what = ws.measure.items.get(k).ok_or_else(|| format!("There is no measurement {k}: there are {}", ws.measure.items.len()))?.tool.label();
                 ws.measure.remove(k);
                 return Ok(format!("Removed measurement {k} ({what})"));
+            }
+            if let Some(which) = a.0.get("profile").filter(|v| !v.is_null()) {
+                return ws.profile_act(which);
             }
             let tool = polymix_imaging::MeasureTool::ALL.into_iter().find(|t| Some(t.key()) == a.opt_str("tool")).ok_or_else(|| format!("tool is one of {}", polymix_imaging::MeasureTool::ALL.map(|t| t.key()).join(", ")))?;
             let plane = match a.opt_str("plane") {

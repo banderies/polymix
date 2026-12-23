@@ -61,6 +61,7 @@ pub fn actions() -> Vec<Action> {
             "The viewer under the browser: the selected image in three planes. open: show or hide it. compare: an image to show over it or beside it, by volume number (images overlapping it; resampled onto its grid in the background: app_wait), with `mode` blend (see-through by opacity), wipe (divider at `wipe` 0–1) or toggle (showing_second). remove_compare: stop comparing. colour_map, slab (off / max / min / mean) and slab_mm, window_preset: how it is shown",
             json!({
                 "open": arg::boolean("Show the viewer"),
+                "profile": {"description": "Graph the values along a distance drawn in the viewer: its number in the viewer's measurements (from 0); false: close the graph"},
                 "compare": volume("Volume number to compare with"),
                 "mode": arg::choice(&polymix_imaging::Compare::ALL.map(|c| c.key()), "How the two are shown"),
                 "opacity": arg::number("Blend: the second image's opacity, 0–1"),
@@ -145,6 +146,18 @@ fn act_now(ws: &mut VolumeWorkspace, action: &str, a: &Args, ctx: &egui::Context
                         f.showing = s;
                     }
                 }
+            }
+            match a.0.get("profile").filter(|v| !v.is_null()) {
+                Some(v) if v == false => ws.viewer.measure.profile.open = false,
+                Some(v) => {
+                    let m = &mut ws.viewer.measure;
+                    let k = v.as_u64().ok_or("profile is a measurement's number, or false")? as usize;
+                    if m.items.get(k).is_none_or(|m| m.tool != polymix_imaging::MeasureTool::Ruler) {
+                        return Err(format!("Measurement {k} is not a distance: the viewer has {} measurements", m.items.len()));
+                    }
+                    m.show_profile(k);
+                }
+                None => {}
             }
             Ok(format!("Viewer {}", if ws.viewer.open { "shown" } else { "hidden" }))
         }
@@ -358,6 +371,7 @@ pub fn call(ws: &mut VolumeWorkspace, tool: &str, args: &Value) -> AgentReply {
             "slab": ws.viewer.state.as_ref().map(|s| json!({"mode": s.slab.mode.key(), "mm": s.slab.mm})),
             "compared_with": ws.viewer.state.as_ref().and_then(|s| s.fusion.as_ref()).map(|f| json!({"name": f.name, "mode": f.compare.key(), "opacity": round(f.opacity as f64, 2), "wipe": round(f.wipe as f64, 2), "showing_second": f.showing})),
             "measurements": ws.viewer.measure.items.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            "measurement_graphed": ws.viewer.measure.profiled(),
             "error": ws.viewer.error.as_ref().map(|e| polymix_workspace::guard::scrub_paths(e)),
         }),
         hide_ids: ws.hide_ids,

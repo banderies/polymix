@@ -225,6 +225,14 @@ pub(crate) fn placed_value(vol: &LoadedVolume, v: DVec3, smooth: bool) -> f32 {
     }
 }
 
+/// The value between the voxels of a grid of `dims` at its voxel coordinates `v`; NaN outside it.
+pub(crate) fn values_at(dims: [usize; 3], values: &[f32], v: DVec3) -> f32 {
+    if v.is_nan() || values.len() != dims.iter().product::<usize>() {
+        return f32::NAN;
+    }
+    trilinear(dims, values, v)
+}
+
 /// A slab's samples combined as `mode` (Off: the one sample), leaving out NaN samples (outside
 /// the image); NaN when every one is.
 pub(crate) fn combine(samples: impl Iterator<Item = f32>, mode: SlabMode) -> f32 {

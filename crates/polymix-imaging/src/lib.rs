@@ -11,6 +11,7 @@ pub mod measure;
 pub mod mpr;
 pub mod nav;
 pub mod oblique;
+pub mod profile;
 pub mod slice_view;
 pub mod render3d;
 

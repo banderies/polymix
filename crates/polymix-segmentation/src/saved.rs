@@ -165,7 +165,9 @@ impl ScanRef<'_> {
         // Where the image is; not what its header says of the patient.
         let image = self.source.image.as_ref().map(|v| {
             let mut v = Volume::clone(v);
-            (v.fields, v.warnings, v.patient) = (Vec::new(), Vec::new(), None);
+            (v.warnings, v.patient) = (Vec::new(), None);
+            // (But for the kind of scanner, which says what unit the values have.)
+            v.fields.retain(|f| f.name == "Modality");
             serde_json::to_value(v).unwrap_or(Value::Null)
         });
         let (area, area_label) = match self.masking.area {
@@ -209,7 +211,9 @@ impl ScanRef<'_> {
                 "rings": m.rings,
                 "text": m.note,
                 "everywhere": m.everywhere,
+                "edges": crate::profile::edges_json(m),
             })).collect::<Vec<_>>(),
+            "profile_of": self.measure.profiled(),
             "centerline": {
                 "min_branch_mm": v.min_branch_mm,
                 "max_branches": v.max_branches,
@@ -247,6 +251,8 @@ impl ScanRef<'_> {
         }
         self.settings.map(|s| (s.threshold.0.to_bits(), s.threshold.1.to_bits())).hash(h);
         format!("{:?}", self.masking).hash(h);
+        self.measure.profiled().hash(h);
+        self.measure.items.iter().for_each(|m| format!("{:?}", m.edges).hash(h));
         let v = self.vessels;
         (v.max_branches, v.pieces, v.min_branch_mm.to_bits(), v.step_mm.to_bits(), v.result.as_ref().map(|r| (r.label, r.version))).hash(h);
     }
@@ -657,7 +663,7 @@ impl SegmentationWorkspace {
             settings.threshold = (a as f32, b as f32);
         }
         let mut measure = polymix_imaging::Measurements::default();
-        for m in about["measurements"].as_array().into_iter().flatten() {
+        for (n, m) in about["measurements"].as_array().into_iter().flatten().enumerate() {
             let Some(tool) = MeasureTool::ALL.into_iter().find(|t| m["tool"] == t.key()) else { continue };
             let Some(plane) = [Plane::Axial, Plane::Sagittal, Plane::Coronal].into_iter().find(|p| m["plane"] == p.label()) else { continue };
             let points: Vec<DVec3> = m["points"].as_array().into_iter().flatten().filter_map(nums::<3>).map(DVec3::from).collect();
@@ -679,7 +685,12 @@ impl SegmentationWorkspace {
                     made.rings = rings;
                     made.evaluate(&r.volume);
                 }
+                crate::profile::read_edges(&m["edges"], &mut made);
                 measure.items.push(made);
+                // (Its index then may be another now, where one before it could not be read.)
+                if about["profile_of"].as_u64() == Some(n as u64) {
+                    measure.profile = polymix_imaging::profile::ProfileUi { open: true, item: Some(measure.items.len() - 1) };
+                }
             }
         }
         let mut vessels = read_vessels(&about["centerline"]);
@@ -821,6 +832,14 @@ mod tests {
         ws.measure.items.push(drawn);
         // Each change is another state.
         let version = ws.work_version().unwrap();
+        ws.measure.show_profile(0);
+        assert_ne!(ws.work_version(), Some(version), "a graph opened");
+        let version = ws.work_version().unwrap();
+        for (image, dark) in [(vol.name.as_str(), false), ("other mri", true)] {
+            ws.measure.items[0].set_edge(image, Some(polymix_imaging::profile::EdgeSetting { base: 20.5, peak: 300.0, percent: 40.0, dark }));
+        }
+        assert_ne!(ws.work_version(), Some(version), "the levels of a width");
+        let version = ws.work_version().unwrap();
         ws.scans.meshes_on_first = !ws.scans.meshes_on_first;
         assert_ne!(ws.work_version(), Some(version));
         let version = ws.work_version();
@@ -851,6 +870,7 @@ mod tests {
         assert_eq!((s.cursor, s.window), (DVec3::new(10.0, 20.0, 30.0), (150.0, 333.0)));
         assert_eq!(back.masking.area, EditableArea::InsideVisible);
         assert_eq!(back.measure.items, ws.measure.items);
+        assert_eq!((back.measure.profiled(), back.measure.items[0].edges.len()), (Some(0), 2));
         let tree = |ws: &SegmentationWorkspace| ws.vessels.result.as_ref().map(|r| r.tree.branches.len());
         assert!(tree(&back).is_some() && tree(&back) == tree(&ws), "{:?}", tree(&back));
         // Saved again, it is the same but for the moment (nothing is lost by a second round).
@@ -862,6 +882,40 @@ mod tests {
         act(&mut back, &ctx, "two_scans", json!({"switch_to": 1})).unwrap();
         let g = &back.seg.as_ref().unwrap().segments[1];
         assert_eq!((g.name.as_str(), g.visible, g.colour), ("sinus, left", false, Color32::from_rgb(1, 2, 3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project without the graph and the levels (an older one), and one whose graphed distance
+    /// comes after a measurement that cannot be read.
+    #[test]
+    fn graphs_of_older_and_damaged_projects() {
+        let (dir, ctx) = (scratch("graphs"), egui::Context::default());
+        let v = on_disk(&dir, "mri.nii", &first());
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        ws.show_volume(&v, "MRI", None, &ctx);
+        settle(&mut ws, &ctx);
+        segment_vessels(&mut ws);
+        let vol = ws.volume.clone().unwrap();
+        let line = |x: f64| polymix_imaging::measure::measure(&vol, MeasureTool::Ruler, Plane::Axial, 20, vec![DVec3::new(x, 20.0, 20.0), DVec3::new(x, 25.0, 20.0)]);
+        ws.measure.items = vec![line(10.0), line(12.0), line(14.0)];
+        ws.measure.show_profile(2);
+        let work = ws.work().unwrap();
+        let open = |change: &dyn Fn(&mut Value)| {
+            let mut w = through_a_file(&work);
+            change(&mut w.about["scans"][0]);
+            let mut back = SegmentationWorkspace::new(&ctx, None);
+            back.open_work(Some(w), Some(&v), &ctx);
+            settle(&mut back, &ctx);
+            (back.measure.items.len(), back.measure.profiled())
+        };
+        assert_eq!(open(&|_| {}), (3, Some(2)));
+        assert_eq!(open(&|s| s["measurements"][0]["tool"] = json!("no such tool")), (2, Some(1)));
+        assert_eq!(open(&|s| s["profile_of"] = json!(7)), (3, None));
+        let old = |s: &mut Value| {
+            s.as_object_mut().unwrap().remove("profile_of");
+            s["measurements"].as_array_mut().unwrap().iter_mut().for_each(|m| drop(m.as_object_mut().unwrap().remove("edges")));
+        };
+        assert_eq!(open(&old), (3, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -10,6 +10,8 @@
 //! [`SegmentationWorkspace::take_meshes`].
 
 mod agent;
+#[cfg(test)]
+mod bench;
 mod card;
 mod compare;
 mod drag;
@@ -22,6 +24,7 @@ mod look;
 mod mpr;
 mod planar;
 mod points;
+mod profile;
 mod saved;
 mod scans;
 pub use saved::SavedWork;
@@ -1438,6 +1441,7 @@ impl SegmentationWorkspace {
         match cmd {
             // Counts and positions only: never patients' names.
             "seg.log" => self.log(arg),
+            "seg.ruler" | "seg.profile" | "seg.profile.edge" => self.profile_step(cmd, arg),
             // Two scans. seg.scan2:<part of a name> opens it as scan 2; seg.switch[:1|2] brings
             // a scan into the views; seg.fade:<0–1>; seg.pose:<turn R,A,S °>,<shift R,A,S mm>
             // [,<scale %>]; seg.pick:<scan 1|2>,<segment index | v (visible)>;
@@ -1766,6 +1770,7 @@ impl SegmentationWorkspace {
         if self.pending.is_some() {
             message += " pending=another-grid";
         }
+        message += &self.profile_log();
         println!(
             "[segmentation] {tag} dims={}x{}x{} cursor={:.1},{:.1},{:.1} window={:.1},{:.1} zoom={zoom} pan={pan}{planes}{segments}{message} {rects}",
             v.dims[0], v.dims[1], v.dims[2], s.cursor.x, s.cursor.y, s.cursor.z, s.window.0, s.window.1
@@ -2167,6 +2172,9 @@ impl SegmentationWorkspace {
             if let Some(p) = points {
                 self.points = p;
             }
+        }
+        if live {
+            self.profile_window(ui, vol, maps);
         }
     }
 

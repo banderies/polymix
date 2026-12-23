@@ -5,6 +5,7 @@
 
 use mm_volume::load::{load_volume, LoadedVolume};
 use mm_volume::model::Volume;
+use polymix_imaging::profile::ProfileImage;
 use polymix_imaging::{layers, ColourMap, Fusion, Layout, Measurements, SliceOptions, SliceView, ViewState, PLANES};
 use polymix_workspace::jobs::Job;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,9 @@ pub struct Viewer {
     /// The own names (not masked) of the image shown and of the one loading.
     name: String,
     loading_name: String,
+    /// The unit of their values.
+    unit: &'static str,
+    loading_unit: &'static str,
     pub error: Option<String>,
     smooth: bool,
     crosshair: bool,
@@ -70,7 +74,7 @@ pub struct Viewer {
 
 impl Default for Viewer {
     fn default() -> Self {
-        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), error: None, smooth: true, crosshair: true, info: true }
+        Self { open: false, volume: None, stale: false, loading: None, failed: None, state: None, views: PLANES.map(SliceView::new), measure: Measurements::default(), fusion_job: None, name: String::new(), loading_name: String::new(), unit: "", loading_unit: "", error: None, smooth: true, crosshair: true, info: true }
     }
 }
 
@@ -108,6 +112,7 @@ impl Viewer {
         self.failed = None;
         self.error = None;
         self.loading_name.clone_from(&v.name);
+        self.loading_unit = ProfileImage::unit_of(&v);
         // (No progress is shown for it: only the stop.)
         self.loading = Some((k, Load::spawn("Loading the viewer's image", ctx, move |go_on| load_volume(&v, MAX_VOXELS, go_on))));
     }
@@ -171,6 +176,7 @@ impl Viewer {
                     self.state = Some(state);
                     self.volume = Some((k, v));
                     self.name = std::mem::take(&mut self.loading_name);
+                    self.unit = self.loading_unit;
                     self.stale = false;
                     // A comparison still loading was resampled onto the image just replaced:
                     // it stops instead of landing over this one.
@@ -295,6 +301,13 @@ impl Viewer {
         self.measure.input(&vol, &responses);
         let maps: Vec<polymix_imaging::ViewMap> = responses.iter().map(|(_, r)| r.map).collect();
         self.measure.paint(ui, &vol, &maps, ui.ctx().pointer_hover_pos());
+        if self.measure.profile.open {
+            let mut images = vec![ProfileImage::own(mask(&self.name), self.unit, vol.clone())];
+            images.extend(state.fusion.as_ref().map(|f| ProfileImage::over(f, choices)));
+            if let Some(at) = self.measure.profile_ui(ui, &vol, &maps, &images) {
+                state.cursor = at;
+            }
+        }
         if self.info {
             let shows = state.fusion.as_ref().map_or(0.0, |f| match f.compare {
                 polymix_imaging::Compare::Blend => f.opacity,
