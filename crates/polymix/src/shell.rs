@@ -1,10 +1,10 @@
-//! The application shell: the workspace tabs (Volume | Volumes | Mesh | Assembly) above
+//! The application shell: the workspace tabs (Browser | Viewer | Volumes | Mesh | Assembly) above
 //! independent workspaces. Assembly is shown by the Mesh workspace with a scene, camera and undo
 //! of its own and only the assembly tools (posing kit parts by their joints): its parts are
 //! copies of Mesh objects sent to it, which take the edits made to those objects' shapes.
 //!
 //! The shell owns the window-level things every workspace shares: the tab bar and its
-//! hotkeys (⌘1 / ⌘2 / ⌘3 / ⌘4), routing of dropped files and command-line paths, the window title,
+//! hotkeys (⌘1 to ⌘5), routing of dropped files and command-line paths, the window title,
 //! persistence of the chosen tab, and the test-script runner (`POLYMIX_SCRIPT`). Each
 //! workspace is called through its [`Slot`], so a panic inside one stops only that one: its
 //! tab shows a crash card with a Restart button while the others keep working.
@@ -14,7 +14,8 @@ use crate::app::MeshWorkspace;
 use mm_volume::model::Catalog;
 use polymix_mcp::{Call, Reply};
 use polymix_segmentation::SegmentationWorkspace;
-use polymix_volume::VolumeWorkspace;
+use polymix_viewer::ViewerWorkspace;
+use polymix_volume::{Pick, VolumeWorkspace};
 use polymix_workspace::guard::{self, CardAction, Slot};
 use polymix_workspace::style::{apply_theme, Theme};
 use polymix_workspace::agent::{AgentReply, ToolKind};
@@ -39,6 +40,8 @@ const AGENT_WORK: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Volume,
+    /// Several scans in a grid of windows.
+    Viewer,
     Segmentation,
     Mesh,
     /// The Mesh workspace with the assembly tools.
@@ -46,11 +49,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Volume, Tab::Segmentation, Tab::Mesh, Tab::Assembly];
+    const ALL: [Tab; 5] = [Tab::Volume, Tab::Viewer, Tab::Segmentation, Tab::Mesh, Tab::Assembly];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Volume => "Browser",
+            Tab::Viewer => "Viewer",
             Tab::Segmentation => "Volumes",
             Tab::Mesh => "Mesh",
             Tab::Assembly => "Assembly",
@@ -65,6 +69,7 @@ impl Tab {
     fn key(self) -> &'static str {
         match self {
             Tab::Volume => "volume",
+            Tab::Viewer => "viewer",
             Tab::Segmentation => "segmentation",
             Tab::Mesh => "mesh",
             Tab::Assembly => "assembly",
@@ -83,9 +88,10 @@ impl Tab {
     fn hotkey(self) -> egui::Key {
         match self {
             Tab::Volume => egui::Key::Num1,
-            Tab::Segmentation => egui::Key::Num2,
-            Tab::Mesh => egui::Key::Num3,
-            Tab::Assembly => egui::Key::Num4,
+            Tab::Viewer => egui::Key::Num2,
+            Tab::Segmentation => egui::Key::Num3,
+            Tab::Mesh => egui::Key::Num4,
+            Tab::Assembly => egui::Key::Num5,
         }
     }
 }
@@ -93,6 +99,9 @@ impl Tab {
 pub struct PolymixApp {
     active: Tab,
     volume: Slot<VolumeWorkspace>,
+    viewer: Slot<ViewerWorkspace>,
+    /// The tab shown last frame.
+    was_active: Option<Tab>,
     segmentation: Slot<SegmentationWorkspace>,
     mesh: Slot<MeshWorkspace>,
     /// Paths from the command line, opened on the first frame.
@@ -199,6 +208,7 @@ impl PolymixApp {
         });
         // Workspaces that fail to start are shown stopped, like a crash later on.
         let volume = slot("Browser", || VolumeWorkspace::new(ctx, storage));
+        let viewer = slot("Viewer", || ViewerWorkspace::new(ctx, storage));
         let segmentation = slot("Volumes", || SegmentationWorkspace::new(ctx, storage));
         let mesh = slot("Mesh", || MeshWorkspace::new(ctx, cc.wgpu_render_state.as_ref(), storage));
         // A recovery prompt (or similar) must be seen: show that workspace first.
@@ -211,7 +221,7 @@ impl PolymixApp {
         let mut agents = AgentAccess::new(storage, agents::all_tools());
         agents.start_if_enabled(ctx);
         let ui_access = crate::ui_access::UiAccess::new(ctx);
-        Self { active, volume, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), top_bars: Default::default(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, named_by: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
+        Self { active, volume, viewer, was_active: None, segmentation, mesh, pending_open: files, script, frames: 0, crash_next: None, restart_next: None, title: String::new(), top_bars: Default::default(), agents, ui_access, waits: Vec::new(), shots: Vec::new(), want_frame: None, brought_forward: false, agent_work_until: None, overlay_key: None, named_by: None, keyboard_modifiers: egui::Modifiers::NONE, held_modifiers: egui::Modifiers::NONE, keys_down: Vec::new() }
     }
 
     /// Open paths in the workspaces that take them (meshes and projects → Mesh, images and
@@ -251,6 +261,7 @@ impl PolymixApp {
     fn crashed(&self, tab: Tab) -> bool {
         match tab {
             Tab::Volume => matches!(self.volume, Slot::Crashed(_)),
+            Tab::Viewer => matches!(self.viewer, Slot::Crashed(_)),
             Tab::Segmentation => matches!(self.segmentation, Slot::Crashed(_)),
             Tab::Mesh | Tab::Assembly => matches!(self.mesh, Slot::Crashed(_)),
         }
@@ -307,6 +318,22 @@ impl PolymixApp {
                     }
                 }
             },
+            Tab::Viewer => match &self.viewer {
+                Slot::Live(_) => {
+                    self.viewer.call(|w| {
+                        if crash {
+                            panic!("crash test requested by the script");
+                        }
+                        w.ui(ui, frame)
+                    });
+                    self.study_browser(&ctx);
+                }
+                Slot::Crashed(report) => {
+                    if guard::crash_card(ui, report, "Restart opens an empty Viewer; placements not saved as a transform are lost.") == CardAction::Restart || restart {
+                        self.viewer = slot("Viewer", || ViewerWorkspace::new(&ctx, frame.storage()));
+                    }
+                }
+            },
             Tab::Mesh | Tab::Assembly => match &self.mesh {
                 Slot::Live(_) => {
                     let assembly = self.active == Tab::Assembly;
@@ -342,9 +369,58 @@ impl PolymixApp {
         }
     }
 
+    /// The study browser over the Viewer tab: the Browser workspace's, for the Viewer.
+    fn study_browser(&mut self, ctx: &egui::Context) {
+        let Some((marks, shown)) = self.viewer.live().filter(|w| w.navigator).map(|w| (w.marks(), w.active_image())) else { return };
+        let mut open = true;
+        let pick = self.volume.call(|w| w.navigator_ui(ctx, &mut open, &marks, shown.as_ref())).flatten();
+        self.viewer.call(|w| {
+            w.navigator &= open;
+            match pick {
+                Some(Pick::Show(image)) => w.show_active(image),
+                Some(Pick::Hang(studies)) => w.hang(studies),
+                None => {}
+            }
+        });
+    }
+
+    /// What the Viewer asks of the other workspaces, and what it is told of them.
+    fn serve_viewer(&mut self, ctx: &egui::Context) {
+        let entered = self.active == Tab::Viewer && self.was_active != Some(Tab::Viewer);
+        self.was_active = Some(self.active);
+        if self.active != Tab::Viewer {
+            return;
+        }
+        // Opened empty, it shows the image selected in Browser, and the studies to choose from.
+        if entered && self.viewer.live().is_some_and(|w| w.is_empty()) {
+            let image = self.volume.call(|w| w.current_image()).flatten();
+            self.viewer.call(|w| {
+                w.navigator = true;
+                if let Some(image) = image {
+                    w.show_active(image);
+                }
+            });
+        }
+        if let Some(of) = self.viewer.live().and_then(|w| w.wants_studies()) {
+            let studies = self.volume.call(|w| w.studies_of(of.as_ref())).unwrap_or_default();
+            self.viewer.call(|w| w.hang(studies));
+        }
+        let pair = self.segmentation.call(|w| w.placed_pair()).flatten();
+        self.viewer.call(|w| w.set_volumes_pair(pair));
+        if let Some(asked) = self.viewer.call(|w| w.take_to_volumes()).flatten() {
+            // Volumes shows the image selected in Browser.
+            self.volume.call(|w| w.select_image(&asked.first.key(), ctx));
+            if let Some((second, pose)) = &asked.second {
+                self.segmentation.call(|w| w.open_pair(&asked.first, second, *pose));
+            }
+            self.active = Tab::Segmentation;
+        }
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
         let title = match self.active {
             Tab::Volume => self.volume.live().map(|w| w.title()),
+            Tab::Viewer => self.viewer.live().map(|w| w.title()),
             Tab::Segmentation => self.segmentation.live().map(|w| w.title()),
             Tab::Mesh | Tab::Assembly => self.mesh.live().map(|w| w.title()),
         }
@@ -416,6 +492,7 @@ impl PolymixApp {
                     // The change comes from the shown workspace's panels.
                     match self.active {
                         Tab::Volume => self.volume.call(|w| w.agent_acting()),
+                        Tab::Viewer => self.viewer.call(|w| w.agent_acting()),
                         Tab::Segmentation => self.segmentation.call(|w| w.agent_acting()),
                         Tab::Mesh | Tab::Assembly => self.mesh.call(|w| w.agent_acting()),
                     };
@@ -429,7 +506,7 @@ impl PolymixApp {
                     self.sync_mesh_mode(ctx);
                     Reply::Json(json!({"shown": tab.key()}))
                 }
-                None => Reply::Error("workspace must be volume, segmentation, mesh or assembly".into()),
+                None => Reply::Error("workspace must be volume, viewer, segmentation, mesh or assembly".into()),
             },
             tool => {
                 let (name, r) = match tool.split('_').next().unwrap_or("") {
@@ -459,7 +536,7 @@ impl PolymixApp {
             "app": "Polymix",
             "version": env!("CARGO_PKG_VERSION"),
             "workspace_shown": self.active.key(),
-            "workspaces": {"volume": state(&self.volume), "segmentation": state(&self.segmentation), "mesh": state(&self.mesh), "assembly": "the Assembly tab: a scene of its own (parts sent from Mesh objects with mesh_edit send_to_assembly; they take the edits made to those objects' shapes, but are posed on their own) with the assembly tools (the Assemble tool); while it is shown, mesh_* tools work on its scene"},
+            "workspaces": {"volume": state(&self.volume), "viewer": state(&self.viewer), "segmentation": state(&self.segmentation), "mesh": state(&self.mesh), "assembly": "the Assembly tab: a scene of its own (parts sent from Mesh objects with mesh_edit send_to_assembly; they take the edits made to those objects' shapes, but are posed on their own) with the assembly tools (the Assemble tool); while it is shown, mesh_* tools work on its scene"},
             "window": {"width": r.width().round(), "height": r.height().round(), "pixels_per_point": ctx.pixels_per_point()},
             "identifiers_hidden_in_volume": self.volume.live().is_some_and(|w| w.hides_identifiers()),
         })
@@ -469,7 +546,7 @@ impl PolymixApp {
     /// tabs show patient identifiers unless *Hide identifiers* is on.
     fn identifiers_hidden(&self) -> Result<(), String> {
         let hiding = self.volume.live().is_some_and(|w| w.hides_identifiers());
-        if matches!(self.active, Tab::Volume | Tab::Segmentation) && !hiding {
+        if matches!(self.active, Tab::Volume | Tab::Viewer | Tab::Segmentation) && !hiding {
             return Err(format!("The {} tab can show patient identifiers: agents see it only with Hide identifiers on (Browser tab toolbar). The Mesh tab is always allowed.", self.active.label()));
         }
         Ok(())
@@ -499,7 +576,7 @@ impl PolymixApp {
     }
 
     fn all_idle(&self) -> bool {
-        self.volume.live().is_none_or(|w| w.script_idle()) && self.segmentation.live().is_none_or(|w| w.script_idle()) && self.mesh.live().is_none_or(|w| w.script_idle())
+        self.volume.live().is_none_or(|w| w.script_idle()) && self.viewer.live().is_none_or(|w| w.script_idle()) && self.segmentation.live().is_none_or(|w| w.script_idle()) && self.mesh.live().is_none_or(|w| w.script_idle())
     }
 
     /// Ask for a screenshot of the next frame; the callback hands it to the server to encode.
@@ -565,6 +642,7 @@ impl PolymixApp {
     fn active_idle(&self) -> bool {
         match self.active {
             Tab::Volume => self.volume.live().is_none_or(|w| w.script_idle()),
+            Tab::Viewer => self.viewer.live().is_none_or(|w| w.script_idle()),
             Tab::Segmentation => self.segmentation.live().is_none_or(|w| w.script_idle()),
             Tab::Mesh | Tab::Assembly => self.mesh.live().is_none_or(|w| w.script_idle()),
         }
@@ -678,6 +756,7 @@ impl PolymixApp {
             _ => {
                 let taken = match self.active {
                     Tab::Volume => self.volume.call(|w| w.script_push(step.clone())),
+                    Tab::Viewer => self.viewer.call(|w| w.script_push(step.clone())),
                     Tab::Segmentation => self.segmentation.call(|w| w.script_push(step.clone())),
                     Tab::Mesh | Tab::Assembly => self.mesh.call(|w| w.script_push(step.clone())),
                 };
@@ -713,6 +792,9 @@ impl eframe::App for PolymixApp {
         let same = matches!((&by, &self.named_by), (Some(a), Some(b)) if a.0.ptr_eq(&b.0) && a.1 == b.1);
         if self.segmentation.call(|w| w.takes_names()) == Some(true) || !same {
             if let (Some(volume), Slot::Live(w)) = (self.volume.live(), &mut self.segmentation) {
+                w.name_images(&|name| volume.shown_name(name));
+            }
+            if let (Some(volume), Slot::Live(w)) = (self.volume.live(), &mut self.viewer) {
                 w.name_images(&|name| volume.shown_name(name));
             }
             self.named_by = by;
@@ -767,6 +849,7 @@ impl eframe::App for PolymixApp {
             self.segmentation.call(|w| w.take_mesh_placement(&scans, pose));
             self.active = Tab::Segmentation;
         }
+        self.serve_viewer(ctx);
         // Images saved in Volumes (Mask volume) are listed in Browser.
         if let Some(paths) = self.segmentation.call(|w| w.take_volumes()).filter(|p| !p.is_empty()) {
             self.volume.call(|w| w.add_derived(paths, false, ctx));
@@ -783,6 +866,7 @@ impl eframe::App for PolymixApp {
             self.sync_mesh_mode(ctx);
         }
         self.volume.call(|w| w.tick(ctx, active == Tab::Volume));
+        self.viewer.call(|w| w.tick(ctx, active == Tab::Viewer));
         self.segmentation.call(|w| w.tick(ctx, active == Tab::Segmentation));
         let volume = &mut self.volume;
         if let Some(tab) = pass_project_work(&mut self.segmentation, &mut self.mesh, &mut || volume.call(|w| w.current_volume()).flatten(), ctx) {
@@ -841,6 +925,7 @@ impl eframe::App for PolymixApp {
         storage.set_string("shell.tab", self.active.key().to_string());
         self.agents.save(storage);
         self.volume.call(|w| w.save(storage));
+        self.viewer.call(|w| w.save(storage));
         self.segmentation.call(|w| w.save(storage));
         self.mesh.call(|w| w.save(storage));
     }
@@ -848,6 +933,7 @@ impl eframe::App for PolymixApp {
     fn on_exit(&mut self) {
         self.agents.on_exit();
         self.volume.call(|w| w.on_exit());
+        self.viewer.call(|w| w.on_exit());
         self.segmentation.call(|w| w.on_exit());
         self.mesh.call(|w| w.on_exit());
     }

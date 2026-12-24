@@ -766,7 +766,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         };
         let l = load_volume(&v, 1000, &|_| true).unwrap();
         assert_eq!(l.get(3, 2, 1), 23.0);
@@ -821,7 +821,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         }
     }
 

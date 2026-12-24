@@ -8,6 +8,7 @@
 
 mod agent;
 mod picture;
+mod navigator;
 mod prepare;
 mod preview;
 mod viewer;
@@ -24,6 +25,7 @@ use preview::Preview;
 use privacy::Privacy;
 use scan_task::ScanTask;
 use thumbs::{Card, Thumbs};
+pub use navigator::Pick;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -151,6 +153,8 @@ pub struct VolumeWorkspace {
     /// Images Polymix saved (prepared here, masked or split in Volumes), kept between
     /// sessions: offered first where images are offered to compare.
     made: Vec<PathBuf>,
+    /// The study browser over the Viewer tab.
+    navigator: navigator::Navigator,
 }
 
 impl VolumeWorkspace {
@@ -183,6 +187,7 @@ impl VolumeWorkspace {
             viewer: viewer::Viewer::default(),
             viewer_choices: (None, Vec::new()),
             made,
+            navigator: Default::default(),
         }
     }
 
@@ -672,7 +677,7 @@ impl VolumeWorkspace {
         let name = label.unwrap_or_else(|| self.privacy.path(&v.name));
         let dims = dims_text(v);
         let line = if v.kind == Kind::Image { dims.clone() } else { format!("{} · {dims}", kind_label(v.kind)) };
-        let r = self.thumbs.card(ui, c, k, &Card { title: name.clone(), line, selected, warn: !v.warnings.is_empty() });
+        let r = self.thumbs.card(ui, c, k, &Card { title: name.clone(), line, selected, warn: !v.warnings.is_empty(), carried: false, mark: None });
         file_menu(&r, v.files.first().map(PathBuf::as_path));
         if r.clicked() {
             self.selection = Selection::Volume(k);
@@ -1180,7 +1185,8 @@ impl Workspace for VolumeWorkspace {
         self.viewer.tick();
         self.viewer.pictures.tick(ctx);
         self.thumbs.tick(ctx);
-        if !active || self.listing != Listing::Thumbnails {
+        let popped_up = std::mem::take(&mut self.navigator.drawn);
+        if !popped_up && (!active || self.listing != Listing::Thumbnails) {
             self.thumbs.out_of_sight();
         }
         if self.scan_soon && self.scan.is_none() {
@@ -1469,7 +1475,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         });
         let ctx = egui::Context::default();
         let mut ws = VolumeWorkspace::new(&ctx, None);
@@ -1515,7 +1521,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         }
     }
 

@@ -8,6 +8,7 @@
 
 pub mod crop3d;
 pub mod histogram;
+pub mod image_ref;
 pub mod layers;
 pub mod measure;
 pub mod mpr;

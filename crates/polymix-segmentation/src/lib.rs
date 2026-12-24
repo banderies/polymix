@@ -2529,6 +2529,7 @@ impl Workspace for SegmentationWorkspace {
             let (_, source) = self.scans.loading.take().expect("polled");
             self.finish_second(r, source);
         }
+        self.tick_asked(ctx);
         self.poll_overlays();
         if let Some(r) = self.running.as_ref().and_then(|r| r.job.poll()) {
             let bypass = self.running.take().is_some_and(|r| r.bypass);

@@ -350,6 +350,7 @@ fn build_volumes(mut frames: Vec<Frame>, suffix: &str, localizer_series: bool) -
         photometric: Some(first.photometric.clone()),
         patient: None,
         frame_time_ms: None,
+        frame_of_reference: Some(first.frame_of_reference.trim().to_string()).filter(|f| !f.is_empty()),
     }])
 }
 
@@ -511,6 +512,7 @@ fn stand_alone_volume(i: &Instance, suffix: &str) -> Volume {
         photometric: Some(i.photometric.clone()),
         patient: None,
         frame_time_ms: if frames > 1 { i.frame_time_ms } else { None },
+        frame_of_reference: Some(i.frame_of_reference.trim().to_string()).filter(|f| !f.is_empty()),
     }
 }
 

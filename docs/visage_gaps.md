@@ -15,7 +15,11 @@ Nothing is left of this part of the list. Done since:
 - Image values along a distance as a graph; clicks in 3D that move the slices, the slice planes and
   a crop in 3D; pictures of a view, or of all of them, saved or copied (segmentation_tools.md §8).
 
-Not taken over from Visage: more than two scans at once, and a 3D view for each; a ruler in the
+- Several scans in a grid of linked windows, hanging protocols, the pop-up study browser with drag
+  and drop, and overlays registered to the image underneath: the Viewer tab (README).
+
+Not taken over from Visage: 3D views, measuring and MPR in the Viewer's windows (*To Volumes* has
+them), windows on several monitors, hanging protocols chosen by rules on their own; a ruler in the
 straightened view, as distances along it are true on the centerline only.
 
 ## Useful

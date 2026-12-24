@@ -198,6 +198,10 @@ pub struct Volume {
     /// Milliseconds from one time point to the next, when the file says (cine clips).
     #[serde(default)]
     pub frame_time_ms: Option<f64>,
+    /// DICOM's Frame of Reference UID: images with the same one were made in the same space
+    /// (one examination, the patient lying still), and lie on each other as they are.
+    #[serde(default)]
+    pub frame_of_reference: Option<String>,
 }
 
 /// A DICOM object that is not part of an image volume (report, PDF, screenshot, …).

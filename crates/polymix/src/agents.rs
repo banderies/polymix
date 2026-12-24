@@ -103,8 +103,8 @@ pub fn shell_tools() -> Vec<AgentTool> {
         ),
         AgentTool::new(
             "app_show",
-            "Show a workspace tab: browser (the volume_* tools' workspace), volumes (the segmentation_* tools') or mesh. Tools that change a workspace show it themselves.",
-            json!({"workspace": {"type": "string", "enum": ["browser", "volumes", "mesh", "volume", "segmentation"]}}),
+            "Show a workspace tab: browser (the volume_* tools' workspace), viewer (several scans in a grid of windows), volumes (the segmentation_* tools') or mesh. Tools that change a workspace show it themselves.",
+            json!({"workspace": {"type": "string", "enum": ["browser", "viewer", "volumes", "mesh", "volume", "segmentation"]}}),
         )
         .required(&["workspace"])
         .kind(ToolKind::Change),

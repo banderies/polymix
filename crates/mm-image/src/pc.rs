@@ -173,7 +173,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         }
     }
 

@@ -83,6 +83,20 @@ pub struct Card {
     pub line: String,
     pub selected: bool,
     pub warn: bool,
+    /// A left drag carries the image away (the study browser) instead of scrolling it.
+    pub carried: bool,
+    pub mark: Option<Mark>,
+}
+
+/// Where an image is shown (the study browser).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// In the active window.
+    Active,
+    /// In another window.
+    Shown,
+    /// It was before.
+    Seen,
 }
 
 /// Thumbnails by volume number in the catalog.
@@ -134,6 +148,11 @@ impl Thumbs {
     #[cfg(test)]
     pub fn shown(&self, k: usize) -> Option<usize> {
         Some(self.made.get(&k)?.picture.as_ref()?.0)
+    }
+
+    /// The picture of volume `k` as it is now, with its width and height in millimetres.
+    pub fn picture(&self, k: usize) -> Option<(egui::TextureId, egui::Vec2)> {
+        self.made.get(&k)?.picture.as_ref().map(|p| (p.1.id(), p.2))
     }
 
     /// Take in what has been read.
@@ -207,7 +226,7 @@ impl Thumbs {
         let t = self.made.entry(k).or_insert_with(|| Thumb::new(v));
         t.seen = frame;
         let count = t.count;
-        let by = self.scroll(ui, &r, card.selected);
+        let by = self.scroll(ui, &r, card.selected, !card.carried);
         let t = self.made.get_mut(&k).expect("made above");
         if by != 0 && count > 1 {
             t.at = (t.at as i64 + by as i64).clamp(0, count as i64 - 1) as usize;
@@ -271,18 +290,29 @@ impl Thumbs {
         if card.warn {
             painter.text(view.left_top() + egui::vec2(3.0, 2.0), egui::Align2::LEFT_TOP, "⚠", egui::TextStyle::Body.resolve(ui.style()), crate::WARN);
         }
+        match card.mark {
+            Some(Mark::Active) => {
+                painter.rect_stroke(view, 2.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+            }
+            Some(m) => {
+                let (p, s) = (view.right_bottom() - egui::vec2(1.0, 4.0), 14.0);
+                let colour = if m == Mark::Shown { ACCENT } else { grey };
+                painter.add(egui::Shape::convex_polygon(vec![p, p - egui::vec2(s, 0.0), p - egui::vec2(0.0, s)], colour, egui::Stroke::NONE));
+            }
+            None => {}
+        }
         r
     }
 
     /// Slices to move by: a left drag up or down on any card, as in every image view; the wheel
     /// over the selected card (over the others it scrolls the list).
-    fn scroll(&mut self, ui: &egui::Ui, r: &egui::Response, selected: bool) -> i32 {
+    fn scroll(&mut self, ui: &egui::Ui, r: &egui::Response, selected: bool, drags: bool) -> i32 {
         let mut points = 0.0;
         let mut per_slice = DRAG_PER_SLICE;
         if r.drag_started_by(egui::PointerButton::Primary) {
             self.rest = 0.0;
         }
-        if r.dragged_by(egui::PointerButton::Primary) {
+        if drags && r.dragged_by(egui::PointerButton::Primary) {
             points = -ui.input(|i| i.pointer.delta().y);
         } else if selected && r.hovered() {
             let (now, zooms, events) = ui.input(|i| (i.time, i.modifiers.command || i.modifiers.ctrl, i.raw.events.clone()));

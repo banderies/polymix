@@ -809,6 +809,44 @@ mod tests {
         panic!("still busy");
     }
 
+    /// The Viewer tab's *Open both in Volumes*, as the shell does it.
+    #[test]
+    fn two_scans_of_the_viewer_open_placed_as_there() {
+        use polymix_imaging::image_ref::ImageRef;
+        let dir = std::env::temp_dir().join(format!("polymix-viewer-pair-{}", std::process::id()));
+        let image = |name: &str| {
+            let v = on_disk(&dir, name, &scan(name, [20, 20, 16], 1.0, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::ZERO, DMat4::IDENTITY));
+            ImageRef { label: v.name.clone(), volume: Arc::new(v), save_dir: None, from: None }
+        };
+        let (a, b, c) = (image("a.nii"), image("b.nii"), image("c.nii"));
+        let ctx = egui::Context::default();
+        let mut ws = SegmentationWorkspace::new(&ctx, None);
+        let open = |ws: &mut SegmentationWorkspace, first: &ImageRef, second: &ImageRef, pose| {
+            ws.open_pair(first, second, pose);
+            for _ in 0..4000 {
+                ws.show_volume(&first.volume, &first.label, None, &ctx);
+                ws.tick(&ctx, true);
+                if ws.scans.asked.is_none() && ws.loading.is_none() && ws.scans.loading.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            ws.placed_pair()
+        };
+        let pose = DMat4::from_translation(DVec3::new(4.0, 5.0, 6.0));
+        assert_eq!(open(&mut ws, &a, &b, pose), Some((a.key(), b.key(), pose)));
+        // Open already, the other way round: only placed.
+        assert_eq!(open(&mut ws, &b, &a, pose), Some((a.key(), b.key(), pose.inverse())));
+        assert!(ws.scans.undo_pose());
+        // Other scans take their place, but not that of segments made in scan 2.
+        assert_eq!(open(&mut ws, &c, &b, pose), Some((c.key(), b.key(), pose)));
+        ws.switch_scan().unwrap();
+        crate::scans::tests::segment_vessels(&mut ws);
+        ws.open_pair(&a, &c, pose);
+        assert!(ws.scans.asked.is_none() && ws.placed_pair() == Some((c.key(), b.key(), pose)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn first() -> LoadedVolume {
         scan("mri", [56, 52, 40], 0.8, [DVec3::X, DVec3::Y, DVec3::Z], DVec3::new(0.0, -2.0, 0.0), DMat4::IDENTITY)
     }

@@ -239,18 +239,18 @@ impl MeshWorkspace {
         let changed = |ws: &Self| -> Result<String, String> { if ws.history.generation() != before { Ok(ws.status.clone()) } else { Err(ws.status.clone()) } };
         // The Assembly tab only moves parts: the commands that edit a mesh are the Mesh tab's.
         if self.assembly_mode && matches!(cmd, C::Discard | C::Separate { .. } | C::FlipNormals | C::CreateFaceGroup | C::GenerateComplex | C::SplitComplex | C::SeparateShells | C::CombineVisible | C::AddShape(_)) {
-            return Err("That edits the mesh: use it in the Mesh tab (⌘3; agents: app_show mesh). The Assembly tab only moves parts; Send posed to Mesh takes them there as posed.".into());
+            return Err("That edits the mesh: use it in the Mesh tab (⌘4; agents: app_show mesh). The Assembly tab only moves parts; Send posed to Mesh takes them there as posed.".into());
         }
         if self.assembly_mode && matches!(cmd, C::TrackTransforms(_) | C::PutBackBefore(_) | C::ApplyTransform { .. }) {
-            return Err("Transforms are tracked in the Mesh tab (⌘3; agents: app_show mesh).".into());
+            return Err("Transforms are tracked in the Mesh tab (⌘4; agents: app_show mesh).".into());
         }
         // Meshes made from scans are the Mesh tab's.
         if self.assembly_mode && matches!(cmd, C::SendPlacement(_) | C::SavePlacement(..)) {
-            return Err("Placements are read from the Mesh tab's meshes (⌘3; agents: app_show mesh).".into());
+            return Err("Placements are read from the Mesh tab's meshes (⌘4; agents: app_show mesh).".into());
         }
         // See-through parts are the Assembly tab's.
         if !self.assembly_mode && matches!(cmd, C::SetSeeThrough(..)) {
-            return Err("See-through is for the Assembly tab's parts (⌘4; agents: app_show assembly).".into());
+            return Err("See-through is for the Assembly tab's parts (⌘5; agents: app_show assembly).".into());
         }
         match cmd {
             C::Select(c) => {

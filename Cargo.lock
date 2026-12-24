@@ -2898,6 +2898,7 @@ dependencies = [
  "polymix-imaging",
  "polymix-mcp",
  "polymix-segmentation",
+ "polymix-viewer",
  "polymix-volume",
  "polymix-workspace",
  "rayon",
@@ -2957,6 +2958,22 @@ dependencies = [
  "polymix-imaging",
  "polymix-workspace",
  "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "polymix-viewer"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "glam 0.34.1",
+ "log",
+ "mm-image",
+ "mm-volume",
+ "polymix-imaging",
+ "polymix-workspace",
  "serde_json",
 ]
 

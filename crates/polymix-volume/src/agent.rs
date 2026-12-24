@@ -550,7 +550,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         });
         let series = Series { uid: "1.2".into(), number: Some(3), modality: "MR".into(), description: "TOF 3D".into(), date: "20240305".into(), time: String::new(), instances: 1, volumes: vec![0], objects: vec![] };
         let study = Study { uid: "1".into(), date: "20240305".into(), time: String::new(), description: "MRA HEAD".into(), accession: "ACC777".into(), series: vec![series] };

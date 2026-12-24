@@ -10,6 +10,7 @@
 //! same shape), their centerlines ([`crate::lines`]), the images themselves or matched points
 //! ([`crate::images`]). Save writes it as an ITK transform (fixed: scan 1), as Browser → Register does.
 
+use polymix_imaging::image_ref::{ImageKey, ImageRef};
 use crate::effects::{Effect, Histogram, Outcome, Settings};
 use crate::segmentation::{Masking, Segmentation};
 use crate::{compare, vessels, Loading, OverlayKey, OverlayLoad, Running, Seeded, SegmentationWorkspace, Source, PLANES};
@@ -237,6 +238,16 @@ pub(crate) struct Scans {
     pub meshes_on_first: bool,
     /// The scans shown side by side.
     pub pair: crate::pair::Pair,
+    /// Two scans the Viewer tab asked for, until they are open.
+    pub asked: Option<AskedPair>,
+}
+
+/// Two scans to be opened, the second placed on the first.
+pub(crate) struct AskedPair {
+    first: Arc<Volume>,
+    second: ImageRef,
+    /// The second's world → the first's.
+    pose: DMat4,
 }
 
 impl Default for Scans {
@@ -271,6 +282,7 @@ impl Default for Scans {
             close_armed: false,
             meshes_on_first: true,
             pair: Default::default(),
+            asked: None,
         }
     }
 }
@@ -533,6 +545,7 @@ impl SegmentationWorkspace {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{e:#}");
+                self.scans.asked = None;
                 if msg != "cancelled" {
                     self.say(format!("Scan 2: {msg}"), true);
                 }
@@ -1380,6 +1393,63 @@ impl SegmentationWorkspace {
         self.scans.choices = choices;
     }
 
+    /// Open `first` and, placed on it, `second`: the Viewer tab's *Open both in Volumes*. The
+    /// first is the image selected in Browser, which [`Self::show_volume`] opens; the second
+    /// follows once that is read. Two scans open already are only placed so.
+    pub fn open_pair(&mut self, first: &ImageRef, second: &ImageRef, pose: DMat4) {
+        if let Some((a, b, _)) = self.placed_pair() {
+            let pose = if (&a, &b) == (&first.key(), &second.key()) { Some(pose) } else { ((&a, &b) == (&second.key(), &first.key())).then(|| pose.inverse()) };
+            if let Some(pose) = pose {
+                self.scans.set_pose(pose);
+                return self.say("Placed the two scans as the Viewer has them", false);
+            }
+        }
+        // (What is segmented in a second scan would be lost with it.)
+        let work = self.seg_pair().1.is_some_and(|s| !s.segments.is_empty());
+        if self.scans.other.is_some() && work {
+            return self.say("Scan 2 has segments: close it first (Two scans), then open both from the Viewer again", true);
+        }
+        if self.scans.other.is_some() || self.scans.loading.is_some() {
+            if let Err(e) = self.close_second() {
+                return self.say(e, true);
+            }
+        }
+        self.scans.asked = Some(AskedPair { first: first.volume.clone(), second: second.clone(), pose });
+    }
+
+    /// Go on with the two scans asked for, once the first is read.
+    pub(crate) fn tick_asked(&mut self, ctx: &egui::Context) {
+        let Some(asked) = &self.scans.asked else { return };
+        // The user keeps what is open, or it could not be read.
+        if self.declined.as_ref().is_some_and(|d| d.is(&asked.first)) || (self.error.is_some() && self.loading.is_none()) {
+            self.scans.asked = None;
+            return;
+        }
+        if self.loading.is_some() || self.scans.loading.is_some() || self.running.is_some() || self.volume.is_none() || !self.source.as_ref().is_some_and(|s| s.is(&asked.first)) {
+            return;
+        }
+        if self.scans.other.as_ref().and_then(|o| o.source.as_ref()).is_some_and(|s| s.is(&asked.second.volume)) {
+            let pose = asked.pose;
+            self.scans.asked = None;
+            self.scans.set_pose(pose);
+            self.say("Opened both scans, placed as in the Viewer", false);
+            return;
+        }
+        let i = asked.second.clone();
+        if let Err(e) = self.open_second(&i.volume, &i.label, i.save_dir, ctx) {
+            self.scans.asked = None;
+            self.say(e, true);
+        }
+    }
+
+    /// Scan 1 and scan 2, and how the second is placed (its world → the first's).
+    pub fn placed_pair(&self) -> Option<(ImageKey, ImageKey, DMat4)> {
+        let of = |s: Option<&Source>| s.and_then(|s| s.image.as_ref()).map(|v| ImageKey::of(v));
+        let (this, other) = (of(self.source.as_ref())?, of(self.scans.other.as_ref()?.source.as_ref())?);
+        let (first, second) = if self.scans.editing_second { (other, this) } else { (this, other) };
+        Some((first, second, self.scans.pose))
+    }
+
     /// Whether `v` is the scan not in the views (the shell's selection is then left alone).
     pub(crate) fn is_other_scan(&self, v: &Volume) -> bool {
         self.scans.other.as_ref().and_then(|o| o.source.as_ref()).is_some_and(|s| s.is(v)) || self.scans.loading.as_ref().is_some_and(|(_, s)| s.is(v))
@@ -1815,7 +1885,7 @@ pub(crate) mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         };
         ws.finish_loading(Ok(v("a")), false);
         ws.source = Some(source("a"));

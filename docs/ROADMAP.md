@@ -278,6 +278,13 @@ Lives in the Volumes tab, which shows the volume selected in Browser. Views are 
       planes among the meshes (through its crosshair, LPS like meshes made from segments, or
       RAS), depth-tested, see-through, outlined in Slicer's colours (View → Image slices).
 
+- [x] **M14.9 Viewer tab** (`polymix-viewer`): a grid of windows, linked by one point of the
+      patient, not by slice numbers or offsets (`link`); scans placed by frame of reference, so that
+      registering one moves its examination and never the reference (`space`); overlays, hanging
+      protocols (`protocol`), registration by the images or by hand (`register`); the study browser
+      over it is the Browser workspace's (`polymix_volume::navigator`), images handed over as
+      `polymix_imaging::image_ref::ImageRef`.
+
 ## M15 — Segmentation
 
 Every tool, effect by effect against 3D Slicer's Segment Editor (plus image preparation in

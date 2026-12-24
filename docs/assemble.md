@@ -3,7 +3,7 @@
 Miniature kits (tabletop wargaming proxies and the like) ship as separate parts (torso, head,
 arms, legs, weapons) that meet at a few kinds of joint: a **ball in a socket**, a **round pin
 in a hole**, or a **flat-ended peg in a recess**, often tapered and rectangular so it fits only
-one way. The **Assembly** tab (⌘4) joins such parts and poses them before printing: one part is
+one way. The **Assembly** tab (⌘5) joins such parts and poses them before printing: one part is
 grounded, the others hang from it by joints, and dragging a limb turns it about its joint while
 what hangs from it follows.
 
@@ -121,7 +121,7 @@ MCP actions (constrained flag and clip report, inspect interference, raycast).
 1. Import the parts into the **Mesh tab** (one file each, or one file split with **Separate
    Shells**), and fix them there as needed.
 2. Right-click a part in the object browser: **Send to Assembly** (or **Send visible to
-   Assembly** for the whole kit). The **Assembly tab** (⌘4) shows them, where they were. Edits
+   Assembly** for the whole kit). The **Assembly tab** (⌘5) shows them, where they were. Edits
    of their shapes made later in the Mesh tab reach them there, where they are posed; moving
    them in either tab leaves the other tab's copy where it is. The largest part is grounded; the ground symbol on each row of the
    object browser changes that. The browser shows the parts as a tree: under each part its
@@ -178,7 +178,7 @@ joints.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Assembly tab (⌘4): a scene of its own with only assembly tools | ✅ | Its own parts, camera, undo and open tools (each tab finds them as it left them); saved in the same project; Assemble opens with the tab when nothing is open there |
+| Assembly tab (⌘5): a scene of its own with only assembly tools | ✅ | Its own parts, camera, undo and open tools (each tab finds them as it left them); saved in the same project; Assemble opens with the tab when nothing is open there |
 | Parts sent from the Mesh tab, linked by their meshes | ✅ | Send to Assembly / Send visible to Assembly (object browser's right-click); shape edits in Mesh reach the part where it is posed; moves, turns and scales in either tab stay there (a mirror counts as an edit); a part whose object is deleted keeps its last shape; undo in either tab keeps the other's work |
 | Send posed to Mesh | ✅ | Copies of the visible parts, as posed, as new (unlinked) Mesh objects, to join with Boolean / Make Solid |
 | No accidental mesh edits in the Assembly tab | ✅ | Select there only selects; edit keys (X, Delete, F, D, R, B, P, J, Y, T, ⌘G) do nothing; sculpt / Inspector keys only in Mesh |

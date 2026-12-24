@@ -368,7 +368,7 @@ pub fn read_raw_slice(v: &Volume, t: usize, k: usize) -> Result<SliceImage> {
         window: None,
         photometric: None,
         patient: None,
-        frame_time_ms: None,
+        frame_time_ms: None, frame_of_reference: None,
     };
     raw_slice(&one, &load_raw_at(&one, t, usize::MAX)?, 0)
 }
@@ -541,7 +541,7 @@ mod tests {
             window: None,
             photometric: None,
             patient: None,
-            frame_time_ms: None,
+            frame_time_ms: None, frame_of_reference: None,
         }
     }
 

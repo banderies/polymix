@@ -66,7 +66,7 @@ impl ImageSlices {
         let mut open = true;
         egui::Window::new("Image slices").open(&mut open).resizable(false).default_width(260.0).show(ctx, |ui| {
             let (Some(src), Some(s)) = (&self.source, &mut self.settings) else {
-                ui.weak("Open an image in the Volumes tab (⌘2): its slices are shown here among the meshes.");
+                ui.weak("Open an image in the Volumes tab (⌘3): its slices are shown here among the meshes.");
                 return;
             };
             ui.label(egui::RichText::new(&src.name).strong());

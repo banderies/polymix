@@ -24,6 +24,7 @@ eframe.workspace = true
 egui.workspace = true
 polymix-workspace = { path = "../polymix-workspace" }
 polymix-volume = { path = "../polymix-volume" }
+polymix-viewer = { path = "../polymix-viewer" }
 polymix-segmentation = { path = "../polymix-segmentation" }
 # Image slices in the 3D view (volumes, view colours).
 mm-volume = { path = "../mm-volume" }

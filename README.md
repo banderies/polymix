@@ -35,12 +35,14 @@ xattr -dr com.apple.quarantine /Applications/Polymix.app
 
 ## Workspaces
 
-Polymix has three workspaces, shown as tabs at the top of the window (⌘1 / ⌘2 / ⌘3):
+Polymix's workspaces are tabs at the top of the window (⌘1 to ⌘5):
 
 - **Browser**: find, organise and preview medical images (DICOM, NIfTI, NRRD, …) in a folder.
+- **Viewer**: several scans at once in a grid of windows, linked, laid over each other and registered.
 - **Volumes**: view, measure, segment and register the image selected in Browser, in three planes and in 3D, with
   3D Slicer's Segment Editor tools; segments go to Mesh as surfaces.
 - **Mesh**: the mesh editor described below.
+- **Assembly**: parts sent from Mesh, joined and posed ([docs/assemble.md](docs/assemble.md)).
 
 **Browser** (*Add folder…*): Polymix looks through the folder and everything under it,
 recognising files by their contents rather than their names (DICOM files often have none), and
@@ -78,6 +80,28 @@ phase-contrast velocities, and de-identified copies for sharing. Results are sav
 images under *Derived images* and can be segmented like any other image. *Viewer* shows the
 selected image in three planes under the browser; *Compare with* puts another image over it
 or beside it (blend, a wipe with a divider, or toggle with T), e.g. before and after N4.
+
+**Viewer** works like Visage 7's viewers: 1 to 16 windows (the grid button, or **1**, **2**, **3**,
+**4**, **6**, **8**, **9**), each with any image in any plane (**A**, **S**, **C**; at first the
+plane the image was made in).
+
+- **Studies** (**N**) opens the study browser, a pop-up with the patient's studies as thumbnails.
+  Drag an image into a window to replace what is there; drop it on the *name* in the top left
+  corner to lay it over that image, with an opacity slider. Double-click shows it in the active
+  window. A window's name can be dragged too: two windows change places.
+- **Hang** fills the windows: a study's series in order, the newest study with the one before it,
+  one image in three planes, or an arrangement of your own (*Keep this arrangement…*).
+- **Linked**: windows of the same plane scroll together by the position in the patient, whatever
+  their slices; a click brings every window to that point. Hold **⇧** (or **L**) to move one window
+  alone: it stays that far from the others until *Together*, or *Use as placement*. **L** links or
+  unlinks a window. Zoom and pan are linked too, window / level if you want.
+- **Register** (**R**; there by itself with an overlay): *Register* this scan *to* that one. The
+  reference, with every window that shows it, never moves; with an overlay it is the image
+  underneath unless you choose otherwise. *Automatic* works by the images, *Move* by hand. The other
+  series of the moved scan's examination go along (same DICOM frame of reference) unless you untick
+  that. Windows say *≈ not registered* where two scans lie only as their scanners put them.
+  Placements last until Polymix quits: *More ▾ → Save transform…* keeps one as a `.tfm`. *Open both in
+  Volumes* registers by surfaces or centerlines instead, and the result can be taken back.
 
 **Volumes** shows the image selected in Browser: axial, sagittal and coronal planes with
 a shared crosshair, and a 3D view (maximum intensity projection, volume rendering, or the

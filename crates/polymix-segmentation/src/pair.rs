@@ -2074,7 +2074,7 @@ pub(crate) mod tests {
                 window: None,
                 photometric: None,
                 patient: None,
-                frame_time_ms: None,
+                frame_time_ms: None, frame_of_reference: None,
             };
             rig.ws.scans.other.as_mut().unwrap().overlay_choices = vec![(image("CBCT vesselness"), "CBCT vesselness".into())];
             rig.ws.name_images(&|_| "hidden".into());

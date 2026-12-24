@@ -2179,7 +2179,7 @@ impl MeshWorkspace {
         }
         // Assemble is the Assembly tab's (its own scene, posed apart from the Mesh tab's).
         if !self.assembly_mode && matches!(&to, SwitchTo::Tool(n) if n == "assemble") {
-            self.status = "Assemble is in the Assembly tab (⌘4): right-click an object, Send to Assembly, to pose it there.".into();
+            self.status = "Assemble is in the Assembly tab (⌘5): right-click an object, Send to Assembly, to pose it there.".into();
             return;
         }
         // The Assembly tab, by whatever route a tool is asked for (toolbar, keys, 3D mouse,
@@ -2190,7 +2190,7 @@ impl MeshWorkspace {
                 SwitchTo::Tool(n) if n == "select" => return self.assembly_select(ctx, vp),
                 SwitchTo::Tool(n) if !ASSEMBLY_TOOLS.iter().any(|(k, _)| k == n) => {
                     let title = command::TOOLS.iter().find(|t| t.name == n).map_or(n.as_str(), |t| t.title);
-                    self.status = format!("{title} edits the mesh: use it in the Mesh tab (⌘3). The Assembly tab only moves parts.");
+                    self.status = format!("{title} edits the mesh: use it in the Mesh tab (⌘4). The Assembly tab only moves parts.");
                     return;
                 }
                 SwitchTo::Category(Some(_)) => return,
@@ -2750,7 +2750,7 @@ impl MeshWorkspace {
     /// shell then shows that tab.
     fn send_to_assembly(&mut self, ids: &[ObjectId]) -> Result<String, String> {
         if self.assembly_mode {
-            return Err("Send to Assembly is for the Mesh tab's objects (⌘3; agents: app_show mesh).".into());
+            return Err("Send to Assembly is for the Mesh tab's objects (⌘4; agents: app_show mesh).".into());
         }
         let ids: Vec<ObjectId> = ids.iter().copied().filter(|&id| self.scene.get(id).is_some()).collect();
         if ids.is_empty() {
@@ -2776,7 +2776,7 @@ impl MeshWorkspace {
     /// shows that tab.
     fn send_posed_to_mesh(&mut self) -> Result<String, String> {
         if !self.assembly_mode {
-            return Err("Send posed to Mesh is for the Assembly tab's parts (⌘4; agents: app_show assembly).".into());
+            return Err("Send posed to Mesh is for the Assembly tab's parts (⌘5; agents: app_show assembly).".into());
         }
         if !self.scene.objects.iter().any(|o| o.visible && !o.reference) {
             return Err("No visible parts to send.".into());
@@ -2835,7 +2835,7 @@ impl MeshWorkspace {
     /// Open a tool another asked for over it, unless the Assembly tab does not open it.
     fn push_sub_tool(&mut self, r: Box<dyn Tool>) {
         if self.assembly_mode && !ASSEMBLY_TOOLS.iter().any(|(_, t)| *t == r.name()) {
-            self.status = format!("{} edits the mesh: use it in the Mesh tab (⌘3). The Assembly tab only moves parts.", r.name());
+            self.status = format!("{} edits the mesh: use it in the Mesh tab (⌘4). The Assembly tab only moves parts.", r.name());
             return;
         }
         self.tools.push(r);
@@ -2876,7 +2876,7 @@ impl MeshWorkspace {
         let mut assemble: Option<&str> = None;
         let mut command: Option<MeshCommand> = None;
         if !has_parts {
-            ui.add(egui::Label::new(RichText::new("No parts yet. In the Mesh tab (⌘3), right-click an object: Send to Assembly.").small().weak()).wrap());
+            ui.add(egui::Label::new(RichText::new("No parts yet. In the Mesh tab (⌘4), right-click an object: Send to Assembly.").small().weak()).wrap());
             ui.add_space(4.0);
         }
         ui.add_enabled_ui(has_parts, |ui| {
@@ -3342,7 +3342,7 @@ impl MeshWorkspace {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let text = RichText::new(format!("{} · {}", j.name, j.describe())).small().color(col);
-                        let click = if self.assembly_mode { "Click: edit it (shape, radius, depth, place) in the Assemble panel" } else { "Click: select it (edit it in the Assembly tab, ⌘4)" };
+                        let click = if self.assembly_mode { "Click: edit it (shape, radius, depth, place) in the Assemble panel" } else { "Click: select it (edit it in the Assembly tab, ⌘5)" };
                         let tip = match held {
                             Some(c) => format!("{}\nConnected ({} · {})\n\n{click}", j.title(), c.interaction.label().to_lowercase(), c.kind.label().to_lowercase()),
                             None => format!("{}\nNot connected\n\n{click}", j.title()),
@@ -3488,7 +3488,7 @@ impl MeshWorkspace {
                         if apart {
                             text = text.color(Color32::from_rgb(255, 90, 80));
                         }
-                        let tip = format!("Connected by {} ({} · {}){}\n\n{}", c.about, c.interaction.label(), c.kind.label(), if apart { "\nIt has come apart (a part was moved by another tool): Snap together in Assemble puts it back." } else { "" }, if self.assembly_mode { "Click: edit it (interaction, motion, pose) in the Assemble panel" } else { "Click: select it (edit it in the Assembly tab, ⌘4)" });
+                        let tip = format!("Connected by {} ({} · {}){}\n\n{}", c.about, c.interaction.label(), c.kind.label(), if apart { "\nIt has come apart (a part was moved by another tool): Snap together in Assemble puts it back." } else { "" }, if self.assembly_mode { "Click: edit it (interaction, motion, pose) in the Assemble panel" } else { "Click: select it (edit it in the Assembly tab, ⌘5)" });
                         let r = ui.add(egui::Button::selectable(on, text)).on_hover_text(tip);
                         if r.clicked() {
                             select = Some((o.id, if on { None } else { Some(Selected::Connection(c.id)) }));
